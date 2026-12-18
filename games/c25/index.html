@@ -1,0 +1,3174 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>&#127883;</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #bfe8c8;
+    touch-action: none;
+    overscroll-behavior: none;
+  }
+  canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    height: 100dvh;
+    touch-action: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d', { alpha: false });
+
+  // Logical coordinate system tailored for iPad landscape
+  const VIEW_H = 768;
+  let VIEW_W = 1180;
+  let dpr = 1;
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const ww = Math.max(window.innerWidth || 1180, 320);
+    const wh = Math.max(window.innerHeight || 820, 240);
+    const aspect = ww / wh;
+    VIEW_W = Math.round(Math.max(960, Math.min(1560, VIEW_H * aspect)));
+    canvas.width = Math.round(VIEW_W * dpr);
+    canvas.height = Math.round(VIEW_H * dpr);
+  }
+  window.addEventListener('resize', resize);
+  window.addEventListener('orientationchange', () => setTimeout(resize, 120));
+  resize();
+
+  // Course geometry constants (6000px > 4.5x screen width)
+  const STAGE1_END = 1850;
+  const STAGE2_END = 3950;
+  const FLUME_END = 6000;
+  const FORK_START = 2280;
+  const FORK_FULL_START = 2560;
+  const FORK_FULL_END = 3280;
+  const FORK_END = 3580;
+
+  const BOWL_X = 6440;
+  const BOWL_Y = 495;
+  const BOWL_R = 236;
+
+  const COMPANION_COUNT = 10;   // Always >= 8 companion white noodles
+  const GARNISH_TOTAL = 30;     // Always >= 15 garnishes & cherry tomatoes
+  const BASE_SPLASH_COUNT = 58; // Always >= 20 water splash particles
+
+  const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const rand = (a, b) => a + Math.random() * (b - a);
+  const hypot = Math.hypot;
+
+  // =========================================================================
+  // Procedural WebAudio Engine (Zero external files, gentle water & chimes)
+  // =========================================================================
+  const AudioSys = {
+    ctx: null,
+    unlocked: false,
+    muted: false,
+    master: null,
+    streamGain1: null,
+    streamGain2: null,
+    streamFilter1: null,
+    streamFilter2: null,
+    plinkTimer: 0,
+
+    init() {
+      if (this.unlocked) {
+        if (this.ctx && this.ctx.state === 'suspended') {
+          this.ctx.resume().catch(() => {});
+        }
+        return;
+      }
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      try {
+        const ac = new AC();
+        this.ctx = ac;
+
+        const comp = ac.createDynamicsCompressor();
+        comp.threshold.value = -18;
+        comp.ratio.value = 4;
+        comp.connect(ac.destination);
+
+        const master = ac.createGain();
+        master.gain.value = 0.24;
+        master.connect(comp);
+        this.master = master;
+
+        const silent = ac.createBuffer(1, 1, 22050);
+        const sSrc = ac.createBufferSource();
+        sSrc.buffer = silent;
+        sSrc.connect(ac.destination);
+        sSrc.start(0);
+
+        const len = ac.sampleRate * 3;
+        const noiseBuf = ac.createBuffer(1, len, ac.sampleRate);
+        const data = noiseBuf.getChannelData(0);
+        let b0 = 0, b1 = 0, b2 = 0;
+        for (let i = 0; i < len; i++) {
+          const w = Math.random() * 2 - 1;
+          b0 = 0.997 * b0 + w * 0.029;
+          b1 = 0.985 * b1 + w * 0.032;
+          b2 = 0.950 * b2 + w * 0.048;
+          data[i] = (b0 + b1 + b2 + w * 0.018) * 1.6;
+        }
+
+        const makeStreamLayer = (freq, q, vol) => {
+          const src = ac.createBufferSource();
+          src.buffer = noiseBuf;
+          src.loop = true;
+          const bp = ac.createBiquadFilter();
+          bp.type = 'bandpass';
+          bp.frequency.value = freq;
+          bp.Q.value = q;
+          const g = ac.createGain();
+          g.gain.value = vol;
+          src.connect(bp);
+          bp.connect(g);
+          g.connect(master);
+          src.start();
+          return { bp, g };
+        };
+
+        const l1 = makeStreamLayer(480, 1.8, 0.14);
+        const l2 = makeStreamLayer(1150, 2.4, 0.06);
+        this.streamFilter1 = l1.bp;
+        this.streamGain1 = l1.g;
+        this.streamFilter2 = l2.bp;
+        this.streamGain2 = l2.g;
+
+        if (ac.state === 'suspended') ac.resume().catch(() => {});
+        this.unlocked = true;
+      } catch (err) {
+        this.unlocked = false;
+      }
+    },
+
+    toggleMute() {
+      this.muted = !this.muted;
+      if (this.master && this.ctx) {
+        this.master.gain.setTargetAtTime(this.muted ? 0 : 0.24, this.ctx.currentTime, 0.05);
+      }
+    },
+
+    updateStream(dt, time, flowRatio, sparkling) {
+      if (!this.unlocked || !this.ctx || this.muted) return;
+      const now = this.ctx.currentTime;
+      const f1 = 420 + flowRatio * 240 + Math.sin(time * 2.3) * 55;
+      const f2 = 980 + flowRatio * 520 + Math.cos(time * 3.7) * 120;
+      this.streamFilter1.frequency.setTargetAtTime(f1, now, 0.08);
+      this.streamFilter2.frequency.setTargetAtTime(f2, now, 0.08);
+      this.streamGain1.gain.setTargetAtTime(0.11 + flowRatio * 0.08, now, 0.1);
+      this.streamGain2.gain.setTargetAtTime(0.04 + flowRatio * 0.06, now, 0.1);
+
+      this.plinkTimer -= dt * (1 + flowRatio * 0.65);
+      if (this.plinkTimer <= 0) {
+        this.plinkTimer = rand(0.32, 0.92);
+        this.playWaterDrop(sparkling);
+      }
+    },
+
+    playTone(freq, endFreq, dur, type, vol, delay = 0) {
+      if (!this.unlocked || !this.ctx || this.muted) return;
+      const ac = this.ctx;
+      const t0 = ac.currentTime + delay;
+      const osc = ac.createOscillator();
+      const g = ac.createGain();
+      osc.type = type || 'sine';
+      osc.frequency.setValueAtTime(freq, t0);
+      if (endFreq && endFreq !== freq) {
+        osc.frequency.exponentialRampToValueAtTime(Math.max(40, endFreq), t0 + dur);
+      }
+      g.gain.setValueAtTime(0.0001, t0);
+      g.gain.linearRampToValueAtTime(vol, t0 + Math.min(0.018, dur * 0.25));
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+      osc.connect(g);
+      g.connect(this.master);
+      osc.start(t0);
+      osc.stop(t0 + dur + 0.02);
+    },
+
+    playWaterDrop(sparkling) {
+      const pent = sparkling
+        ? [659.25, 783.99, 880, 1046.5, 1174.66, 1318.5]
+        : [523.25, 587.33, 659.25, 783.99, 880];
+      const base = pent[(Math.random() * pent.length) | 0];
+      this.playTone(base * 0.85, base * 1.35, 0.09, 'sine', 0.045);
+    },
+
+    playChopstickAim() {
+      this.playTone(540, 390, 0.09, 'sine', 0.055);
+    },
+
+    playChopstickSnap() {
+      this.playTone(340, 165, 0.075, 'triangle', 0.14);
+      this.playTone(720, 410, 0.04, 'sine', 0.07);
+    },
+
+    playWiggle() {
+      this.playTone(420, 540, 0.07, 'sine', 0.06);
+    },
+
+    playBreakFree() {
+      this.playTone(440, 660, 0.11, 'sine', 0.13);
+      this.playTone(660, 880, 0.14, 'sine', 0.11, 0.05);
+    },
+
+    playDodgeBoost(level) {
+      const notes = [523.25, 659.25, 783.99, 1046.5];
+      const f = notes[clamp(level, 0, 3)];
+      this.playTone(f * 0.85, f * 1.35, 0.18, 'sine', 0.14);
+      this.playTone(f * 1.5, f * 1.65, 0.18, 'triangle', 0.07, 0.04);
+    },
+
+    playGarnish(charge) {
+      const scale = [587.33, 659.25, 783.99, 1046.5];
+      const f = scale[clamp(charge, 0, 3)];
+      this.playTone(f, f * 1.03, 0.16, 'sine', 0.15);
+      this.playTone(f * 2, f * 2, 0.12, 'sine', 0.05, 0.02);
+    },
+
+    playSlipperyStart() {
+      const notes = [523.25, 587.33, 659.25, 783.99, 880, 1046.5];
+      for (let i = 0; i < notes.length; i++) {
+        this.playTone(notes[i], notes[i] * 1.04, 0.22, 'sine', 0.12, i * 0.042);
+      }
+    },
+
+    playChopstickSlip() {
+      // Bouncy "tsuruuun!" slip sound
+      this.playTone(360, 1280, 0.24, 'sine', 0.18);
+      this.playTone(740, 1620, 0.18, 'triangle', 0.09, 0.05);
+      this.playTone(980, 520, 0.15, 'sine', 0.08, 0.14);
+    },
+
+    playGoal(rank, milestone5) {
+      const chord = rank === 1
+        ? [523.25, 659.25, 783.99, 1046.5, 1318.5]
+        : [523.25, 587.33, 659.25, 783.99, 1046.5];
+      for (let i = 0; i < chord.length; i++) {
+        this.playTone(chord[i], chord[i], 0.42, 'sine', 0.12, i * 0.07);
+      }
+      if (milestone5) {
+        const extra = [1046.5, 1174.66, 1318.5, 1567.98, 2093.0];
+        for (let i = 0; i < extra.length; i++) {
+          this.playTone(extra[i], extra[i] * 1.01, 0.48, 'sine', 0.09, 0.35 + i * 0.065);
+        }
+      }
+    }
+  };
+
+  // =========================================================================
+  // Flume Course Geometry (3+ Stages + Forked Channel + Waterfall Bowl)
+  // =========================================================================
+  function getSplitFactor(x) {
+    if (x <= FORK_START || x >= FORK_END) return 0;
+    if (x < FORK_FULL_START) {
+      const t = (x - FORK_START) / (FORK_FULL_START - FORK_START);
+      return 0.5 - 0.5 * Math.cos(t * Math.PI);
+    }
+    if (x <= FORK_FULL_END) return 1;
+    const t = (x - FORK_FULL_END) / (FORK_END - FORK_FULL_END);
+    return 0.5 + 0.5 * Math.cos(t * Math.PI);
+  }
+
+  function getBaseCenterY(x) {
+    const cx = clamp(x, 0, FLUME_END);
+    if (cx <= STAGE1_END) {
+      const t = cx / STAGE1_END;
+      return 340 + Math.sin(cx * 0.0036) * 26 + t * 36;
+    }
+    if (cx <= STAGE2_END) {
+      const u = cx - STAGE1_END;
+      const t = u / (STAGE2_END - STAGE1_END);
+      return 376 + Math.sin(u * 0.0046) * 74 + t * 34;
+    }
+    const u = cx - STAGE2_END;
+    const t = u / (FLUME_END - STAGE2_END);
+    return 410 + Math.sin(u * 0.0078) * 50 + Math.pow(t, 1.25) * 86;
+  }
+
+  function getStageIndex(x) {
+    if (x < STAGE1_END) return 0; // Stage 1: Shallow flume (1 chopstick)
+    if (x < STAGE2_END) return 1; // Stage 2: Curves & fork (2 chopsticks)
+    if (x < FLUME_END) return 2;  // Stage 3: Waterfall rapids (3 chopsticks + extra tomatoes)
+    return 3;                     // Stage 4: Goal Bowl Feast
+  }
+
+  function getFlumeAt(x, branch = 1) {
+    const baseY = getBaseCenterY(x);
+    const split = getSplitFactor(x);
+    const offset = split * 110 * (branch < 0 ? -1 : 1);
+    const halfW = lerp(98, 66, split);
+    const stage = getStageIndex(x);
+    let flow = 225;
+    if (stage === 1) {
+      flow = 292 + (split > 0.2 && branch < 0 ? 28 : 0);
+    } else if (stage >= 2) {
+      const rapidT = clamp((x - STAGE2_END) / (FLUME_END - STAGE2_END), 0, 1);
+      flow = 365 + rapidT * 68;
+    }
+    return { y: baseY + offset, baseY, halfW, split, stage, flow };
+  }
+
+  // =========================================================================
+  // Persistent Collections & World State
+  // =========================================================================
+  const GARNISH_TYPES = ['tomato', 'shiso', 'okra', 'negi', 'kamaboko', 'carrot'];
+
+  const state = {
+    time: 0,
+    phase: 'RACE', // 'RACE' | 'BOWL'
+    bowlTimer: 0,
+    bowlAutoDuration: 5.8,
+    tutorialAlpha: 1.0,
+    hasInteracted: false,
+    camX: 0,
+    camY: 0,
+    bowlSwirlBoost: 0,
+
+    // Visual animations for HUD collection pop
+    noodleCollectPop: 0,
+    garnishCollectPop: 0,
+    speedFlashTimer: 0,
+
+    // Collection 1: Escaped noodles
+    escapedNoodles: [],
+    // Collection 2: Collected garnishes & tomatoes
+    collectedGarnishes: [],
+    garnishCounts: { tomato: 0, shiso: 0, okra: 0, negi: 0, kamaboko: 0, carrot: 0 },
+
+    // Special Sparkling Stream unlocked every 5 escaped noodles
+    isSparklingCourse: false,
+    sparkleTier: 0,
+    justUnlockedSparkle: false
+  };
+
+  // Ambient background elements
+  const bgTrees = [];
+  for (let i = 0; i < 46; i++) {
+    bgTrees.push({
+      x: i * 165 + rand(-40, 40),
+      w: rand(18, 36),
+      tilt: rand(-0.06, 0.06),
+      phase: rand(0, Math.PI * 2),
+      layer: i % 2
+    });
+  }
+  const bgHydrangeas = [];
+  for (let i = 0; i < 20; i++) {
+    bgHydrangeas.push({
+      x: i * 360 + rand(30, 220),
+      y: i % 2 === 0 ? rand(130, 200) : rand(610, 710),
+      r: rand(34, 54),
+      color: ['#a6d4ff', '#c5b8ff', '#9be7e2', '#e2c2ff'][i % 4],
+      phase: rand(0, Math.PI * 2)
+    });
+  }
+  const sunBokeh = [];
+  for (let i = 0; i < 24; i++) {
+    sunBokeh.push({
+      rx: Math.random(),
+      ry: Math.random(),
+      r: rand(22, 68),
+      spd: rand(0.25, 0.7),
+      phase: rand(0, Math.PI * 2)
+    });
+  }
+
+  // Screen-space speed lines when dodge chain speeds up the flow!
+  const speedLines = [];
+  for (let i = 0; i < 28; i++) {
+    speedLines.push({
+      x: rand(0, 1400),
+      y: rand(125, VIEW_H - 40),
+      len: rand(70, 210),
+      spd: rand(900, 1650),
+      thick: rand(2, 5.2)
+    });
+  }
+
+  // =========================================================================
+  // Entities: Distinct Pink Ribbon Player, 10 White Companion Noodles, 3 Chopsticks, 30 Garnishes
+  // =========================================================================
+  function createSegments(x, y, count, spacing) {
+    const arr = [];
+    for (let i = 0; i < count; i++) {
+      arr.push({ x: x - i * spacing, y });
+    }
+    return arr;
+  }
+
+  // Player Noodle: Distinct Sakura-Pink color, longer & thicker, big Yellow Ribbon + Star badge!
+  const player = {
+    x: 240,
+    y: 340,
+    vx: 225,
+    vy: 0,
+    branch: 1,
+    segments: createSegments(240, 340, 16, 9.5),
+    garnishes: [],
+    garnishCharge: 0,    // 0..3 -> triggers Slippery Mode at 3!
+    slipperyTimer: 0,    // >0 means chopsticks visibly slip and drop off!
+    dodgeBoost: 0,       // Cumulative flow speed bonus from dodging chopsticks
+    dodgeChain: 0,       // Number of consecutive dodges (drives speed lines & wakes)
+    caughtBy: null,
+    escapeProgress: 0,
+    graceTimer: 0,
+    finished: false,
+    rank: 1,
+    bowlAngle: 0,
+    bowlRad: 96
+  };
+
+  // Fix 1 & Fix 2: All companions are pure white somen so Pink Player stands out 100%,
+  // AND they start spread smoothly down the flume (not clumped at the left edge!)
+  const companions = [];
+  function initCompanions() {
+    companions.length = 0;
+    for (let i = 0; i < COMPANION_COUNT; i++) {
+      // Spread from x=85 to x=670 so water flow & racing pack towards the right are immediately obvious
+      const sx = 85 + i * 62 + rand(-14, 14);
+      const info = getFlumeAt(sx, 1);
+      const lane = (((i * 3) % COMPANION_COUNT) / (COMPANION_COUNT - 1) * 2 - 1) * 0.78;
+      const sy = info.y + lane * (info.halfW - 22);
+      companions.push({
+        id: i,
+        x: sx,
+        y: sy,
+        vx: info.flow,
+        vy: 0,
+        branch: i % 2 === 0 ? -1 : 1,
+        laneTarget: lane,
+        laneTimer: rand(0.8, 2.4),
+        speedMul: rand(0.91, 1.08),
+        burstTimer: 0,
+        color: '#ffffff', // Pure white somen (contrasts sharply with player's Sakura-Pink + Big Ribbon/Star)
+        segments: createSegments(sx, sy, 11, 8.2),
+        caughtBy: null,
+        caughtTimer: 0,
+        graceTimer: 0,
+        finished: false,
+        bowlAngle: (i / COMPANION_COUNT) * Math.PI * 2,
+        bowlRad: rand(52, 172),
+        wigglePhase: rand(0, Math.PI * 2)
+      });
+    }
+  }
+
+  // Flowing garnishes & cherry tomatoes (30 active items)
+  const garnishes = [];
+  function spawnGarnish(item, minX, maxX) {
+    const x = rand(minX, maxX);
+    const branch = Math.random() < 0.5 ? -1 : 1;
+    const info = getFlumeAt(x, branch);
+    let type = GARNISH_TYPES[(Math.random() * GARNISH_TYPES.length) | 0];
+    if (x > STAGE2_END && Math.random() < 0.4) type = 'tomato';
+    item.x = x;
+    item.branch = branch;
+    item.lane = rand(-0.76, 0.76);
+    item.y = info.y + item.lane * (info.halfW - 24);
+    item.type = type;
+    item.rot = rand(0, Math.PI * 2);
+    item.rotSpd = rand(-2.2, 2.2);
+    item.bobPhase = rand(0, Math.PI * 2);
+    item.scale = 1.08;
+    return item;
+  }
+
+  function initGarnishes() {
+    garnishes.length = 0;
+    for (let i = 0; i < GARNISH_TOTAL; i++) {
+      const t = i / GARNISH_TOTAL;
+      const segStart = 380 + Math.pow(t, 0.86) * (FLUME_END - 560);
+      garnishes.push(spawnGarnish({}, segStart, Math.min(FLUME_END - 110, segStart + 220)));
+    }
+  }
+
+  // Up to 3 pairs of chopsticks — Fix 2: First pair immediately descends ahead of player right at start!
+  const chopsticks = [];
+  function initChopsticks() {
+    chopsticks.length = 0;
+    const firstX = 560;
+    const firstInfo = getFlumeAt(firstX, 1);
+
+    for (let i = 0; i < 3; i++) {
+      if (i === 0) {
+        // Immediate visible threat right in front of the player at game start!
+        chopsticks.push({
+          index: 0,
+          active: true,
+          fromBottom: false,
+          x: firstX,
+          y: firstInfo.y,
+          targetX: firstX,
+          targetY: firstInfo.y,
+          branch: 1,
+          state: 'AIM',     // Descending immediately on frame 1!
+          timer: 1.05,      // Clear telegraph descending from above -> snaps right in view
+          height: 0.92,
+          openness: 1.05,
+          slipAngle: 0,
+          slipSpread: 0,
+          slipSweat: 0,
+          dodgedChecked: false,
+          caughtTarget: null,
+          lacquerColor: '#c93b2b'
+        });
+      } else {
+        chopsticks.push({
+          index: i,
+          active: false,
+          fromBottom: i === 1,
+          x: 900 + i * 320,
+          y: 350,
+          targetX: 900 + i * 320,
+          targetY: 350,
+          branch: i % 2 === 0 ? 1 : -1,
+          state: 'WAIT',
+          timer: 0.4 + i * 0.4,
+          height: 1.15,
+          openness: 1,
+          slipAngle: 0,
+          slipSpread: 0,
+          slipSweat: 0,
+          dodgedChecked: false,
+          caughtTarget: null,
+          lacquerColor: ['#c93b2b', '#2f5d50', '#b86b28'][i]
+        });
+      }
+    }
+  }
+
+  // Water splashes, bursts, slip cartoons, and flying HUD collection icons
+  const streamDrops = [];
+  const fxParticles = [];
+  const ripples = [];
+  const slipSweatBursts = [];
+
+  function initStreamDrops() {
+    streamDrops.length = 0;
+    for (let i = 0; i < BASE_SPLASH_COUNT; i++) {
+      streamDrops.push({
+        offsetX: rand(-220, 1520),
+        lane: rand(-0.88, 0.88),
+        branch: i % 2 === 0 ? -1 : 1,
+        size: rand(2.8, 6.6),
+        hopPhase: rand(0, Math.PI * 2),
+        hopSpd: rand(5, 10),
+        speedMul: rand(0.9, 1.45)
+      });
+    }
+  }
+
+  function addSplashBurst(x, y, count, color = '#ffffff', speedScale = 1) {
+    for (let i = 0; i < count; i++) {
+      const ang = rand(0, Math.PI * 2);
+      const spd = rand(45, 195) * speedScale;
+      fxParticles.push({
+        kind: 'drop',
+        x,
+        y,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - rand(30, 95),
+        gravity: 320,
+        r: rand(3.0, 6.8),
+        color,
+        life: 0,
+        maxLife: rand(0.32, 0.65)
+      });
+    }
+  }
+
+  function addSparkleBurst(x, y, count, gold = false) {
+    const palette = gold
+      ? ['#fff4a3', '#ffd54f', '#ffffff', '#90f6ff']
+      : ['#ffffff', '#a3f7ff', '#ffe082', '#ff9ec4'];
+    for (let i = 0; i < count; i++) {
+      const ang = rand(0, Math.PI * 2);
+      const spd = rand(38, 175);
+      fxParticles.push({
+        kind: 'star',
+        x,
+        y,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 20,
+        gravity: 40,
+        r: rand(4.5, 10),
+        color: palette[i % palette.length],
+        life: 0,
+        maxLife: rand(0.45, 0.88)
+      });
+    }
+  }
+
+  function addDodgeSpeedRings(x, y, level) {
+    for (let k = 0; k < 2 + Math.min(2, level); k++) {
+      ripples.push({
+        x: x - k * 16,
+        y,
+        r: 12 + k * 6,
+        maxR: 68 + level * 14,
+        color: 'rgba(255, 250, 150, 0.92)',
+        thick: 4.5,
+        life: 0,
+        maxLife: 0.48
+      });
+    }
+    // Downstream speed jet droplets shooting backwards from player
+    for (let i = 0; i < 12; i++) {
+      fxParticles.push({
+        kind: 'jet',
+        x: x - rand(0, 20),
+        y: y + rand(-18, 18),
+        vx: -rand(180, 380),
+        vy: rand(-35, 35),
+        gravity: 0,
+        r: rand(16, 36),
+        color: '#ffffff',
+        life: 0,
+        maxLife: rand(0.25, 0.45)
+      });
+    }
+  }
+
+  function addChopstickSlipEffect(x, y) {
+    // Comic sweat drops & slippery rings flying off bewildered chopsticks!
+    for (let i = 0; i < 6; i++) {
+      const ang = -Math.PI * 0.85 + (i / 5) * Math.PI * 0.7;
+      slipSweatBursts.push({
+        x: x + Math.cos(ang) * 20,
+        y: y - 16 + Math.sin(ang) * 16,
+        vx: Math.cos(ang) * rand(90, 165),
+        vy: Math.sin(ang) * rand(90, 165) - 45,
+        rot: ang,
+        life: 0,
+        maxLife: 0.65
+      });
+    }
+    ripples.push({
+      x,
+      y,
+      r: 14,
+      maxR: 88,
+      color: 'rgba(130, 255, 250, 0.95)',
+      thick: 5,
+      life: 0,
+      maxLife: 0.52
+    });
+  }
+
+  function addRipple(x, y, maxR, color = 'rgba(255,255,255,0.75)', thick = 2.6) {
+    ripples.push({ x, y, r: 8, maxR, color, thick, life: 0, maxLife: 0.5 });
+  }
+
+  // =========================================================================
+  // Run Reset / Course Transition
+  // =========================================================================
+  function startNewRun() {
+    state.phase = 'RACE';
+    state.bowlTimer = 0;
+    state.justUnlockedSparkle = false;
+    state.sparkleTier = Math.floor(state.escapedNoodles.length / 5);
+    state.isSparklingCourse = state.sparkleTier >= 1;
+    state.speedFlashTimer = 0;
+
+    // Player starts clearly positioned at x=240 (away from extreme left edge) amidst flowing companions
+    const startX = 240;
+    const startInfo = getFlumeAt(startX, 1);
+    player.x = startX;
+    player.y = startInfo.y;
+    player.vx = startInfo.flow;
+    player.vy = 0;
+    player.branch = 1;
+    player.segments = createSegments(player.x, player.y, 16, 9.5);
+    player.garnishes = [];
+    player.garnishCharge = 0;
+    player.slipperyTimer = 0;
+    player.dodgeBoost = 0;
+    player.dodgeChain = 0;
+    player.caughtBy = null;
+    player.escapeProgress = 0;
+    player.graceTimer = 0.25;
+    player.finished = false;
+    player.rank = 1;
+
+    initCompanions();
+    initGarnishes();
+    initChopsticks();
+    fxParticles.length = 0;
+    ripples.length = 0;
+    slipSweatBursts.length = 0;
+
+    state.camX = 0;
+    state.camY = clamp(startInfo.y - VIEW_H * 0.52, -70, 180);
+  }
+
+  // =========================================================================
+  // Touch / Drag Input Handling (Tap & Drag only)
+  // =========================================================================
+  const pointer = {
+    active: false,
+    id: null,
+    sx: 0,
+    sy: 0,
+    prevSx: 0,
+    prevSy: 0,
+    dxAcc: 0,
+    dyAcc: 0
+  };
+
+  function toLogicalCoords(clientX, clientY) {
+    const rect = canvas.getBoundingClientRect();
+    const x = ((clientX - rect.left) / Math.max(1, rect.width)) * VIEW_W;
+    const y = ((clientY - rect.top) / Math.max(1, rect.height)) * VIEW_H;
+    return { x, y };
+  }
+
+  function getNextButtonRect() {
+    return { cx: VIEW_W - 104, cy: VIEW_H - 98, r: 58 };
+  }
+
+  function getSoundButtonRect() {
+    return { cx: VIEW_W - 38, cy: 48, r: 24 };
+  }
+
+  function onPointerDown(id, clientX, clientY) {
+    AudioSys.init();
+    state.hasInteracted = true;
+    const pt = toLogicalCoords(clientX, clientY);
+
+    const sb = getSoundButtonRect();
+    if (hypot(pt.x - sb.cx, pt.y - sb.cy) <= sb.r + 8) {
+      AudioSys.toggleMute();
+      return;
+    }
+
+    if (state.phase === 'BOWL' && state.bowlTimer > 0.65) {
+      const nb = getNextButtonRect();
+      if (hypot(pt.x - nb.cx, pt.y - nb.cy) <= nb.r + 16) {
+        AudioSys.playBreakFree();
+        startNewRun();
+        return;
+      }
+    }
+
+    if (!pointer.active) {
+      pointer.active = true;
+      pointer.id = id;
+      pointer.sx = pointer.prevSx = pt.x;
+      pointer.sy = pointer.prevSy = pt.y;
+      pointer.dxAcc = 0;
+      pointer.dyAcc = 0;
+    }
+  }
+
+  function onPointerMove(id, clientX, clientY) {
+    if (!pointer.active || pointer.id !== id) return;
+    const pt = toLogicalCoords(clientX, clientY);
+    pointer.dxAcc += pt.x - pointer.sx;
+    pointer.dyAcc += pt.y - pointer.sy;
+    pointer.prevSx = pointer.sx;
+    pointer.prevSy = pointer.sy;
+    pointer.sx = pt.x;
+    pointer.sy = pt.y;
+  }
+
+  function onPointerUp(id) {
+    if (pointer.active && pointer.id === id) {
+      pointer.active = false;
+      pointer.id = null;
+      pointer.dxAcc = 0;
+      pointer.dyAcc = 0;
+    }
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    onPointerDown(e.pointerId, e.clientX, e.clientY);
+  }, { passive: false });
+
+  window.addEventListener('pointermove', (e) => {
+    if (pointer.active && e.pointerId === pointer.id) {
+      e.preventDefault();
+      onPointerMove(e.pointerId, e.clientX, e.clientY);
+    }
+  }, { passive: false });
+
+  window.addEventListener('pointerup', (e) => onPointerUp(e.pointerId));
+  window.addEventListener('pointercancel', (e) => onPointerUp(e.pointerId));
+  window.addEventListener('contextmenu', (e) => e.preventDefault());
+
+  canvas.addEventListener('touchstart', (e) => {
+    AudioSys.init();
+    e.preventDefault();
+  }, { passive: false });
+
+  // =========================================================================
+  // Simulation & Mechanics Update
+  // =========================================================================
+  function updateChainSegments(segments, headX, headY, flowSpd, spacing, time, phaseOffset = 0) {
+    segments[0].x = headX;
+    segments[0].y = headY;
+    for (let i = 1; i < segments.length; i++) {
+      const prev = segments[i - 1];
+      const cur = segments[i];
+      cur.x -= flowSpd * 0.012; // Stream pulls tail cleanly upstream-to-downstream behind head
+      cur.y += Math.sin(time * 9.5 + i * 0.68 + phaseOffset) * 0.55;
+      const dx = cur.x - prev.x;
+      const dy = cur.y - prev.y;
+      const dist = hypot(dx, dy) || 0.001;
+      cur.x = prev.x + (dx / dist) * spacing;
+      cur.y = prev.y + (dy / dist) * spacing;
+    }
+  }
+
+  function triggerDodgeChainBoost() {
+    player.dodgeChain = Math.min(5, player.dodgeChain + 1);
+    // Noticeably faster flow with each dodged chopstick!
+    player.dodgeBoost = Math.min(220, player.dodgeBoost + 62);
+    player.vx += 55;
+    state.speedFlashTimer = 1.15;
+    addDodgeSpeedRings(player.x, player.y, player.dodgeChain);
+    AudioSys.playDodgeBoost(Math.min(3, player.dodgeChain - 1));
+  }
+
+  function enterGoalBowl() {
+    if (player.finished) return;
+    player.finished = true;
+    state.phase = 'BOWL';
+    state.bowlTimer = 0;
+
+    let ahead = 0;
+    for (const c of companions) {
+      if (c.finished || c.x >= FLUME_END) ahead++;
+    }
+    player.rank = 1 + ahead;
+    player.bowlAngle = Math.atan2(player.y - BOWL_Y, player.x - BOWL_X);
+    player.bowlRad = 115;
+
+    state.escapedNoodles.push({
+      garnishes: player.garnishes.slice(0, 6),
+      sparkle: state.isSparklingCourse,
+      bowlAngle: rand(0, Math.PI * 2),
+      bowlRad: rand(46, 176),
+      spd: rand(0.95, 1.45)
+    });
+    state.noodleCollectPop = 1.0;
+
+    const milestone5 = state.escapedNoodles.length % 5 === 0;
+    if (milestone5) {
+      state.justUnlockedSparkle = true;
+      addSparkleBurst(BOWL_X, BOWL_Y, 40, true);
+    }
+    addSplashBurst(BOWL_X - 140, BOWL_Y - 10, 26, '#ffffff', 1.25);
+    AudioSys.playGoal(player.rank, milestone5);
+
+    const confettiCount = player.rank <= 3 ? 30 : 18;
+    addSparkleBurst(BOWL_X, BOWL_Y - 60, confettiCount, player.rank === 1 || milestone5);
+  }
+
+  function updatePlayer(dt) {
+    const dragDX = pointer.dxAcc;
+    const dragDY = pointer.dyAcc;
+    pointer.dxAcc = 0;
+    pointer.dyAcc = 0;
+
+    if (state.noodleCollectPop > 0) state.noodleCollectPop = Math.max(0, state.noodleCollectPop - dt * 2.2);
+    if (state.garnishCollectPop > 0) state.garnishCollectPop = Math.max(0, state.garnishCollectPop - dt * 2.8);
+    if (state.speedFlashTimer > 0) state.speedFlashTimer = Math.max(0, state.speedFlashTimer - dt);
+
+    if (state.hasInteracted && state.tutorialAlpha > 0) {
+      state.tutorialAlpha = Math.max(0, state.tutorialAlpha - dt * 1.4);
+    } else if (state.time > 5.0 && state.tutorialAlpha > 0) {
+      state.tutorialAlpha = Math.max(0, state.tutorialAlpha - dt * 0.5);
+    }
+
+    if (player.graceTimer > 0) player.graceTimer -= dt;
+    if (player.slipperyTimer > 0) {
+      player.slipperyTimer = Math.max(0, player.slipperyTimer - dt);
+      if (Math.random() < dt * 22) {
+        addSparkleBurst(player.x + rand(-22, 12), player.y + rand(-12, 12), 1, true);
+      }
+    }
+
+    // Dodge speed chain decays gently so consecutive dodges stack visibly!
+    if (player.dodgeBoost > 0) {
+      player.dodgeBoost = Math.max(0, player.dodgeBoost - dt * 16);
+      if (player.dodgeBoost < 18) {
+        player.dodgeChain = 0;
+      } else {
+        player.dodgeChain = Math.max(1, Math.ceil(player.dodgeBoost / 50));
+      }
+    }
+
+    if (state.phase === 'BOWL') {
+      const dragMag = hypot(dragDX, dragDY);
+      if (dragMag > 1) {
+        state.bowlSwirlBoost = clamp(state.bowlSwirlBoost + dragMag * 0.015, 0, 2.4);
+        if (Math.random() < 0.35) {
+          addSplashBurst(pointer.sx + state.camX, pointer.sy + state.camY, 2, '#e3fbff', 0.55);
+        }
+      }
+      state.bowlSwirlBoost = Math.max(0, state.bowlSwirlBoost - dt * 1.1);
+
+      const angularSpd = 1.65 + state.bowlSwirlBoost;
+      player.bowlAngle += angularSpd * dt;
+      player.bowlRad = lerp(player.bowlRad, 106 + Math.sin(state.time * 2.2) * 24, dt * 3);
+      player.x = lerp(player.x, BOWL_X + Math.cos(player.bowlAngle) * player.bowlRad, dt * 6);
+      player.y = lerp(player.y, BOWL_Y + Math.sin(player.bowlAngle) * player.bowlRad * 0.82, dt * 6);
+      updateChainSegments(player.segments, player.x, player.y, 65, 9.2, state.time);
+      return;
+    }
+
+    // Pinched by chopsticks: wiggle via drag (or slip free automatically if slippery activates / idle)
+    if (player.caughtBy) {
+      const cp = player.caughtBy;
+
+      // If player somehow activates slippery while held, chopsticks immediately slip & drop!
+      if (player.slipperyTimer > 0) {
+        cp.caughtTarget = null;
+        cp.state = 'SLIP';
+        cp.timer = 0.78;
+        cp.openness = 1.75;
+        cp.slipAngle = 0.45;
+        cp.slipSweat = 1.0;
+        player.caughtBy = null;
+        player.escapeProgress = 0;
+        player.graceTimer = 1.2;
+        addChopstickSlipEffect(cp.x, cp.y);
+        AudioSys.playChopstickSlip();
+        return;
+      }
+
+      const wiggleAmt = hypot(dragDX, dragDY);
+      player.escapeProgress += (wiggleAmt / 30) + dt * 0.76;
+      if (wiggleAmt > 3) {
+        cp.slipAngle = Math.sin(state.time * 42) * 0.16;
+        if (Math.random() < 0.45) {
+          addSplashBurst(player.x, player.y, 2, '#ffffff', 0.65);
+          AudioSys.playWiggle();
+        }
+      }
+      player.x = cp.x + Math.sin(state.time * 38) * 7;
+      player.y = cp.y - 16 + Math.cos(state.time * 30) * 3;
+      updateChainSegments(player.segments, player.x, player.y, 120, 9.5, state.time);
+
+      if (player.escapeProgress >= 1) {
+        cp.caughtTarget = null;
+        cp.state = 'LIFT';
+        cp.timer = 0.45;
+        cp.slipAngle = 0;
+        player.caughtBy = null;
+        player.escapeProgress = 0;
+        player.graceTimer = 1.25;
+        player.vx += 95;
+        addSplashBurst(player.x, player.y, 16, '#ffffff', 1.05);
+        addRipple(player.x, player.y, 56);
+        AudioSys.playBreakFree();
+      }
+      return;
+    }
+
+    const preSplit = getSplitFactor(player.x);
+    if (preSplit < 0.48) {
+      const midY = getBaseCenterY(player.x);
+      player.branch = player.y < midY ? -1 : 1;
+    }
+
+    const info = getFlumeAt(player.x, player.branch);
+    const sparkleBonus = state.isSparklingCourse ? 32 : 0;
+    const targetFlow = info.flow + player.dodgeBoost + sparkleBonus + (player.slipperyTimer > 0 ? 58 : 0);
+
+    let steerX = dragDX * 1.48;
+    let steerY = dragDY * 1.48;
+    if (pointer.active) {
+      const worldTouchX = pointer.sx + state.camX;
+      const worldTouchY = pointer.sy + state.camY;
+      const toFingerX = worldTouchX - player.x;
+      const toFingerY = worldTouchY - player.y;
+      steerX += clamp(toFingerX * 0.48, -140, 175) * dt;
+      steerY += clamp(toFingerY * 0.68, -200, 200) * dt;
+    }
+
+    player.vx = lerp(player.vx, targetFlow, dt * 4.8);
+    player.x += player.vx * dt + steerX;
+    player.y += steerY;
+
+    const minRunX = Math.max(75, state.camX + 65);
+    const maxRunX = Math.min(FLUME_END + 30, state.camX + VIEW_W - 110);
+    player.x = clamp(player.x, minRunX, maxRunX);
+
+    const updatedInfo = getFlumeAt(player.x, player.branch);
+    const wallMargin = updatedInfo.halfW - 18;
+    if (!pointer.active) {
+      player.y = lerp(player.y, updatedInfo.y + Math.sin(state.time * 1.8) * 22, dt * 1.6);
+    }
+    player.y = clamp(player.y, updatedInfo.y - wallMargin, updatedInfo.y + wallMargin);
+
+    updateChainSegments(player.segments, player.x, player.y, player.vx, 9.5, state.time);
+
+    if (player.x >= FLUME_END) {
+      enterGoalBowl();
+    }
+  }
+
+  function updateCompanions(dt) {
+    for (const c of companions) {
+      if (c.graceTimer > 0) c.graceTimer -= dt;
+      if (c.burstTimer > 0) c.burstTimer -= dt;
+
+      if (c.finished) {
+        c.bowlAngle += (1.35 + (c.id % 3) * 0.2 + state.bowlSwirlBoost * 0.8) * dt;
+        const tx = BOWL_X + Math.cos(c.bowlAngle) * c.bowlRad;
+        const ty = BOWL_Y + Math.sin(c.bowlAngle) * c.bowlRad * 0.82;
+        c.x = lerp(c.x, tx, dt * 4.5);
+        c.y = lerp(c.y, ty, dt * 4.5);
+        updateChainSegments(c.segments, c.x, c.y, 55, 8, state.time, c.wigglePhase);
+        continue;
+      }
+
+      if (c.caughtBy) {
+        c.caughtTimer -= dt;
+        c.x = c.caughtBy.x + Math.sin(state.time * 36 + c.id) * 5;
+        c.y = c.caughtBy.y - 12;
+        updateChainSegments(c.segments, c.x, c.y, 90, 8.2, state.time, c.wigglePhase);
+        if (c.caughtTimer <= 0) {
+          c.caughtBy.caughtTarget = null;
+          c.caughtBy.state = 'LIFT';
+          c.caughtBy.timer = 0.4;
+          c.caughtBy = null;
+          c.graceTimer = 1.1;
+          addSplashBurst(c.x, c.y, 8, '#ffffff', 0.8);
+        }
+        continue;
+      }
+
+      const distFromPlayer = c.x - player.x;
+      let rubber = 1.0;
+      if (state.phase === 'RACE') {
+        if (distFromPlayer > 540) rubber = 0.86;
+        else if (distFromPlayer < -480) rubber = 1.18;
+      } else {
+        rubber = 1.45;
+      }
+
+      const info = getFlumeAt(c.x, c.branch);
+      c.laneTimer -= dt;
+      if (c.laneTimer <= 0) {
+        c.laneTimer = rand(0.9, 2.3);
+        c.laneTarget = rand(-0.76, 0.76);
+        if (Math.random() < 0.25) c.burstTimer = rand(0.5, 1.1);
+      }
+
+      if (info.split < 0.35) {
+        c.branch = c.laneTarget < 0 ? -1 : 1;
+      }
+
+      const spd = info.flow * c.speedMul * rubber + (c.burstTimer > 0 ? 48 : 0) + (state.isSparklingCourse ? 22 : 0);
+      c.vx = lerp(c.vx, spd, dt * 3.5);
+      c.x += c.vx * dt;
+
+      const nextInfo = getFlumeAt(c.x, c.branch);
+      const targetY = nextInfo.y + c.laneTarget * (nextInfo.halfW - 18);
+      c.y = lerp(c.y, targetY, dt * 3.2);
+      c.y = clamp(c.y, nextInfo.y - (nextInfo.halfW - 14), nextInfo.y + (nextInfo.halfW - 14));
+
+      updateChainSegments(c.segments, c.x, c.y, c.vx, 8.2, state.time, c.wigglePhase);
+
+      if (c.x >= FLUME_END) {
+        c.finished = true;
+        addSplashBurst(BOWL_X - 135, BOWL_Y + rand(-30, 30), 7, '#e8fbff', 0.75);
+      }
+    }
+  }
+
+  function updateGarnishes(dt) {
+    // Chain mechanic: faster flow speed expands garnish magnetic pickup radius!
+    const speedRatio = clamp((player.vx - 215) / 220, 0, 1.6);
+    const pickupRadius = 38 + speedRatio * 34 + (player.slipperyTimer > 0 ? 18 : 0);
+
+    for (const g of garnishes) {
+      const info = getFlumeAt(g.x, g.branch);
+      g.x += info.flow * 0.52 * dt;
+      g.rot += g.rotSpd * dt;
+      g.bobPhase += dt * 4.2;
+      const targetY = info.y + g.lane * (info.halfW - 22) + Math.sin(g.bobPhase) * 5;
+      g.y = lerp(g.y, targetY, dt * 6);
+
+      if (g.x >= FLUME_END - 30 || g.x < state.camX - 240) {
+        const minSpawn = Math.min(FLUME_END - 220, Math.max(state.camX + VIEW_W * 0.72, 420));
+        const maxSpawn = Math.min(FLUME_END - 80, minSpawn + 1300);
+        if (minSpawn < FLUME_END - 140) {
+          spawnGarnish(g, minSpawn, Math.max(minSpawn + 90, maxSpawn));
+        } else {
+          spawnGarnish(g, 420, FLUME_END - 160);
+        }
+        continue;
+      }
+
+      if (state.phase === 'RACE' && !player.caughtBy) {
+        const d = hypot(player.x - g.x, player.y - g.y);
+        if (d < pickupRadius + 20) {
+          g.x = lerp(g.x, player.x, dt * 15);
+          g.y = lerp(g.y, player.y, dt * 15);
+        }
+        if (d < 34 + speedRatio * 12) {
+          player.garnishes.push(g.type);
+          state.collectedGarnishes.push(g.type);
+          state.garnishCounts[g.type] = (state.garnishCounts[g.type] || 0) + 1;
+          state.garnishCollectPop = 1.0;
+
+          addSparkleBurst(g.x, g.y, 8, false);
+          addRipple(g.x, g.y, 38);
+
+          if (player.slipperyTimer <= 0) {
+            player.garnishCharge++;
+            AudioSys.playGarnish(player.garnishCharge);
+            // Every 3 garnishes -> Slippery Bubble Barrier where chopsticks visibly slip & drop!
+            if (player.garnishCharge >= 3) {
+              player.garnishCharge = 0;
+              player.slipperyTimer = 5.4;
+              addSparkleBurst(player.x, player.y, 24, true);
+              AudioSys.playSlipperyStart();
+
+              // Immediately force an incoming chopstick strike ahead so the 5yo gets to watch chopsticks slip off!
+              const demoCp = chopsticks[0];
+              if (demoCp && demoCp.state === 'WAIT') {
+                pickChopstickTarget(demoCp, 0, true);
+              }
+            }
+          } else {
+            player.slipperyTimer = Math.min(6.0, player.slipperyTimer + 0.55);
+            AudioSys.playGarnish(3);
+          }
+
+          const aheadMin = Math.min(FLUME_END - 200, player.x + VIEW_W * 0.72);
+          const aheadMax = Math.min(FLUME_END - 70, aheadMin + 1080);
+          spawnGarnish(g, aheadMin, Math.max(aheadMin + 80, aheadMax));
+        }
+      }
+    }
+  }
+
+  function pickChopstickTarget(cp, idx, aimDirectAtPlayer = false) {
+    const anchorX = state.phase === 'RACE' ? player.x : state.camX + 400;
+    const lookAhead = aimDirectAtPlayer ? 250 : (290 + idx * 185 + rand(15, 110));
+    const tx = clamp(anchorX + lookAhead, 420, FLUME_END - 160);
+    const stageAtTarget = getStageIndex(tx);
+    if (idx > stageAtTarget) {
+      cp.active = false;
+      cp.timer = 0.3;
+      return;
+    }
+    cp.active = true;
+    const split = getSplitFactor(tx);
+    if (split > 0.25) {
+      cp.branch = idx === 0 ? player.branch : (Math.random() < 0.5 ? -1 : 1);
+    } else {
+      cp.branch = player.branch;
+    }
+    const info = getFlumeAt(tx, cp.branch);
+    cp.targetX = tx;
+    const aimBias = (idx === 0 || aimDirectAtPlayer)
+      ? clamp(player.y - getFlumeAt(player.x, player.branch).y, -info.halfW + 22, info.halfW - 22)
+      : rand(-info.halfW + 22, info.halfW - 22);
+    cp.targetY = info.y + aimBias;
+    cp.x = cp.targetX;
+    cp.y = cp.targetY;
+    cp.height = 1.05;
+    cp.openness = 1.08;
+    cp.slipAngle = 0;
+    cp.slipSpread = 0;
+    cp.slipSweat = 0;
+    cp.dodgedChecked = false;
+    cp.state = 'AIM';
+    cp.timer = stageAtTarget === 0 ? 0.92 : stageAtTarget === 1 ? 0.80 : 0.70;
+    AudioSys.playChopstickAim();
+  }
+
+  function triggerChopstickSlip(cp) {
+    cp.caughtTarget = null;
+    cp.state = 'SLIP';
+    cp.timer = 0.82;
+    cp.openness = 1.85;
+    cp.slipAngle = (Math.random() < 0.5 ? -1 : 1) * 0.42;
+    cp.slipSpread = 1.0;
+    cp.slipSweat = 1.0;
+    cp.dodgedChecked = true;
+
+    // Slipping chopsticks ALSO triggers a speed boost + joyful sparkles!
+    triggerDodgeChainBoost();
+    addChopstickSlipEffect(cp.x, cp.y);
+    addSparkleBurst(player.x, player.y, 18, true);
+    addSplashBurst(cp.x, cp.y, 16, '#ffffff', 1.25);
+    AudioSys.playChopstickSlip();
+  }
+
+  function updateChopsticks(dt) {
+    if (state.phase === 'BOWL') {
+      for (const cp of chopsticks) {
+        cp.height = lerp(cp.height, 1.25, dt * 5);
+        cp.active = false;
+      }
+      return;
+    }
+
+    const curStage = getStageIndex(player.x + 260);
+
+    for (let i = 0; i < chopsticks.length; i++) {
+      const cp = chopsticks[i];
+
+      if (cp.x < state.camX - 120 && cp.state !== 'HOLD' && cp.state !== 'SLIP') {
+        cp.state = 'WAIT';
+        cp.timer = 0.12 + i * 0.18;
+      }
+
+      if (cp.state === 'WAIT') {
+        cp.height = lerp(cp.height, 1.18, dt * 6);
+        cp.timer -= dt;
+        if (cp.timer <= 0) {
+          if (i <= curStage) {
+            pickChopstickTarget(cp, i, player.slipperyTimer > 0 && i === 0);
+          } else {
+            cp.active = false;
+            cp.timer = 0.25;
+          }
+        }
+        continue;
+      }
+
+      if (!cp.active) continue;
+
+      if (cp.state === 'AIM') {
+        // Track player slightly during early descent so threat is unmistakable!
+        if (cp.timer > 0.36 && (i === 0 || player.slipperyTimer > 0)) {
+          const info = getFlumeAt(cp.x, cp.branch);
+          const desiredY = clamp(player.y, info.y - info.halfW + 20, info.y + info.halfW - 20);
+          cp.y = lerp(cp.y, desiredY, dt * (player.slipperyTimer > 0 ? 5.2 : 2.8));
+        }
+        // Visibly descend from top of screen toward target water spot
+        cp.height = lerp(cp.height, 0.32, dt * 3.8);
+        cp.openness = 1.05 + Math.sin(state.time * 14) * 0.08;
+        cp.timer -= dt;
+        if (cp.timer <= 0) {
+          cp.state = 'STRIKE';
+          cp.timer = 0.16;
+        }
+      } else if (cp.state === 'STRIKE') {
+        cp.height = lerp(cp.height, 0.0, dt * 20);
+        cp.timer -= dt;
+        if (cp.timer <= 0) {
+          cp.height = 0;
+          cp.state = 'PINCH';
+          cp.timer = 0.28;
+          cp.openness = 0.13;
+          AudioSys.playChopstickSnap();
+          addSplashBurst(cp.x, cp.y, 11, '#e8fbff', 0.9);
+          addRipple(cp.x, cp.y, 50);
+
+          const distP = hypot(player.x - cp.x, player.y - cp.y);
+          // Wider trigger radius for Slippery Mode so 5yo reliably sees chopsticks grab & slip off!
+          const hitRadius = player.slipperyTimer > 0 ? 64 : 36;
+
+          if (!player.caughtBy && player.graceTimer <= 0 && distP < hitRadius) {
+            if (player.slipperyTimer > 0) {
+              triggerChopstickSlip(cp);
+            } else {
+              player.caughtBy = cp;
+              player.escapeProgress = 0;
+              cp.caughtTarget = 'player';
+              cp.state = 'HOLD';
+              cp.timer = 2.5;
+            }
+          } else {
+            // Dodged chopsticks! Trigger visible speed line chain!
+            if (distP < 185 && !cp.dodgedChecked) {
+              cp.dodgedChecked = true;
+              triggerDodgeChainBoost();
+            }
+
+            // Companion white noodles can get pinched
+            for (const c of companions) {
+              if (!c.finished && !c.caughtBy && c.graceTimer <= 0 && hypot(c.x - cp.x, c.y - cp.y) < 32) {
+                c.caughtBy = cp;
+                c.caughtTimer = rand(0.65, 1.1);
+                cp.caughtTarget = c;
+                cp.state = 'HOLD';
+                cp.timer = 1.3;
+                break;
+              }
+            }
+          }
+        }
+      } else if (cp.state === 'PINCH') {
+        cp.openness = 0.13;
+        const distP = hypot(player.x - cp.x, player.y - cp.y);
+
+        // If slippery player touches closed chopsticks during PINCH, slip them right open!
+        if (player.slipperyTimer > 0 && distP < 60) {
+          triggerChopstickSlip(cp);
+          continue;
+        }
+
+        if (!cp.dodgedChecked && !player.caughtBy && distP >= 36 && distP < 175) {
+          cp.dodgedChecked = true;
+          triggerDodgeChainBoost();
+        }
+        cp.timer -= dt;
+        if (cp.timer <= 0) {
+          cp.state = 'LIFT';
+          cp.timer = 0.42;
+        }
+      } else if (cp.state === 'HOLD') {
+        cp.height = lerp(cp.height, 0.22, dt * 6);
+        cp.openness = 0.12;
+        if (!cp.caughtTarget) {
+          cp.state = 'LIFT';
+          cp.timer = 0.4;
+        }
+      } else if (cp.state === 'SLIP') {
+        // Dramatic comical slip animation: chopsticks splay wide apart, wobble wildly, and bounce up empty-handed!
+        cp.height = lerp(cp.height, 0.62, dt * 4.2);
+        cp.openness = 1.85 + Math.sin(state.time * 34) * 0.35;
+        cp.slipAngle = Math.sin(state.time * 28) * 0.48;
+        cp.timer -= dt;
+        if (cp.timer <= 0) {
+          cp.state = 'WAIT';
+          cp.timer = 0.25;
+        }
+      } else if (cp.state === 'LIFT') {
+        cp.height = lerp(cp.height, 1.18, dt * 5);
+        cp.openness = lerp(cp.openness, 1.0, dt * 6);
+        cp.timer -= dt;
+        if (cp.timer <= 0) {
+          cp.state = 'WAIT';
+          cp.timer = 0.15 + i * 0.15;
+        }
+      }
+    }
+  }
+
+  function updateParticlesAndCamera(dt) {
+    for (const d of streamDrops) {
+      const worldX = state.camX + d.offsetX;
+      const info = getFlumeAt(clamp(worldX, 0, FLUME_END), d.branch);
+      d.offsetX += (info.flow * d.speedMul + player.dodgeBoost * 0.4 - (state.phase === 'RACE' ? player.vx * 0.32 : 0)) * dt;
+      d.hopPhase += d.hopSpd * dt;
+      if (d.offsetX > VIEW_W + 220 || worldX > FLUME_END + 60) {
+        d.offsetX = rand(-180, 60);
+        d.lane = rand(-0.88, 0.88);
+        d.branch = Math.random() < 0.5 ? -1 : 1;
+      } else if (d.offsetX < -220) {
+        d.offsetX = VIEW_W + rand(20, 160);
+      }
+    }
+
+    // Update screen-space speed lines during dodge speed chain or slippery dash
+    const speedIntensity = clamp(player.dodgeBoost / 120 + (player.slipperyTimer > 0 ? 0.55 : 0), 0, 1.5);
+    if (speedIntensity > 0.08 && state.phase === 'RACE') {
+      for (const sl of speedLines) {
+        sl.x -= sl.spd * (0.7 + speedIntensity * 0.65) * dt;
+        if (sl.x + sl.len < -40) {
+          sl.x = VIEW_W + rand(20, 260);
+          sl.y = rand(120, VIEW_H - 36);
+          sl.len = rand(80, 230);
+        }
+      }
+    }
+
+    for (let i = slipSweatBursts.length - 1; i >= 0; i--) {
+      const sw = slipSweatBursts[i];
+      sw.life += dt;
+      if (sw.life >= sw.maxLife) {
+        slipSweatBursts.splice(i, 1);
+        continue;
+      }
+      sw.vy += 260 * dt;
+      sw.x += sw.vx * dt;
+      sw.y += sw.vy * dt;
+    }
+
+    if (state.camX + VIEW_W > FLUME_END - 240) {
+      if (Math.random() < dt * 35) {
+        const wy = getBaseCenterY(FLUME_END) + rand(-75, 75);
+        addSplashBurst(FLUME_END + rand(-15, 75), wy, 1, state.isSparklingCourse ? '#fff7c2' : '#ffffff', 0.7);
+      }
+    }
+
+    if (state.isSparklingCourse && Math.random() < dt * (16 + state.sparkleTier * 4)) {
+      const sx = clamp(state.camX + rand(60, VIEW_W - 60), 40, FLUME_END);
+      const br = Math.random() < 0.5 ? -1 : 1;
+      const info = getFlumeAt(sx, br);
+      fxParticles.push({
+        kind: 'star',
+        x: sx,
+        y: info.y + rand(-info.halfW + 10, info.halfW - 10),
+        vx: info.flow * 0.35,
+        vy: rand(-22, 12),
+        gravity: 0,
+        r: rand(3.5, 7.5),
+        color: Math.random() < 0.6 ? '#fff2a6' : '#ffffff',
+        life: 0,
+        maxLife: rand(0.45, 0.85)
+      });
+    }
+
+    for (let i = fxParticles.length - 1; i >= 0; i--) {
+      const p = fxParticles[i];
+      p.life += dt;
+      if (p.life >= p.maxLife) {
+        fxParticles.splice(i, 1);
+        continue;
+      }
+      p.vy += p.gravity * dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+    }
+
+    for (let i = ripples.length - 1; i >= 0; i--) {
+      const r = ripples[i];
+      r.life += dt;
+      if (r.life >= r.maxLife) {
+        ripples.splice(i, 1);
+        continue;
+      }
+      r.r = lerp(8, r.maxR, r.life / r.maxLife);
+    }
+
+    for (const en of state.escapedNoodles) {
+      en.bowlAngle += (en.spd + state.bowlSwirlBoost * 0.7) * dt;
+    }
+
+    if (state.phase === 'RACE') {
+      const targetX = clamp(player.x - VIEW_W * 0.28, 0, BOWL_X + BOWL_R + 90 - VIEW_W);
+      const targetY = clamp(player.y - VIEW_H * 0.53, -80, 195);
+      state.camX = lerp(state.camX, targetX, dt * 6.5);
+      state.camY = lerp(state.camY, targetY, dt * 5.0);
+    } else {
+      const targetX = BOWL_X - VIEW_W * 0.54;
+      const targetY = BOWL_Y - VIEW_H * 0.54;
+      state.camX = lerp(state.camX, targetX, dt * 4.2);
+      state.camY = lerp(state.camY, targetY, dt * 4.2);
+
+      state.bowlTimer += dt;
+      if (state.bowlTimer >= state.bowlAutoDuration) {
+        startNewRun();
+      }
+    }
+
+    const stageRatio = state.phase === 'BOWL'
+      ? 0.85
+      : clamp((player.vx - 210) / 260, 0, 1.3);
+    AudioSys.updateStream(dt, state.time, stageRatio, state.isSparklingCourse);
+  }
+
+  // =========================================================================
+  // Rendering (100% Vector Canvas Art, ZERO Text / Letters / Digits)
+  // =========================================================================
+  function drawStar(cx, cy, rOuter, rInner, fill, stroke, lineW = 2) {
+    ctx.beginPath();
+    for (let i = 0; i < 5; i++) {
+      const a1 = (i / 5) * Math.PI * 2 - Math.PI / 2;
+      const a2 = a1 + Math.PI / 5;
+      if (i === 0) ctx.moveTo(cx + Math.cos(a1) * rOuter, cy + Math.sin(a1) * rOuter);
+      else ctx.lineTo(cx + Math.cos(a1) * rOuter, cy + Math.sin(a1) * rOuter);
+      ctx.lineTo(cx + Math.cos(a2) * rInner, cy + Math.sin(a2) * rInner);
+    }
+    ctx.closePath();
+    if (fill) {
+      ctx.fillStyle = fill;
+      ctx.fill();
+    }
+    if (stroke) {
+      ctx.strokeStyle = stroke;
+      ctx.lineWidth = lineW;
+      ctx.stroke();
+    }
+  }
+
+  function drawBackground() {
+    const stageMix = clamp(state.camX / (FLUME_END - 800), 0, 1);
+    const grad = ctx.createLinearGradient(0, 0, 0, VIEW_H);
+    if (state.isSparklingCourse) {
+      grad.addColorStop(0, '#eefbe3');
+      grad.addColorStop(0.5, '#c4f2e3');
+      grad.addColorStop(1, '#9be0e8');
+    } else if (stageMix < 0.5) {
+      grad.addColorStop(0, '#e3f7d9');
+      grad.addColorStop(1, '#b3e3c4');
+    } else {
+      grad.addColorStop(0, '#d2f2ee');
+      grad.addColorStop(1, '#99d5e3');
+    }
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+
+    for (const b of sunBokeh) {
+      const bx = ((b.rx * 1800 - state.camX * 0.18 + Math.sin(state.time * b.spd + b.phase) * 36) % (VIEW_W + 160) + (VIEW_W + 160)) % (VIEW_W + 160) - 80;
+      const by = b.ry * VIEW_H + Math.cos(state.time * b.spd + b.phase) * 18;
+      ctx.fillStyle = state.isSparklingCourse ? 'rgba(255, 248, 196, 0.25)' : 'rgba(255, 255, 230, 0.18)';
+      ctx.beginPath();
+      ctx.arc(bx, by, b.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    for (const t of bgTrees) {
+      const parallax = t.layer === 0 ? 0.24 : 0.42;
+      const sx = t.x - state.camX * parallax;
+      if (sx < -80 || sx > VIEW_W + 80) continue;
+      const sway = Math.sin(state.time * 1.3 + t.phase) * (t.layer === 0 ? 6 : 11);
+
+      ctx.save();
+      ctx.translate(sx, VIEW_H);
+      ctx.rotate(t.tilt + sway * 0.002);
+      ctx.fillStyle = t.layer === 0 ? 'rgba(116, 184, 130, 0.34)' : 'rgba(88, 166, 110, 0.44)';
+      ctx.fillRect(-t.w * 0.5, -VIEW_H - 40, t.w, VIEW_H + 60);
+
+      ctx.fillStyle = 'rgba(220, 248, 215, 0.35)';
+      for (let ny = -110; ny > -VIEW_H; ny -= 145) {
+        ctx.fillRect(-t.w * 0.56, ny, t.w * 1.12, 4);
+      }
+      ctx.restore();
+    }
+
+    for (const h of bgHydrangeas) {
+      const hx = h.x - state.camX * 0.55;
+      const hy = h.y - state.camY * 0.4 + Math.sin(state.time * 1.6 + h.phase) * 4;
+      if (hx < -90 || hx > VIEW_W + 90) continue;
+
+      ctx.fillStyle = 'rgba(66, 148, 92, 0.55)';
+      ctx.beginPath();
+      ctx.ellipse(hx - 18, hy + 16, 26, 14, -0.4, 0, Math.PI * 2);
+      ctx.ellipse(hx + 20, hy + 14, 26, 14, 0.4, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = h.color;
+      ctx.globalAlpha = 0.65;
+      for (let k = 0; k < 7; k++) {
+        const ang = (k / 7) * Math.PI * 2 + h.phase;
+        const px = hx + Math.cos(ang) * (h.r * 0.46);
+        const py = hy + Math.sin(ang) * (h.r * 0.42);
+        ctx.beginPath();
+        ctx.arc(px, py, h.r * 0.38, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.beginPath();
+      ctx.arc(hx, hy, h.r * 0.42, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  function drawBambooChannelPass(xStart, xEnd, branch, pass) {
+    const step = 28;
+    const pts = [];
+    for (let x = xStart; x <= xEnd; x += step) {
+      const cx = Math.min(x, FLUME_END);
+      const info = getFlumeAt(cx, branch);
+      pts.push({ x: cx, y: info.y, hw: info.halfW, stage: info.stage });
+      if (cx === FLUME_END) break;
+    }
+    if (pts.length < 2) return;
+
+    const buildRibbonPath = (extraW, yShift = 0) => {
+      ctx.beginPath();
+      for (let i = 0; i < pts.length; i++) {
+        const p = pts[i];
+        const py = p.y - p.hw - extraW + yShift;
+        if (i === 0) ctx.moveTo(p.x, py);
+        else ctx.lineTo(p.x, py);
+      }
+      for (let i = pts.length - 1; i >= 0; i--) {
+        const p = pts[i];
+        const py = p.y + p.hw + extraW + yShift;
+        ctx.lineTo(p.x, py);
+      }
+      ctx.closePath();
+    };
+
+    if (pass === 'OUTER') {
+      buildRibbonPath(19, 13);
+      ctx.fillStyle = 'rgba(34, 88, 56, 0.22)';
+      ctx.fill();
+
+      buildRibbonPath(17, 0);
+      ctx.fillStyle = '#3f9142';
+      ctx.fill();
+
+      buildRibbonPath(10, 0);
+      ctx.fillStyle = '#68bd59';
+      ctx.fill();
+
+      buildRibbonPath(4, 0);
+      ctx.fillStyle = '#dff0c2';
+      ctx.fill();
+    } else if (pass === 'WATER') {
+      buildRibbonPath(0, 0);
+      ctx.fillStyle = state.isSparklingCourse ? '#52e4f7' : '#4bc8ee';
+      ctx.fill();
+
+      buildRibbonPath(-14, 0);
+      ctx.fillStyle = state.isSparklingCourse ? 'rgba(195, 255, 252, 0.62)' : 'rgba(148, 236, 255, 0.52)';
+      ctx.fill();
+
+      ctx.save();
+      buildRibbonPath(0, 0);
+      ctx.clip();
+
+      // Bamboo node joints
+      const firstNode = Math.ceil(xStart / 240) * 240;
+      for (let nx = firstNode; nx <= Math.min(xEnd, FLUME_END - 20); nx += 240) {
+        const nInfo = getFlumeAt(nx, branch);
+        ctx.strokeStyle = 'rgba(42, 122, 84, 0.26)';
+        ctx.lineWidth = 7;
+        ctx.beginPath();
+        ctx.ellipse(nx, nInfo.y, 12, nInfo.halfW + 4, 0, -Math.PI * 0.5, Math.PI * 0.5);
+        ctx.stroke();
+
+        if (nx > STAGE2_END) {
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.7)';
+          ctx.lineWidth = 9;
+          ctx.beginPath();
+          ctx.moveTo(nx + 10, nInfo.y - nInfo.halfW);
+          ctx.lineTo(nx + 10, nInfo.y + nInfo.halfW);
+          ctx.stroke();
+        }
+      }
+
+      // Fix 2: Strong, unmistakable downstream water flow lines + bold animated chevron current waves (>>>) pointing toward the Goal Bowl!
+      const flowVisualSpd = 340 + player.dodgeBoost * 1.45 + (state.isSparklingCourse ? 75 : 0);
+      const streakShift = (state.time * flowVisualSpd) % 150;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+
+      // Fast horizontal current ribbons
+      for (let laneIdx = -2; laneIdx <= 2; laneIdx++) {
+        const laneFrac = laneIdx * 0.34;
+        ctx.strokeStyle = state.isSparklingCourse && (laneIdx & 1) === 0
+          ? 'rgba(255, 248, 178, 0.72)'
+          : 'rgba(255, 255, 255, 0.52)';
+        ctx.lineWidth = laneIdx === 0 ? 5 : 3;
+        const startS = Math.floor((xStart - streakShift) / 150) * 150 + streakShift;
+        for (let sx = startS; sx < xEnd; sx += 150) {
+          const s1 = clamp(sx, 0, FLUME_END);
+          const s2 = clamp(sx + 92, 0, FLUME_END);
+          if (s2 - s1 < 12) continue;
+          const i1 = getFlumeAt(s1, branch);
+          const i2 = getFlumeAt(s2, branch);
+          ctx.beginPath();
+          ctx.moveTo(s1, i1.y + laneFrac * i1.halfW);
+          ctx.lineTo(s2, i2.y + laneFrac * i2.halfW);
+          ctx.stroke();
+        }
+      }
+
+      // Bold directional V-shaped water current chevrons (>) flowing strongly rightwards toward the Goal Bowl!
+      const chevSpacing = 175;
+      const chevShift = (state.time * (flowVisualSpd * 1.12)) % chevSpacing;
+      const firstChev = Math.floor((xStart - chevShift) / chevSpacing) * chevSpacing + chevShift;
+      for (let cx = firstChev; cx < Math.min(xEnd, FLUME_END - 25); cx += chevSpacing) {
+        if (cx < 20) continue;
+        const c1 = getFlumeAt(cx, branch);
+        const c2 = getFlumeAt(Math.min(FLUME_END, cx + 24), branch);
+        const slopeAng = Math.atan2(c2.y - c1.y, 24);
+        const chevH = c1.halfW * 0.54;
+
+        ctx.save();
+        ctx.translate(cx, c1.y);
+        ctx.rotate(slopeAng);
+
+        // Primary bright water-crest chevron pointing downstream (right)
+        ctx.strokeStyle = player.dodgeBoost > 25
+          ? 'rgba(255, 252, 185, 0.78)'
+          : 'rgba(255, 255, 255, 0.62)';
+        ctx.lineWidth = 6.5;
+        ctx.beginPath();
+        ctx.moveTo(-22, -chevH);
+        ctx.lineTo(14, 0);
+        ctx.lineTo(-22, chevH);
+        ctx.stroke();
+
+        // Trailing secondary ripple chevron
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.36)';
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.moveTo(-44, -chevH * 0.72);
+        ctx.lineTo(-16, 0);
+        ctx.lineTo(-44, chevH * 0.72);
+        ctx.stroke();
+
+        ctx.restore();
+      }
+
+      ctx.restore();
+    }
+  }
+
+  function drawFlumeAndBowl() {
+    const xStart = Math.max(0, Math.floor(state.camX - 80));
+    const xEnd = Math.min(FLUME_END, Math.ceil(state.camX + VIEW_W + 100));
+
+    if (state.camX + VIEW_W > FLUME_END - 160) {
+      drawGoalBowlBase();
+    }
+
+    if (xStart < FLUME_END) {
+      const overlapsFork = xEnd > FORK_START && xStart < FORK_END;
+      if (!overlapsFork) {
+        drawBambooChannelPass(xStart, xEnd, 1, 'OUTER');
+        drawBambooChannelPass(xStart, xEnd, 1, 'WATER');
+      } else {
+        drawBambooChannelPass(xStart, xEnd, -1, 'OUTER');
+        drawBambooChannelPass(xStart, xEnd, 1, 'OUTER');
+        drawBambooChannelPass(xStart, xEnd, -1, 'WATER');
+        drawBambooChannelPass(xStart, xEnd, 1, 'WATER');
+      }
+    }
+
+    if (state.camX + VIEW_W > FLUME_END - 120) {
+      drawWaterfallCascade();
+    }
+  }
+
+  function drawGoalBowlBase() {
+    ctx.save();
+    ctx.fillStyle = 'rgba(25, 75, 85, 0.24)';
+    ctx.beginPath();
+    ctx.ellipse(BOWL_X + 12, BOWL_Y + 22, BOWL_R + 22, (BOWL_R + 14) * 0.88, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    const rimGrad = ctx.createRadialGradient(BOWL_X - 40, BOWL_Y - 40, BOWL_R * 0.65, BOWL_X, BOWL_Y, BOWL_R + 22);
+    rimGrad.addColorStop(0, '#9e2a22');
+    rimGrad.addColorStop(0.78, '#d63e2f');
+    rimGrad.addColorStop(0.92, '#f26a4f');
+    rimGrad.addColorStop(1, '#8c2019');
+    ctx.fillStyle = rimGrad;
+    ctx.beginPath();
+    ctx.arc(BOWL_X, BOWL_Y, BOWL_R + 20, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.strokeStyle = '#ffd97d';
+    ctx.lineWidth = 4.5;
+    ctx.beginPath();
+    ctx.arc(BOWL_X, BOWL_Y, BOWL_R + 4, 0, Math.PI * 2);
+    ctx.stroke();
+
+    const waterGrad = ctx.createRadialGradient(BOWL_X - 35, BOWL_Y - 35, 25, BOWL_X, BOWL_Y, BOWL_R);
+    if (state.isSparklingCourse) {
+      waterGrad.addColorStop(0, '#dcffff');
+      waterGrad.addColorStop(0.55, '#77eefc');
+      waterGrad.addColorStop(1, '#36b5d8');
+    } else {
+      waterGrad.addColorStop(0, '#c8f8ff');
+      waterGrad.addColorStop(0.6, '#65d9f5');
+      waterGrad.addColorStop(1, '#2da4cc');
+    }
+    ctx.fillStyle = waterGrad;
+    ctx.beginPath();
+    ctx.arc(BOWL_X, BOWL_Y, BOWL_R, 0, Math.PI * 2);
+    ctx.fill();
+
+    const vortexRot = state.time * (1.3 + state.bowlSwirlBoost * 0.7);
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.42)';
+    ctx.lineCap = 'round';
+    for (let r = 48; r <= 185; r += 44) {
+      ctx.lineWidth = r === 92 ? 3.5 : 2.2;
+      ctx.beginPath();
+      ctx.arc(BOWL_X, BOWL_Y, r, vortexRot + r * 0.03, vortexRot + r * 0.03 + Math.PI * 1.15);
+      ctx.stroke();
+    }
+
+    for (let i = 0; i < 4; i++) {
+      const ia = state.time * 0.55 + i * (Math.PI * 0.5);
+      const ir = 64 + (i % 2) * 76;
+      const ix = BOWL_X + Math.cos(ia) * ir;
+      const iy = BOWL_Y + Math.sin(ia) * ir * 0.82;
+      ctx.save();
+      ctx.translate(ix, iy);
+      ctx.rotate(ia * 0.7);
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.42)';
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.78)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.roundRect(-18, -16, 36, 32, 7);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.65)';
+      ctx.fillRect(-11, -10, 12, 4);
+      ctx.restore();
+    }
+
+    // Previously escaped Sakura-Pink Ribbon noodles swimming happily in the Goal Bowl!
+    const maxRender = Math.min(state.escapedNoodles.length, 24);
+    const startIdx = state.escapedNoodles.length - maxRender;
+    for (let i = startIdx; i < state.escapedNoodles.length; i++) {
+      if (state.phase === 'BOWL' && i === state.escapedNoodles.length - 1) continue;
+      const en = state.escapedNoodles[i];
+      drawSwirlingCollectionNoodle(en, i);
+    }
+
+    ctx.restore();
+  }
+
+  function drawRibbonBow(x, y, angle, scale = 1) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(angle);
+    ctx.scale(scale, scale);
+
+    // Left & right bright yellow/gold ribbon loops
+    ctx.fillStyle = '#ffdf38';
+    ctx.strokeStyle = '#c45100';
+    ctx.lineWidth = 2.2;
+
+    // Left wing
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.bezierCurveTo(-10, -14, -20, -10, -17, 0);
+    ctx.bezierCurveTo(-20, 10, -10, 14, 0, 0);
+    ctx.fill();
+    ctx.stroke();
+
+    // Right wing
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.bezierCurveTo(10, -14, 20, -10, 17, 0);
+    ctx.bezierCurveTo(20, 10, 10, 14, 0, 0);
+    ctx.fill();
+    ctx.stroke();
+
+    // Cute ribbon tails
+    ctx.fillStyle = '#ffc107';
+    ctx.beginPath();
+    ctx.moveTo(-2, 2);
+    ctx.lineTo(-11, 15);
+    ctx.lineTo(-4, 14);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.moveTo(2, 2);
+    ctx.lineTo(11, 15);
+    ctx.lineTo(4, 14);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Center knot + twinkling star charm!
+    drawStar(0, 0, 8.2, 4.0, '#fff59d', '#d84315', 1.8);
+    ctx.restore();
+  }
+
+  function drawSwirlingCollectionNoodle(en, seed) {
+    const segCount = 9;
+    const pts = [];
+    for (let k = 0; k < segCount; k++) {
+      const ang = en.bowlAngle - k * 0.14;
+      const rad = en.bowlRad + Math.sin(state.time * 3 + seed + k * 0.5) * 4;
+      pts.push({
+        x: BOWL_X + Math.cos(ang) * rad,
+        y: BOWL_Y + Math.sin(ang) * rad * 0.84
+      });
+    }
+
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.strokeStyle = '#c9386b';
+    ctx.lineWidth = 13;
+    ctx.beginPath();
+    pts.forEach((p, idx) => (idx === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
+    ctx.stroke();
+
+    ctx.strokeStyle = '#ff94bd';
+    ctx.lineWidth = 9.5;
+    ctx.stroke();
+
+    const head = pts[0];
+    const next = pts[1];
+    const dir = Math.atan2(head.y - next.y, head.x - next.x);
+    drawRibbonBow(head.x - Math.cos(dir) * 4, head.y - Math.sin(dir) * 4 - 7, dir + Math.PI * 0.5, 0.55);
+
+    if (en.garnishes && en.garnishes.length > 0) {
+      for (let g = 0; g < Math.min(en.garnishes.length, 3); g++) {
+        const gp = pts[Math.min(pts.length - 1, 2 + g * 2)];
+        drawGarnishShape(gp.x, gp.y, en.garnishes[g], 0.48, state.time + g);
+      }
+    }
+  }
+
+  function drawWaterfallCascade() {
+    const lipInfo = getFlumeAt(FLUME_END, 1);
+    const lipY = lipInfo.y;
+    const hw = lipInfo.halfW;
+
+    ctx.save();
+    const wfGrad = ctx.createLinearGradient(FLUME_END - 10, lipY, FLUME_END + 195, BOWL_Y);
+    wfGrad.addColorStop(0, state.isSparklingCourse ? '#8ff6ff' : '#73e2fa');
+    wfGrad.addColorStop(0.55, '#c7f9ff');
+    wfGrad.addColorStop(1, 'rgba(255, 255, 255, 0.85)');
+
+    ctx.fillStyle = wfGrad;
+    ctx.beginPath();
+    ctx.moveTo(FLUME_END - 12, lipY - hw + 4);
+    ctx.quadraticCurveTo(FLUME_END + 105, lipY - hw * 0.85, FLUME_END + 195, BOWL_Y - hw * 0.65);
+    ctx.lineTo(FLUME_END + 195, BOWL_Y + hw * 0.65);
+    ctx.quadraticCurveTo(FLUME_END + 105, lipY + hw * 0.85, FLUME_END - 12, lipY + hw - 4);
+    ctx.closePath();
+    ctx.fill();
+
+    const tShift = (state.time * 420) % 65;
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.78)';
+    ctx.lineWidth = 4;
+    ctx.lineCap = 'round';
+    for (let row = -3; row <= 3; row++) {
+      const yOff = row * (hw * 0.24);
+      ctx.beginPath();
+      ctx.moveTo(FLUME_END + tShift * 0.8, lipY + yOff);
+      ctx.lineTo(FLUME_END + 90 + tShift * 1.3, lipY + yOff * 0.8);
+      ctx.stroke();
+    }
+
+    for (let k = 0; k < 7; k++) {
+      const fy = BOWL_Y + (k - 3) * 19 + Math.sin(state.time * 9 + k) * 5;
+      const fr = 15 + Math.sin(state.time * 7 + k * 1.4) * 4;
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.82)';
+      ctx.beginPath();
+      ctx.arc(FLUME_END + 195 + Math.cos(state.time * 6 + k) * 8, fy, fr, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  function drawGarnishShape(x, y, type, scale = 1, rot = 0) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(scale, scale);
+
+    if (type === 'tomato') {
+      ctx.fillStyle = 'rgba(0, 45, 65, 0.18)';
+      ctx.beginPath();
+      ctx.arc(2, 4, 14.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      const tg = ctx.createRadialGradient(-4, -5, 2, 0, 0, 14.5);
+      tg.addColorStop(0, '#ff7961');
+      tg.addColorStop(0.55, '#f43628');
+      tg.addColorStop(1, '#c41c14');
+      ctx.fillStyle = tg;
+      ctx.beginPath();
+      ctx.arc(0, 0, 14, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.82)';
+      ctx.beginPath();
+      ctx.ellipse(-4.5, -5, 4.4, 2.5, -0.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.rotate(rot * 0.4);
+      ctx.fillStyle = '#389e34';
+      ctx.beginPath();
+      for (let i = 0; i < 5; i++) {
+        const a1 = (i / 5) * Math.PI * 2;
+        const a2 = a1 + Math.PI / 5;
+        ctx.lineTo(Math.cos(a1) * 7.2, Math.sin(a1) * 7.2 - 2);
+        ctx.lineTo(Math.cos(a2) * 2.6, Math.sin(a2) * 2.6 - 2);
+      }
+      ctx.closePath();
+      ctx.fill();
+    } else if (type === 'shiso') {
+      ctx.rotate(rot);
+      ctx.fillStyle = '#47b849';
+      ctx.strokeStyle = '#2b822d';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(15, 0);
+      ctx.bezierCurveTo(6, -14, -12, -13, -13, 0);
+      ctx.bezierCurveTo(-12, 13, 6, 14, 15, 0);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.strokeStyle = '#a4f09c';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(-13, 0);
+      ctx.lineTo(11, 0);
+      ctx.moveTo(-3, 0);
+      ctx.lineTo(3, -6);
+      ctx.moveTo(-3, 0);
+      ctx.lineTo(3, 6);
+      ctx.stroke();
+    } else if (type === 'okra' || type === 'carrot') {
+      ctx.rotate(rot);
+      const isOkra = type === 'okra';
+      ctx.fillStyle = isOkra ? '#5ec248' : '#ff8c2b';
+      ctx.strokeStyle = isOkra ? '#388728' : '#d9620b';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      for (let i = 0; i < 5; i++) {
+        const a1 = (i / 5) * Math.PI * 2 - Math.PI / 2;
+        const a2 = a1 + Math.PI / 5;
+        const r1 = 14;
+        const r2 = isOkra ? 8.4 : 7.0;
+        if (i === 0) ctx.moveTo(Math.cos(a1) * r1, Math.sin(a1) * r1);
+        else ctx.lineTo(Math.cos(a1) * r1, Math.sin(a1) * r1);
+        ctx.lineTo(Math.cos(a2) * r2, Math.sin(a2) * r2);
+      }
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      if (isOkra) {
+        ctx.fillStyle = '#effae6';
+        for (let i = 0; i < 5; i++) {
+          const a = (i / 5) * Math.PI * 2;
+          ctx.beginPath();
+          ctx.arc(Math.cos(a) * 4.6, Math.sin(a) * 4.6, 1.9, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      } else {
+        ctx.fillStyle = '#ffb86c';
+        ctx.beginPath();
+        ctx.arc(0, 0, 4.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    } else if (type === 'negi') {
+      ctx.rotate(rot);
+      ctx.strokeStyle = '#3ca846';
+      ctx.lineWidth = 4.4;
+      ctx.beginPath();
+      ctx.arc(0, 0, 10, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.strokeStyle = '#edfff0';
+      ctx.lineWidth = 2.8;
+      ctx.beginPath();
+      ctx.arc(0, 0, 6.4, 0, Math.PI * 2);
+      ctx.stroke();
+    } else if (type === 'kamaboko') {
+      ctx.rotate(rot);
+      ctx.fillStyle = '#ff94b8';
+      for (let i = 0; i < 5; i++) {
+        const a = (i / 5) * Math.PI * 2;
+        ctx.beginPath();
+        ctx.arc(Math.cos(a) * 6.8, Math.sin(a) * 6.8, 6.0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(0, 0, 6.8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ffd54f';
+      ctx.beginPath();
+      ctx.arc(0, 0, 3.8, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.restore();
+  }
+
+  function drawCompanionNoodle(c) {
+    const segs = c.segments;
+    if (!segs || segs.length < 2) return;
+    const width = 9.2;
+
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    ctx.strokeStyle = 'rgba(38, 126, 168, 0.36)';
+    ctx.lineWidth = width + 3.5;
+    ctx.beginPath();
+    segs.forEach((s, i) => (i === 0 ? ctx.moveTo(s.x, s.y) : ctx.lineTo(s.x, s.y)));
+    ctx.stroke();
+
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = width;
+    ctx.stroke();
+
+    const h = segs[0];
+    const n = segs[1];
+    const dir = Math.atan2(h.y - n.y, h.x - n.x);
+
+    ctx.save();
+    ctx.translate(h.x, h.y);
+    ctx.rotate(dir);
+    ctx.fillStyle = '#2b2024';
+    ctx.beginPath();
+    ctx.arc(2.4, -2.2, 1.5, 0, Math.PI * 2);
+    ctx.arc(2.4, 2.2, 1.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    ctx.restore();
+  }
+
+  // Fix 1 + Added Layers: Distinct Sakura-Pink Player Noodle with Big Yellow Ribbon, Star Tail, Speed Wake, & Slippery Bubble Shield!
+  function drawPlayerNoodle() {
+    const segs = player.segments;
+    if (!segs || segs.length < 2) return;
+    const width = 16.5;
+    const h = segs[0];
+    const n = segs[1];
+    const dir = Math.atan2(h.y - n.y, h.x - n.x);
+
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    // Always-visible soft tracking halo under player head so 5yo never loses track of their noodle!
+    const haloPulse = 1 + Math.sin(state.time * 6) * 0.08;
+    ctx.fillStyle = 'rgba(255, 240, 140, 0.36)';
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.arc(h.x, h.y, 29 * haloPulse, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Slippery Mode Bubble-Crystal Shield (when 3 garnishes collected!)
+    if (player.slipperyTimer > 0) {
+      const pulse = 1 + Math.sin(state.time * 16) * 0.12;
+      const hue = (state.time * 240) % 360;
+
+      // Glowing slippery water-coating along whole body
+      ctx.strokeStyle = `hsla(${hue}, 95%, 76%, 0.85)`;
+      ctx.lineWidth = (width + 20) * pulse;
+      ctx.beginPath();
+      segs.forEach((s, i) => (i === 0 ? ctx.moveTo(s.x, s.y) : ctx.lineTo(s.x, s.y)));
+      ctx.stroke();
+
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.95)';
+      ctx.lineWidth = width + 10;
+      ctx.stroke();
+
+      // Orbiting soapy water bubbles around player
+      for (let b = 0; b < 5; b++) {
+        const ba = state.time * 5.5 + (b / 5) * Math.PI * 2;
+        const bSeg = segs[Math.min(segs.length - 1, b * 3)];
+        const bx = bSeg.x + Math.cos(ba) * 22;
+        const by = bSeg.y + Math.sin(ba) * 18;
+        ctx.fillStyle = 'rgba(220, 255, 255, 0.72)';
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(bx, by, 7.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+    }
+
+    // Dodge Speed-Chain V-Wake & Hydro-Streamlines around player!
+    if (state.phase === 'RACE' && (player.dodgeBoost > 15 || player.slipperyTimer > 0)) {
+      const wakeLevel = Math.max(1, player.dodgeChain);
+      ctx.save();
+      ctx.translate(h.x, h.y);
+      ctx.rotate(dir);
+
+      for (let w = 0; w < Math.min(3, wakeLevel); w++) {
+        const spread = 20 + w * 10;
+        const back = -18 - w * 14;
+        ctx.strokeStyle = w === 0 ? 'rgba(255, 253, 180, 0.92)' : 'rgba(255, 255, 255, 0.75)';
+        ctx.lineWidth = 4.5 - w;
+        ctx.beginPath();
+        ctx.moveTo(back, -spread);
+        ctx.quadraticCurveTo(18 - w * 6, 0, back, spread);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // Deep berry outline so Sakura-Pink body pops vividly against turquoise water AND white noodles!
+    ctx.strokeStyle = '#b8255f';
+    ctx.lineWidth = width + 6.5;
+    ctx.beginPath();
+    segs.forEach((s, i) => (i === 0 ? ctx.moveTo(s.x, s.y) : ctx.lineTo(s.x, s.y)));
+    ctx.stroke();
+
+    // Rich Sakura-Pink noodle body
+    ctx.strokeStyle = '#ff7eb3';
+    ctx.lineWidth = width;
+    ctx.stroke();
+
+    // Soft pastel pink glossy inner sheen
+    ctx.strokeStyle = '#ffd1e6';
+    ctx.lineWidth = width * 0.46;
+    ctx.stroke();
+
+    // Golden Star Charm on the player's tail tip!
+    const tail = segs[segs.length - 1];
+    drawStar(tail.x, tail.y, 11, 5.2, '#ffe033', '#c45100', 2);
+
+    // Collected garnishes riding along player body
+    if (player.garnishes.length > 0) {
+      const maxShown = Math.min(player.garnishes.length, 8);
+      for (let i = 0; i < maxShown; i++) {
+        const gType = player.garnishes[player.garnishes.length - 1 - i];
+        const segIdx = Math.min(segs.length - 2, 3 + Math.floor(i * 1.5));
+        const sp = segs[segIdx];
+        drawGarnishShape(sp.x, sp.y - 2, gType, 0.62, state.time * 1.5 + i);
+      }
+    }
+
+    // Expressive cute face on player noodle head
+    ctx.save();
+    ctx.translate(h.x, h.y);
+    ctx.rotate(dir);
+
+    // Rosy coral cheeks
+    ctx.fillStyle = '#ff3d7f';
+    ctx.beginPath();
+    ctx.arc(1.5, -5.5, 3.0, 0, Math.PI * 2);
+    ctx.arc(1.5, 5.5, 3.0, 0, Math.PI * 2);
+    ctx.fill();
+
+    const pinched = !!player.caughtBy;
+    const happy = player.slipperyTimer > 0 || state.phase === 'BOWL' || player.dodgeBoost > 55;
+
+    if (pinched) {
+      ctx.strokeStyle = '#2d1622';
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.moveTo(1.5, -5.5); ctx.lineTo(5, -3.5); ctx.lineTo(1.5, -1.5);
+      ctx.moveTo(1.5, 1.5);  ctx.lineTo(5, 3.5);  ctx.lineTo(1.5, 5.5);
+      ctx.stroke();
+    } else if (happy) {
+      ctx.strokeStyle = '#2d1622';
+      ctx.lineWidth = 2.3;
+      ctx.beginPath();
+      ctx.arc(3.2, -3.6, 2.5, -Math.PI * 0.5, Math.PI * 0.5);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(3.2, 3.6, 2.5, -Math.PI * 0.5, Math.PI * 0.5);
+      ctx.stroke();
+    } else {
+      ctx.fillStyle = '#24111a';
+      ctx.beginPath();
+      ctx.arc(3.4, -3.8, 2.8, 0, Math.PI * 2);
+      ctx.arc(3.4, 3.8, 2.8, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(4.2, -4.5, 1.1, 0, Math.PI * 2);
+      ctx.arc(4.2, 3.1, 1.1, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+
+    // Big unmistakable Yellow Ribbon + Star Emblem perched on player's head!
+    const bowPosSeg = segs[1];
+    drawRibbonBow(
+      lerp(h.x, bowPosSeg.x, 0.5),
+      lerp(h.y, bowPosSeg.y, 0.5) - 13,
+      dir * 0.35,
+      1.15
+    );
+
+    // Wiggle escape arrows if pinched
+    if (player.caughtBy) {
+      const pulse = Math.sin(state.time * 16) * 7;
+      ctx.strokeStyle = '#fff59d';
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.arc(h.x, h.y - 6, 34 + Math.abs(pulse) * 0.4, -0.6, 0.6);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(h.x, h.y - 6, 34 + Math.abs(pulse) * 0.4, Math.PI - 0.6, Math.PI + 0.6);
+      ctx.stroke();
+    }
+
+    ctx.restore();
+  }
+
+  function drawChopsticks() {
+    for (const cp of chopsticks) {
+      if (!cp.active || cp.height > 1.16) continue;
+      if (cp.x < state.camX - 180 || cp.x > state.camX + VIEW_W + 180) continue;
+
+      ctx.save();
+      const shadowScale = clamp(1.2 - cp.height * 0.55, 0.45, 1.2);
+
+      // Clear target shadow & warning ripple on water so incoming chopsticks are obvious from frame 1!
+      if (cp.state === 'AIM' || cp.state === 'STRIKE') {
+        ctx.fillStyle = `rgba(180, 35, 35, ${clamp(0.32 - cp.height * 0.16, 0.12, 0.34)})`;
+        ctx.beginPath();
+        ctx.ellipse(cp.x, cp.y + 6, 36 * shadowScale, 20 * shadowScale, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.strokeStyle = 'rgba(255, 240, 150, 0.85)';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.ellipse(cp.x, cp.y + 6, 38 * shadowScale, 22 * shadowScale, 0, 0, Math.PI * 2);
+        ctx.stroke();
+      } else {
+        ctx.fillStyle = 'rgba(18, 68, 88, 0.25)';
+        ctx.beginPath();
+        ctx.ellipse(cp.x, cp.y + 8, 28 * shadowScale, 15 * shadowScale, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      const dirY = cp.fromBottom ? 1 : -1;
+      const liftOffset = cp.height * 220 * dirY;
+      const tipCenterX = cp.x;
+      const tipCenterY = cp.y + liftOffset;
+      const spread = cp.openness * 24;
+      const len = 340;
+      const baseTilt = (cp.fromBottom ? -0.22 : 0.22) + cp.slipAngle;
+
+      // If chopsticks are SLIPPING off the player, draw comic slippery motion arcs!
+      if (cp.state === 'SLIP') {
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)';
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.arc(tipCenterX, tipCenterY, 54, Math.PI * 0.85, Math.PI * 1.25);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(tipCenterX, tipCenterY, 54, -Math.PI * 0.25, Math.PI * 0.15);
+        ctx.stroke();
+      }
+
+      for (let stick = -1; stick <= 1; stick += 2) {
+        // Splay sticks in opposite angles when slipping!
+        const extraSlipRot = cp.state === 'SLIP' ? stick * 0.34 : 0;
+        const tipX = tipCenterX + stick * spread;
+        const tipY = tipCenterY;
+        const handleX = tipCenterX + Math.sin(baseTilt + extraSlipRot) * len + stick * (spread * 0.6 + 18);
+        const handleY = tipCenterY + dirY * Math.cos(extraSlipRot) * len;
+
+        ctx.strokeStyle = '#6e4726';
+        ctx.lineWidth = 13;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(tipX, tipY);
+        ctx.lineTo(handleX, handleY);
+        ctx.stroke();
+
+        ctx.strokeStyle = '#f0cba0';
+        ctx.lineWidth = 9.5;
+        ctx.beginPath();
+        ctx.moveTo(tipX, tipY);
+        ctx.lineTo(handleX, handleY);
+        ctx.stroke();
+
+        const midX = lerp(tipX, handleX, 0.42);
+        const midY = lerp(tipY, handleY, 0.42);
+        ctx.strokeStyle = cp.lacquerColor;
+        ctx.lineWidth = 10.5;
+        ctx.beginPath();
+        ctx.moveTo(midX, midY);
+        ctx.lineTo(handleX, handleY);
+        ctx.stroke();
+
+        ctx.strokeStyle = '#ffd54f';
+        ctx.lineWidth = 4.5;
+        ctx.beginPath();
+        ctx.moveTo(midX, midY);
+        ctx.lineTo(lerp(tipX, handleX, 0.45), lerp(tipY, handleY, 0.45));
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // Comic teardrop sweat splashes flying off slipped chopsticks!
+    for (const sw of slipSweatBursts) {
+      const alpha = 1 - sw.life / sw.maxLife;
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.translate(sw.x, sw.y);
+      ctx.rotate(Math.atan2(sw.vy, sw.vx) + Math.PI * 0.5);
+      ctx.fillStyle = '#80e8ff';
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(0, -12);
+      ctx.bezierCurveTo(9, -2, 8, 10, 0, 10);
+      ctx.bezierCurveTo(-8, 10, -9, -2, 0, -12);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  function drawStreamDropsAndParticles() {
+    for (const r of ripples) {
+      const alpha = 1 - r.life / r.maxLife;
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.strokeStyle = r.color;
+      ctx.lineWidth = r.thick || 2.6;
+      ctx.beginPath();
+      ctx.ellipse(r.x, r.y, r.r, r.r * 0.58, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    for (const d of streamDrops) {
+      const wx = state.camX + d.offsetX;
+      if (wx < 15 || wx > FLUME_END + 25) continue;
+      const info = getFlumeAt(wx, d.branch);
+      const hop = Math.abs(Math.sin(d.hopPhase)) * 11;
+      const wy = info.y + d.lane * (info.halfW - 10) - hop;
+      ctx.fillStyle = state.isSparklingCourse && d.size > 4.6
+        ? 'rgba(255, 249, 190, 0.88)'
+        : 'rgba(255, 255, 255, 0.8)';
+      ctx.beginPath();
+      ctx.arc(wx, wy, d.size, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    for (const p of fxParticles) {
+      const alpha = 1 - p.life / p.maxLife;
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      if (p.kind === 'star') {
+        ctx.fillStyle = p.color;
+        ctx.translate(p.x, p.y);
+        ctx.rotate(p.life * 5);
+        ctx.beginPath();
+        for (let i = 0; i < 4; i++) {
+          const a = (i / 4) * Math.PI * 2;
+          ctx.lineTo(Math.cos(a) * p.r, Math.sin(a) * p.r);
+          ctx.lineTo(Math.cos(a + Math.PI / 4) * (p.r * 0.35), Math.sin(a + Math.PI / 4) * (p.r * 0.35));
+        }
+        ctx.closePath();
+        ctx.fill();
+      } else if (p.kind === 'jet') {
+        ctx.strokeStyle = p.color;
+        ctx.lineWidth = 4;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(p.x, p.y);
+        ctx.lineTo(p.x + p.r, p.y);
+        ctx.stroke();
+      } else {
+        ctx.fillStyle = p.color;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+  }
+
+  // Screen-space rush speed lines when dodging chopsticks speeds up the flow!
+  function drawScreenSpeedLines() {
+    if (state.phase !== 'RACE') return;
+    const intensity = clamp(player.dodgeBoost / 120 + (player.slipperyTimer > 0 ? 0.55 : 0), 0, 1.2);
+    if (intensity <= 0.08) return;
+
+    ctx.save();
+    ctx.lineCap = 'round';
+    for (const sl of speedLines) {
+      ctx.globalAlpha = clamp(intensity * 0.58, 0.08, 0.68);
+      ctx.strokeStyle = player.slipperyTimer > 0 ? '#fff59d' : '#ffffff';
+      ctx.lineWidth = sl.thick;
+      ctx.beginPath();
+      ctx.moveTo(sl.x, sl.y);
+      ctx.lineTo(sl.x + sl.len * (0.7 + intensity * 0.5), sl.y);
+      ctx.stroke();
+    }
+
+    // Subtle edge wind-rush glow on dodge boost
+    if (state.speedFlashTimer > 0) {
+      ctx.globalAlpha = clamp(state.speedFlashTimer * 0.32, 0, 0.32);
+      const edgeG = ctx.createLinearGradient(0, 100, 0, VIEW_H);
+      edgeG.addColorStop(0, '#ffffff');
+      edgeG.addColorStop(0.22, 'rgba(255,255,255,0)');
+      edgeG.addColorStop(0.78, 'rgba(255,255,255,0)');
+      edgeG.addColorStop(1, '#ffffff');
+      ctx.fillStyle = edgeG;
+      ctx.fillRect(0, 100, VIEW_W, VIEW_H - 100);
+    }
+    ctx.restore();
+  }
+
+  function drawForegroundBambooLeaves() {
+    const drawCluster = (ox, oy, flipX) => {
+      ctx.save();
+      ctx.translate(ox, oy);
+      ctx.scale(flipX ? -1 : 1, 1);
+      const sway = Math.sin(state.time * 1.9 + ox * 0.01) * 0.08;
+      ctx.rotate(sway);
+
+      const leaves = [
+        { ang: 0.35, len: 92, w: 15, c: '#48a84c' },
+        { ang: 0.72, len: 108, w: 16, c: '#5cc45e' },
+        { ang: 1.08, len: 84, w: 14, c: '#3b8f40' },
+        { ang: 0.15, len: 74, w: 13, c: '#6bd468' }
+      ];
+      for (const lf of leaves) {
+        ctx.save();
+        ctx.rotate(lf.ang);
+        ctx.fillStyle = lf.c;
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.quadraticCurveTo(lf.len * 0.5, -lf.w, lf.len, 0);
+        ctx.quadraticCurveTo(lf.len * 0.5, lf.w, 0, 0);
+        ctx.fill();
+        ctx.restore();
+      }
+      ctx.restore();
+    };
+
+    drawCluster(-10, VIEW_H - 12, false);
+    drawCluster(VIEW_W + 10, 120, true);
+  }
+
+  // =========================================================================
+  // Fix 3: Large, Self-Explanatory Pictorial Collection Bands & SlipperyChopstick Gauge (Zero Text!)
+  // =========================================================================
+  function drawLargeEscapedNoodleSlot(cx, cy, entry, emptySlot, isFifthStar) {
+    ctx.save();
+    ctx.translate(cx, cy);
+    if (emptySlot) {
+      // Clear dotted outline of a curled noodle waiting to reach the bowl
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.32)';
+      ctx.strokeStyle = isFifthStar ? '#ffd54f' : 'rgba(255, 255, 255, 0.7)';
+      ctx.lineWidth = isFifthStar ? 3 : 2;
+      ctx.beginPath();
+      ctx.arc(0, 0, 22, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      if (isFifthStar) {
+        drawStar(0, 0, 12, 5.5, 'rgba(255, 224, 102, 0.85)', '#e68a00', 1.5);
+      } else {
+        // Faint noodle silhouette inside slot so its purpose is unmistakable!
+        ctx.strokeStyle = 'rgba(255, 160, 195, 0.45)';
+        ctx.lineWidth = 6;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.arc(0, 2, 9, 0.25, Math.PI * 1.65);
+        ctx.stroke();
+      }
+      ctx.restore();
+      return;
+    }
+
+    // Mini red lacquer bowl filled with water + big curled Pink Ribbon Noodle!
+    ctx.fillStyle = entry.sparkle ? '#f5b82e' : '#d84335';
+    ctx.strokeStyle = '#ffd97d';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(0, 0, 23, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#73e5fc';
+    ctx.beginPath();
+    ctx.arc(0, 0, 18.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Big Sakura-Pink curled noodle inside bowl
+    ctx.strokeStyle = '#b8255f';
+    ctx.lineWidth = 10;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.arc(0, 2, 9.5, 0.25, Math.PI * 1.68);
+    ctx.stroke();
+
+    ctx.strokeStyle = '#ff85b8';
+    ctx.lineWidth = 7;
+    ctx.stroke();
+
+    // Eyes + mini yellow bow on escaped noodle icon!
+    ctx.fillStyle = '#24111a';
+    ctx.beginPath();
+    ctx.arc(7, -5, 1.8, 0, Math.PI * 2);
+    ctx.arc(11, -2, 1.8, 0, Math.PI * 2);
+    ctx.fill();
+
+    drawRibbonBow(5, -11, -0.2, 0.46);
+
+    if (entry.garnishes && entry.garnishes.length > 0) {
+      drawGarnishShape(-6, -4, entry.garnishes[0], 0.48, 0);
+    }
+    ctx.restore();
+  }
+
+  function drawMiniSlipperyChopstickEmblem(cx, cy, active) {
+    ctx.save();
+    ctx.translate(cx, cy);
+    const wobble = active ? Math.sin(state.time * 22) * 0.22 : 0;
+    ctx.rotate(wobble);
+
+    // Mini soap/water bubble halo
+    ctx.fillStyle = active
+      ? `hsla(${(state.time * 240) % 360}, 95%, 78%, 0.95)`
+      : 'rgba(215, 250, 255, 0.85)';
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.arc(0, 0, 25, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Splayed chopsticks slipping wide apart (/  \)
+    ctx.strokeStyle = '#8d5524';
+    ctx.lineWidth = 4.5;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(-6, -17);
+    ctx.lineTo(-16, 11);
+    ctx.moveTo(6, -17);
+    ctx.lineTo(16, 11);
+    ctx.stroke();
+
+    // Happy mini pink noodle slipping safely down between them!
+    ctx.strokeStyle = '#ff69a6';
+    ctx.lineWidth = 5.5;
+    ctx.beginPath();
+    ctx.moveTo(0, -3);
+    ctx.quadraticCurveTo(5, 7, -2, 16);
+    ctx.stroke();
+
+    // Blue sweat drop flying off chopsticks so "chopsticks slip!" is clear as a picture!
+    ctx.fillStyle = '#29b6f6';
+    ctx.beginPath();
+    ctx.arc(16, -11, 4, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (active) {
+      drawStar(-15, -13, 8, 3.8, '#ffd54f', '#d84315', 1.2);
+    }
+    ctx.restore();
+  }
+
+  function drawPictorialHUD() {
+    // =====================================================================
+    // Band 1 (Top-Left): Large Escaped Noodle Bowl Collection Band (お椀に溜まる逃げ切った麺の帯)
+    // =====================================================================
+    const escapedCount = state.escapedNoodles.length;
+    const band1X = 16;
+    const band1Y = 12;
+    const band1H = 74;
+    const slotsToShow = 5;
+    const band1W = 84 + slotsToShow * 52;
+
+    ctx.save();
+    const pop1 = 1 + state.noodleCollectPop * 0.08;
+    ctx.translate(band1X + band1W * 0.5, band1Y + band1H * 0.5);
+    ctx.scale(pop1, pop1);
+    ctx.translate(-(band1X + band1W * 0.5), -(band1Y + band1H * 0.5));
+
+    // Warm bamboo-wood collection banner
+    ctx.fillStyle = state.isSparklingCourse ? 'rgba(52, 145, 138, 0.9)' : 'rgba(52, 132, 72, 0.88)';
+    ctx.strokeStyle = state.isSparklingCourse ? '#ffe57f' : '#e7f8d2';
+    ctx.lineWidth = 3.5;
+    ctx.beginPath();
+    ctx.roundRect(band1X, band1Y, band1W, band1H, 37);
+    ctx.fill();
+    ctx.stroke();
+
+    // Large side-view Red Goal Bowl emblem on left end of Band 1 (explains: "Noodles that reached the Goal Bowl!")
+    const emblem1X = band1X + 42;
+    const emblem1Y = band1Y + 41;
+    // Water & pink noodle peeking out of bowl
+    ctx.fillStyle = '#73e5fc';
+    ctx.beginPath();
+    ctx.ellipse(emblem1X, emblem1Y - 6, 22, 9, 0, 0, Math.PI * 2);
+    ctx.fill();
+    drawRibbonBow(emblem1X, emblem1Y - 16, 0, 0.58);
+    // Red bowl body
+    ctx.fillStyle = '#d83a2b';
+    ctx.strokeStyle = '#ffd54f';
+    ctx.lineWidth = 2.4;
+    ctx.beginPath();
+    ctx.arc(emblem1X, emblem1Y - 5, 23, 0, Math.PI);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    // Bowl foot
+    ctx.fillStyle = '#9e2419';
+    ctx.fillRect(emblem1X - 10, emblem1Y + 17, 20, 4);
+
+    // 5 Large Escaped Noodle slots (cycles every 5 noodles, with completed 5-noodle gold stars stacked if >5)
+    const pageBase = Math.floor(escapedCount / 5) * 5;
+    const displayBase = (escapedCount > 0 && escapedCount % 5 === 0 && state.phase === 'BOWL')
+      ? escapedCount - 5
+      : pageBase;
+
+    for (let s = 0; s < slotsToShow; s++) {
+      const idx = displayBase + s;
+      const sx = band1X + 102 + s * 50;
+      const sy = band1Y + 37;
+      const isFifth = s === 4;
+      if (idx < escapedCount) {
+        drawLargeEscapedNoodleSlot(sx, sy, state.escapedNoodles[idx], false, isFifth);
+      } else {
+        drawLargeEscapedNoodleSlot(sx, sy, null, true, isFifth);
+      }
+    }
+    ctx.restore();
+
+    // =====================================================================
+    // Band 2 (Top-Center): Large Bamboo Tray Garnish Collection Band (集めた薬味とトマトが大きく溜まる帯)
+    // =====================================================================
+    const band2X = band1X + band1W + 14;
+    const band2Y = 12;
+    const band2H = 74;
+    const band2W = Math.max(248, Math.min(340, VIEW_W - band2X - 310));
+
+    ctx.save();
+    const pop2 = 1 + state.garnishCollectPop * 0.08;
+    ctx.translate(band2X + band2W * 0.5, band2Y + band2H * 0.5);
+    ctx.scale(pop2, pop2);
+    ctx.translate(-(band2X + band2W * 0.5), -(band2Y + band2H * 0.5));
+
+    // Woven bamboo tray banner
+    ctx.fillStyle = 'rgba(255, 248, 222, 0.92)';
+    ctx.strokeStyle = '#8bc34a';
+    ctx.lineWidth = 3.5;
+    ctx.beginPath();
+    ctx.roundRect(band2X, band2Y, band2W, band2H, 37);
+    ctx.fill();
+    ctx.stroke();
+
+    // Subtle woven bamboo lattice lines inside tray
+    ctx.strokeStyle = 'rgba(165, 195, 110, 0.32)';
+    ctx.lineWidth = 2;
+    for (let lx = band2X + 28; lx < band2X + band2W - 24; lx += 22) {
+      ctx.beginPath();
+      ctx.moveTo(lx, band2Y + 8);
+      ctx.lineTo(lx, band2Y + band2H - 8);
+      ctx.stroke();
+    }
+
+    if (state.collectedGarnishes.length === 0) {
+      // Clear large silhouettes of tomato, shiso leaf, and star okra so child immediately knows to touch & collect them!
+      ctx.globalAlpha = 0.38;
+      drawGarnishShape(band2X + 48, band2Y + 37, 'tomato', 1.25, 0);
+      drawGarnishShape(band2X + 104, band2Y + 37, 'shiso', 1.25, -0.3);
+      drawGarnishShape(band2X + 160, band2Y + 37, 'okra', 1.25, 0.2);
+      drawGarnishShape(band2X + 214, band2Y + 37, 'kamaboko', 1.25, 0);
+      ctx.globalAlpha = 1;
+    } else {
+      // Pile up large, colorful collected garnishes & tomatoes right inside the bamboo tray!
+      const maxTrayItems = Math.min(state.collectedGarnishes.length, Math.floor((band2W - 56) / 26));
+      const startG = state.collectedGarnishes.length - maxTrayItems;
+      for (let i = 0; i < maxTrayItems; i++) {
+        const gt = state.collectedGarnishes[startG + i];
+        const gx = band2X + 38 + i * 26;
+        const gy = band2Y + 37 + ((i % 2 === 0) ? -5 : 6);
+        drawGarnishShape(gx, gy, gt, 1.22, i * 0.5);
+      }
+    }
+    ctx.restore();
+
+    // =====================================================================
+    // Band 3 (Top-Right): 3-Garnish -> Slippery Chopsticks Pictorial Gauge!
+    // Clearly shows: [Garnish 1] [Garnish 2] [Garnish 3] -> [Chopsticks Slipping Emblem]
+    // =====================================================================
+    const sb = getSoundButtonRect();
+    const band3W = 228;
+    const band3X = sb.cx - sb.r - 12 - band3W;
+    const band3Y = 12;
+    const band3H = 74;
+
+    ctx.save();
+    ctx.fillStyle = player.slipperyTimer > 0
+      ? 'rgba(70, 195, 225, 0.92)'
+      : 'rgba(54, 146, 172, 0.86)';
+    ctx.strokeStyle = player.slipperyTimer > 0 ? '#fff59d' : '#d4f8ff';
+    ctx.lineWidth = 3.5;
+    ctx.beginPath();
+    ctx.roundRect(band3X, band3Y, band3W, band3H, 37);
+    ctx.fill();
+    ctx.stroke();
+
+    // 3 large garnish slots
+    for (let i = 0; i < 3; i++) {
+      const gx = band3X + 34 + i * 44;
+      const gy = band3Y + 37;
+      const filled = player.slipperyTimer > 0 || i < player.garnishCharge;
+
+      ctx.fillStyle = filled ? 'rgba(255, 255, 255, 0.92)' : 'rgba(255, 255, 255, 0.28)';
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.arc(gx, gy, 19, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      if (player.slipperyTimer > 0) {
+        drawStar(gx, gy, 12, 5.5, '#ffd54f', '#f57f17', 1.5);
+      } else if (i < player.garnishCharge) {
+        const recentIdx = Math.max(0, player.garnishes.length - player.garnishCharge + i);
+        const gType = player.garnishes[recentIdx] || 'tomato';
+        drawGarnishShape(gx, gy, gType, 1.02, 0);
+      } else {
+        // Faint cherry tomato silhouette inside empty slot so "collect 3 garnishes!" is self-explanatory
+        ctx.globalAlpha = 0.28;
+        drawGarnishShape(gx, gy, 'tomato', 0.85, 0);
+        ctx.globalAlpha = 1;
+      }
+    }
+
+    // Arrow chevron pointing into the Slippery-Chopsticks emblem
+    ctx.strokeStyle = '#fff59d';
+    ctx.lineWidth = 3.5;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    ctx.moveTo(band3X + 150, band3Y + 29);
+    ctx.lineTo(band3X + 158, band3Y + 37);
+    ctx.lineTo(band3X + 150, band3Y + 45);
+    ctx.stroke();
+
+    // Pictorial emblem of chopsticks slipping wide apart!
+    drawMiniSlipperyChopstickEmblem(band3X + 192, band3Y + 37, player.slipperyTimer > 0);
+
+    // Draining golden timer border during active Slippery Mode
+    if (player.slipperyTimer > 0) {
+      const frac = clamp(player.slipperyTimer / 5.4, 0, 1);
+      ctx.strokeStyle = '#ffe57f';
+      ctx.lineWidth = 5;
+      ctx.beginPath();
+      ctx.roundRect(band3X + 4, band3Y + 4, (band3W - 8) * frac, band3H - 8, 33);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // =====================================================================
+    // Compact Course Progress Mini-Strip just below top bands (shows Goal Bowl ahead on the right!)
+    // =====================================================================
+    const progW = 290;
+    const progX = VIEW_W * 0.5 - progW * 0.5;
+    const progY = 102;
+
+    ctx.save();
+    ctx.strokeStyle = 'rgba(52, 128, 68, 0.72)';
+    ctx.lineWidth = 12;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(progX, progY);
+    ctx.lineTo(progX + progW, progY);
+    ctx.stroke();
+
+    ctx.strokeStyle = state.isSparklingCourse ? '#94faff' : '#7ae2fc';
+    ctx.lineWidth = 7;
+    ctx.stroke();
+
+    // Animated tiny chevrons on progress bar pointing right to Goal Bowl
+    ctx.strokeStyle = 'rgba(255,255,255,0.75)';
+    ctx.lineWidth = 2;
+    const miniShift = (state.time * 45) % 36;
+    for (let mx = progX + miniShift; mx < progX + progW - 12; mx += 36) {
+      ctx.beginPath();
+      ctx.moveTo(mx - 3, progY - 3);
+      ctx.lineTo(mx + 2, progY);
+      ctx.lineTo(mx - 3, progY + 3);
+      ctx.stroke();
+    }
+
+    // Mini Goal Bowl icon at right end
+    ctx.fillStyle = '#d84335';
+    ctx.strokeStyle = '#ffd54f';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(progX + progW + 10, progY, 11, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#80e8ff';
+    ctx.beginPath();
+    ctx.arc(progX + progW + 10, progY, 7, 0, Math.PI * 2);
+    ctx.fill();
+
+    // White companion dots
+    for (const c of companions) {
+      const p = clamp(c.x / FLUME_END, 0, 1);
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.85)';
+      ctx.beginPath();
+      ctx.arc(progX + p * progW, progY, 3, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Sakura-Pink Player dot with golden star on progress bar
+    const pp = clamp(player.x / FLUME_END, 0, 1);
+    const ppx = progX + pp * progW;
+    ctx.fillStyle = '#ff70a6';
+    ctx.strokeStyle = '#b8255f';
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.arc(ppx, progY, 8.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    drawStar(ppx, progY - 9, 6.5, 3, '#ffe033', '#c45100', 1.2);
+    ctx.restore();
+
+    // Sound Toggle Icon
+    ctx.save();
+    ctx.fillStyle = 'rgba(58, 138, 78, 0.8)';
+    ctx.strokeStyle = '#e8f8d8';
+    ctx.lineWidth = 2.4;
+    ctx.beginPath();
+    ctx.arc(sb.cx, sb.cy, sb.r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.moveTo(sb.cx - 10, sb.cy - 4);
+    ctx.lineTo(sb.cx - 4, sb.cy - 4);
+    ctx.lineTo(sb.cx + 3, sb.cy - 10);
+    ctx.lineTo(sb.cx + 3, sb.cy + 10);
+    ctx.lineTo(sb.cx - 4, sb.cy + 4);
+    ctx.lineTo(sb.cx - 10, sb.cy + 4);
+    ctx.closePath();
+    ctx.fill();
+
+    if (AudioSys.muted) {
+      ctx.strokeStyle = '#ff8a80';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(sb.cx + 6, sb.cy - 6);
+      ctx.lineTo(sb.cx + 14, sb.cy + 6);
+      ctx.moveTo(sb.cx + 14, sb.cy - 6);
+      ctx.lineTo(sb.cx + 6, sb.cy + 6);
+      ctx.stroke();
+    } else {
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.arc(sb.cx + 4, sb.cy, 6, -0.65, 0.65);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(sb.cx + 4, sb.cy, 11, -0.65, 0.65);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // Non-verbal finger-drag tutorial ripple near player at start
+    if (state.tutorialAlpha > 0.02 && state.phase === 'RACE') {
+      ctx.save();
+      ctx.globalAlpha = state.tutorialAlpha * 0.88;
+      const hx = (player.x - state.camX) + Math.sin(state.time * 3.4) * 44;
+      const hy = (player.y - state.camY) + 58 + Math.cos(state.time * 2.6) * 26;
+
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 3;
+      ctx.setLineDash([6, 6]);
+      ctx.beginPath();
+      ctx.ellipse(player.x - state.camX, player.y - state.camY + 58, 48, 26, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      ctx.fillStyle = '#ffffff';
+      ctx.strokeStyle = '#d83a7c';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(hx, hy, 14, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    if (state.phase === 'BOWL') {
+      drawGoalCelebrationUI();
+    }
+  }
+
+  function drawCrownMedallion(cx, cy, rank, popScale) {
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.scale(popScale, popScale);
+
+    const isTop3 = rank <= 3;
+    const mainColors = rank === 1
+      ? ['#ffd54f', '#ffb300', '#fff8e1']
+      : rank === 2
+      ? ['#e0e7ef', '#90a4ae', '#ffffff']
+      : rank === 3
+      ? ['#f4a261', '#c86d3b', '#ffe8d6']
+      : ['#ff9ebb', '#ec6292', '#fff0f5'];
+
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.9)';
+    ctx.strokeStyle = mainColors[0];
+    ctx.lineWidth = 6;
+    ctx.beginPath();
+    ctx.arc(0, 0, 58, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    if (isTop3) {
+      ctx.fillStyle = mainColors[0];
+      ctx.strokeStyle = mainColors[1];
+      ctx.lineWidth = 3;
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      ctx.moveTo(-30, 18);
+      ctx.lineTo(-34, -14);
+      ctx.lineTo(-14, 2);
+      ctx.lineTo(0, -24);
+      ctx.lineTo(14, 2);
+      ctx.lineTo(34, -14);
+      ctx.lineTo(30, 18);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      const starCount = 4 - rank;
+      for (let i = 0; i < starCount; i++) {
+        const sx = (i - (starCount - 1) * 0.5) * 24;
+        drawStar(sx, 34, 9.5, 4.5, mainColors[0], mainColors[1]);
+      }
+    } else {
+      drawGarnishShape(0, 0, 'kamaboko', 2.3, state.time * 0.8);
+    }
+
+    if (state.justUnlockedSparkle) {
+      const orbitA = state.time * 2.6;
+      for (let k = 0; k < 5; k++) {
+        const a = orbitA + (k / 5) * Math.PI * 2;
+        drawStar(Math.cos(a) * 76, Math.sin(a) * 76, 11.5, 5.2, '#ffd54f', '#ffffff');
+      }
+    }
+
+    ctx.restore();
+  }
+
+  function drawGoalCelebrationUI() {
+    const pop = clamp(state.bowlTimer * 3.2, 0, 1);
+    const bounce = pop < 1 ? Math.sin(pop * Math.PI * 0.85) * 1.12 : 1 + Math.sin(state.time * 4) * 0.04;
+
+    const bowlScreenX = BOWL_X - state.camX;
+    const bowlScreenY = BOWL_Y - state.camY;
+    drawCrownMedallion(clamp(bowlScreenX, 260, VIEW_W - 220), Math.max(168, bowlScreenY - BOWL_R - 34), player.rank, bounce);
+
+    if (state.bowlTimer > 0.65) {
+      const nb = getNextButtonRect();
+      const pulse = 1 + Math.sin(state.time * 5.5) * 0.06;
+
+      ctx.save();
+      ctx.translate(nb.cx, nb.cy);
+      ctx.scale(pulse, pulse);
+
+      ctx.fillStyle = '#4eb857';
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 4.5;
+      ctx.beginPath();
+      ctx.arc(0, 0, nb.r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      const prog = clamp(state.bowlTimer / state.bowlAutoDuration, 0, 1);
+      ctx.strokeStyle = '#fff59d';
+      ctx.lineWidth = 5;
+      ctx.beginPath();
+      ctx.arc(0, 0, nb.r - 6, -Math.PI / 2, -Math.PI / 2 + prog * Math.PI * 2);
+      ctx.stroke();
+
+      // Cute Pink Noodle + Play Arrow inside Next button
+      ctx.strokeStyle = '#ff85b8';
+      ctx.lineWidth = 8;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(-25, 10);
+      ctx.quadraticCurveTo(-13, -14, 0, 4);
+      ctx.stroke();
+      drawRibbonBow(-13, -10, 0, 0.48);
+
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.moveTo(8, -16);
+      ctx.lineTo(30, 0);
+      ctx.lineTo(8, 16);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.restore();
+    }
+  }
+
+  // =========================================================================
+  // Master Loop
+  // =========================================================================
+  function render() {
+    ctx.save();
+    ctx.scale(dpr, dpr);
+
+    drawBackground();
+
+    ctx.save();
+    ctx.translate(-state.camX, -state.camY);
+
+    drawFlumeAndBowl();
+
+    for (const g of garnishes) {
+      if (g.x < state.camX - 60 || g.x > state.camX + VIEW_W + 60) continue;
+      drawGarnishShape(g.x, g.y, g.type, g.scale, g.rot);
+    }
+
+    // 10 pure white companion noodles
+    for (const c of companions) {
+      if (c.x < state.camX - 180 || c.x > state.camX + VIEW_W + 220) continue;
+      drawCompanionNoodle(c);
+    }
+
+    // Distinct Sakura-Pink Player Noodle with Big Yellow Ribbon & Star Tail (drawn on top of companions!)
+    drawPlayerNoodle();
+
+    drawStreamDropsAndParticles();
+    drawChopsticks();
+
+    ctx.restore();
+
+    // Screen-space rush speed lines when dodging chopsticks accelerates the flow!
+    drawScreenSpeedLines();
+
+    drawForegroundBambooLeaves();
+    drawPictorialHUD();
+
+    ctx.restore();
+  }
+
+  initStreamDrops();
+  startNewRun();
+
+  let lastTime = performance.now();
+  function frame(now) {
+    const dt = Math.min(0.04, Math.max(0.0, (now - lastTime) / 1000));
+    lastTime = now;
+    state.time += dt;
+
+    updatePlayer(dt);
+    updateCompanions(dt);
+    updateGarnishes(dt);
+    updateChopsticks(dt);
+    updateParticlesAndCamera(dt);
+    render();
+
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
