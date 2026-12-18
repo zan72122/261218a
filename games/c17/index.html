@@ -1,0 +1,886 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>おばあちゃんの刺繍をほどいて靴下片方</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-user-select: none; }
+  html, body { width: 100%; height: 100%; background: #2b211b; overflow: hidden; touch-action: none; display: flex; align-items: center; justify-content: center; }
+  canvas { width: 100vw; height: 100vh; max-width: 136.53vh; max-height: 73.24vw; display: block; border-radius: 12px; box-shadow: 0 12px 40px rgba(0,0,0,0.6); background: #f3e5d0; }
+</style>
+</head>
+<body>
+<canvas id="c" width="1024" height="750"></canvas>
+<script>
+// === 基本設定と8色の糸パレット ===
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+const W = 1024, H = 750;
+const COLS = ['#e0534c','#ef933e','#efd046','#65ad5e','#5899d4','#9568c7','#e685a2','#9c6b43'];
+
+// === WebAudio 手続き型サウンド合成 ===
+let ac = null;
+function ensureAudio() {
+  if (!ac) ac = new (window.AudioContext || window.webkitAudioContext)();
+  if (ac.state === 'suspended') ac.resume();
+}
+function sndPull(ci) { // 糸がするする抜ける優しい音
+  if (!ac) return;
+  const t = ac.currentTime, osc = ac.createOscillator(), g = ac.createGain();
+  osc.type = 'sine';
+  osc.frequency.setValueAtTime(340 + (ci * 38) + Math.random() * 25, t);
+  osc.frequency.exponentialRampToValueAtTime(520 + ci * 30, t + 0.06);
+  g.gain.setValueAtTime(0.04, t);
+  g.gain.exponentialRampToValueAtTime(0.001, t + 0.07);
+  osc.connect(g); g.connect(ac.destination);
+  osc.start(t); osc.stop(t + 0.07);
+}
+function sndKnit() { // 編み針の小さなカチカチ音
+  if (!ac) return;
+  [0, 0.055].forEach((d, i) => {
+    const t = ac.currentTime + d, o = ac.createOscillator(), g = ac.createGain();
+    o.type = 'triangle';
+    o.frequency.setValueAtTime(i ? 1150 : 980, t);
+    o.frequency.exponentialRampToValueAtTime(320, t + 0.03);
+    g.gain.setValueAtTime(0.07, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 0.035);
+    o.connect(g); g.connect(ac.destination);
+    o.start(t); o.stop(t + 0.035);
+  });
+}
+function sndRoll(r) { // 毛糸玉が転がる柔らかい音
+  if (!ac) return;
+  const t = ac.currentTime, o = ac.createOscillator(), g = ac.createGain();
+  o.type = 'sine';
+  o.frequency.setValueAtTime(240 - r * 2, t);
+  o.frequency.exponentialRampToValueAtTime(120, t + 0.14);
+  g.gain.setValueAtTime(0.08, t);
+  g.gain.exponentialRampToValueAtTime(0.001, t + 0.15);
+  o.connect(g); g.connect(ac.destination);
+  o.start(t); o.stop(t + 0.15);
+}
+function sndGrandma(st) { // おばあちゃんタップ時の穏やかな声色
+  if (!ac) return;
+  const t = ac.currentTime, o = ac.createOscillator(), g = ac.createGain();
+  o.type = 'sine';
+  const base = st === 0 ? 330 : st === 1 ? 294 : 247;
+  o.frequency.setValueAtTime(base, t);
+  o.frequency.linearRampToValueAtTime(st >= 2 ? base * 0.88 : base * 1.08, t + 0.28);
+  g.gain.setValueAtTime(0.05, t);
+  g.gain.exponentialRampToValueAtTime(0.001, t + 0.3);
+  o.connect(g); g.connect(ac.destination);
+  o.start(t); o.stop(t + 0.3);
+}
+function sndZoneDone(nextZ) { // 区画が1つほどき終わった時の静かな余韻音
+  if (!ac) return;
+  const notes = nextZ === 1 ? [392, 330] : nextZ === 2 ? [349, 294] : [330, 262];
+  notes.forEach((f, i) => {
+    const t = ac.currentTime + i * 0.14, o = ac.createOscillator(), g = ac.createGain();
+    o.type = 'sine';
+    o.frequency.setValueAtTime(f, t);
+    g.gain.setValueAtTime(0.05, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 0.35);
+    o.connect(g); g.connect(ac.destination);
+    o.start(t); o.stop(t + 0.35);
+  });
+}
+
+// === 刺繍データの生成（3区画・計26モチーフ・各区画が重ならない明快な配置） ===
+// 刺繍枠座標: x=290..730 (幅440), y=115..475 (高さ360, 各区画の高さ120)
+const FX = 290, FY = 115, FW = 440, FH = 360, ZH = 120;
+const stitches = []; // {z, x1,y1, x2,y2, c, done}
+function addSt(z, x1, y1, x2, y2, c) {
+  stitches.push({ z, x1: FX + x1, y1: FY + y1, x2: FX + x2, y2: FY + y2, c, done: false });
+}
+function addLineSt(z, x1, y1, x2, y2, steps, c) {
+  for (let i = 0; i < steps; i++) {
+    const t1 = i / steps, t2 = (i + 0.86) / steps;
+    addSt(z, x1 + (x2 - x1) * t1, y1 + (y2 - y1) * t1, x1 + (x2 - x1) * t2, y1 + (y2 - y1) * t2, c);
+  }
+}
+
+// 区画0 (y: 0..118): 虹(1)・太陽(1)・雲(3) = 5モチーフ
+for (let a = 0; a < 12; a++) { // 太陽
+  const ang = (a / 12) * Math.PI * 2;
+  addSt(0, 64 + Math.cos(ang)*11, 54 + Math.sin(ang)*11, 64 + Math.cos(ang+0.55)*11, 54 + Math.sin(ang+0.55)*11, 2);
+  addSt(0, 64 + Math.cos(ang)*16, 54 + Math.sin(ang)*16, 64 + Math.cos(ang)*26, 54 + Math.sin(ang)*26, a%2 ? 1 : 2);
+}
+[0, 1, 2, 3, 4, 5].forEach((ci, ri) => { // 6色の大きな虹
+  const r = 148 - ri * 9;
+  for (let i = 0; i < 12; i++) {
+    const a1 = Math.PI + (i / 12) * Math.PI, a2 = Math.PI + ((i + 0.86) / 12) * Math.PI;
+    addSt(0, 238 + Math.cos(a1)*r, 112 + Math.sin(a1)*r*0.54, 238 + Math.cos(a2)*r, 112 + Math.sin(a2)*r*0.54, ci);
+  }
+});
+[[142,34],[325,32],[392,66]].forEach(([cx, cy], idx) => { // 雲3つ
+  for (let i = 0; i < 8; i++) {
+    const ox = (i - 3.5) * 7.5, oy = Math.sin(i * 1.2) * 5;
+    addSt(0, cx + ox - 5, cy + oy, cx + ox + 5, cy - oy, idx === 1 ? 6 : 4);
+  }
+});
+
+// 区画1 (y: 122..238): 花畑の花(12輪)・蝶(3匹) = 15モチーフ
+for (let f = 0; f < 12; f++) {
+  const fx = 32 + f * 34, fy = 176 + (f % 3) * 14;
+  addSt(1, fx, fy + 6, fx, fy + 25, 3); // 茎
+  addSt(1, fx, fy + 16, fx + (f%2?7:-7), fy + 11, 3); // 葉
+  const fc = [0, 6, 2, 5, 1, 4][f % 6];
+  for (let p = 0; p < 5; p++) { // 花びら5枚
+    const a = (p / 5) * Math.PI * 2;
+    addSt(1, fx + Math.cos(a)*3, fy + Math.sin(a)*3, fx + Math.cos(a)*10, fy + Math.sin(a)*10, fc);
+  }
+  addSt(1, fx - 2, fy, fx + 2, fy, 2); // 花芯
+}
+[[92,144,5],[232,138,6],[362,146,2]].forEach(([bx, by, bc]) => { // 蝶3匹
+  addSt(1, bx-10, by-8, bx-2, by, bc); addSt(1, bx-9, by+7, bx-2, by+1, bc);
+  addSt(1, bx+10, by-8, bx+2, by, bc); addSt(1, bx+9, by+7, bx+2, by+1, bc);
+  addSt(1, bx, by-6, bx, by+6, 7);
+});
+
+// 区画2 (y: 242..358): 家(1)・木(2本)・動物(3匹: うさぎ・犬・ひつじ) = 6モチーフ
+[[48,286],[392,284]].forEach(([tx, ty]) => { // 木2本
+  addLineSt(2, tx, ty, tx, ty + 46, 4, 7);
+  for (let l = 0; l < 11; l++) {
+    const a = (l / 11) * Math.PI * 2, r = 16 + (l%2)*6;
+    addSt(2, tx, ty - 6, tx + Math.cos(a)*r, ty - 6 + Math.sin(a)*r, 3);
+  }
+});
+// 家1軒 (壁・赤い屋根・煙突・窓・ドア)
+for (let y = 290; y <= 332; y += 10) addLineSt(2, 165, y, 235, y, 5, 7);
+for (let r = 0; r < 5; r++) addLineSt(2, 155 + r*8, 285 - r*7, 245 - r*8, 285 - r*7, 5 - Math.floor(r/2), 0);
+addLineSt(2, 222, 252, 222, 270, 2, 1);
+addLineSt(2, 180, 304, 194, 304, 2, 2); addLineSt(2, 180, 310, 194, 310, 2, 2);
+addLineSt(2, 212, 307, 212, 334, 3, 0);
+
+// 動物3匹 (うさぎ・犬・ひつじ)
+[[114,322,6],[284,324,7],[346,320,1]].forEach(([ax, ay, ac], idx) => {
+  addLineSt(2, ax-12, ay, ax+10, ay, 4, ac);
+  addLineSt(2, ax-11, ay+5, ax+9, ay+5, 3, ac);
+  addSt(2, ax-10, ay+7, ax-10, ay+18, ac); addSt(2, ax+8, ay+7, ax+8, ay+18, ac);
+  addSt(2, ax-15, ay-6, ax-9, ay-2, ac);
+  if (idx === 0) { addSt(2, ax-15, ay-18, ax-14, ay-7, 6); addSt(2, ax-11, ay-18, ax-11, ay-7, 6); }
+  if (idx === 1) { addSt(2, ax-18, ay-3, ax-15, ay+4, 7); addSt(2, ax+11, ay-2, ax+18, ay-9, 7); }
+  if (idx === 2) { addSt(2, ax-8, ay-5, ax+8, ay-5, 2); addSt(2, ax-12, ay-2, ax-6, ay-2, 5); }
+});
+
+// 右端の糸口から自然にほどけるよう、各区画内を右から左の順に並べる（序盤から多色の毛糸玉が並ぶ）
+stitches.sort((a, b) => a.z - b.z || Math.max(b.x1, b.x2) - Math.max(a.x1, a.x2));
+
+const TOTAL_ST = stitches.length;
+const MAX_SOCK_ROWS = 28; // 靴下片方の全段数
+
+// === ゲームの状態 ===
+let curZone = 0, unraveled = 0, finished = false;
+let sockRows = []; // 編まれた各段の色インデックス
+let knitAnim = 0, grandmaReact = 0, zoneNotice = 0, pullGlow = 0, tick = 0;
+
+// 8色の毛糸玉（ほどいた色ごとにトレーに増えて並び、量に応じて大きく育つ）
+let nextBallSlot = 0;
+const balls = COLS.map((col) => ({
+  col, count: 0, r: 0, order: -1,
+  x: 310, homeX: 310, y: 684,
+  vx: 0, rot: 0, pop: 0
+}));
+
+// ほどけた瞬間の発光ステッチ残像と、毛糸玉へ飛んでいく糸粒子
+const unravelSparks = []; // {x1,y1,x2,y2,c,life}
+const flyingThreads = []; // {sx,sy, c, p}
+
+// ドラッグ用の大きく光る糸端
+function zoneExitY(z) { return FY + z * ZH + ZH * 0.5; }
+const tail = { x: FX + FW + 34, y: zoneExitY(0), dragging: false, px: 0, py: 0, pullAcc: 0 };
+function syncTailHome() {
+  if (finished) return;
+  const zy = zoneExitY(curZone);
+  if (!tail.dragging) {
+    tail.x += (FX + FW + 34 - tail.x) * 0.14;
+    tail.y += (zy - tail.y) * 0.14;
+  }
+}
+
+// 放置で動く世界の要素（窓の雲3つ・鳥・猫）
+const winClouds = [{x:10,y:105,s:0.22},{x:85,y:135,s:0.15},{x:145,y:95,s:0.18}];
+let birdX = -40, catTimer = 180, catBat = 0, catTargetX = 240;
+
+// === 連鎖ロジック：1目ほどく → 下絵が露出しステッチが光る → 色別の毛糸玉が増えて育つ → 靴下が1段増える ===
+function advanceZone() {
+  if (curZone < 2) {
+    curZone++;
+    zoneNotice = 80;
+    sndZoneDone(curZone);
+  } else {
+    finished = true;
+    zoneNotice = 90;
+    sndZoneDone(3);
+  }
+  tail.dragging = false;
+}
+
+function popNextStitch() {
+  const idx = stitches.findIndex(s => s.z === curZone && !s.done);
+  if (idx === -1) { advanceZone(); return; }
+  const st = stitches[idx];
+  st.done = true;
+  unraveled++;
+  pullGlow = 18;
+  sndPull(st.c);
+
+  // ほどけた場所がキラッと光って知らせる残像
+  unravelSparks.push({ x1: st.x1, y1: st.y1, x2: st.x2, y2: st.y2, c: st.c, life: 1 });
+
+  // 新しい色の糸なら毛糸玉トレーの次の位置に並んで登場し、ほどくほど大きく育つ
+  const b = balls[st.c];
+  if (b.order === -1) {
+    b.order = nextBallSlot++;
+    b.homeX = 304 + b.order * 65;
+    b.x = b.homeX;
+    b.pop = 16;
+  }
+  b.count++;
+  b.r = Math.min(35, 10 + Math.pow(b.count, 0.58) * 3.25);
+  b.rot += 0.55;
+  flyingThreads.push({ sx: st.x2, sy: st.y2, c: st.c, p: 0 });
+
+  // 一定量ほどけるごとに自動で靴下の編み目が1段増える（最後まで片方だけ）
+  const targetRows = Math.min(MAX_SOCK_ROWS, Math.floor((unraveled / TOTAL_ST) * MAX_SOCK_ROWS));
+  while (sockRows.length < targetRows) {
+    sockRows.push(st.c);
+    knitAnim = 22;
+    sndKnit();
+  }
+
+  // 区画の最後の1目だったら次の区画へ移行し、おばあちゃんの表情が変わる
+  if (!stitches.some(s => s.z === curZone && !s.done)) advanceZone();
+}
+
+// === 入力イベント（iPadタッチ＆マウス共通 PointerEvents） ===
+function getPos(e) {
+  const r = cv.getBoundingClientRect();
+  return { x: (e.clientX - r.left) * (W / r.width), y: (e.clientY - r.top) * (H / r.height) };
+}
+cv.addEventListener('pointerdown', e => {
+  ensureAudio();
+  const p = getPos(e);
+  // 1. 大きく光る糸の端をドラッグ開始
+  if (!finished && Math.hypot(p.x - tail.x, p.y - tail.y) < 78) {
+    tail.dragging = true; tail.px = p.x; tail.py = p.y; pullGlow = 18;
+    cv.setPointerCapture(e.pointerId);
+    return;
+  }
+  // 2. 毛糸玉をタップすると転がる
+  for (const b of balls) {
+    if (b.count > 0 && Math.hypot(p.x - b.x, p.y - (b.y - b.r * 0.45)) < b.r + 18) {
+      b.vx = (b.x < p.x ? -1 : 1) * (4.5 + Math.random() * 2.5);
+      sndRoll(b.r);
+      return;
+    }
+  }
+  // 3. おばあちゃんをタップすると反応する
+  const gx = finished ? 235 : 145, gy = 455;
+  if (Math.hypot(p.x - gx, p.y - gy) < 98) {
+    grandmaReact = 35;
+    sndGrandma(finished ? 3 : curZone);
+  }
+});
+cv.addEventListener('pointermove', e => {
+  if (!tail.dragging || finished) return;
+  const p = getPos(e);
+  const d = Math.hypot(p.x - tail.px, p.y - tail.py);
+  tail.x = Math.max(40, Math.min(W - 36, p.x));
+  tail.y = Math.max(40, Math.min(H - 36, p.y));
+  tail.px = p.x; tail.py = p.y;
+  pullGlow = 15;
+  tail.pullAcc += d;
+  while (tail.pullAcc >= 16 && !finished && tail.dragging) {
+    tail.pullAcc -= 16;
+    popNextStitch();
+  }
+});
+window.addEventListener('pointerup', () => { tail.dragging = false; });
+window.addEventListener('pointercancel', () => { tail.dragging = false; });
+
+// === 毎フレームの更新処理（放置でも世界が動き続ける） ===
+function update() {
+  tick++;
+  syncTailHome();
+  // 引っぱった状態でホールドしている間も少しずつほどける補助（5歳児向け）
+  if (tail.dragging && !finished) {
+    pullGlow = 12;
+    const zy = zoneExitY(curZone);
+    if (Math.hypot(tail.x - (FX + FW), tail.y - zy) > 78 && tick % 6 === 0) popNextStitch();
+  }
+  if (knitAnim > 0) knitAnim--;
+  if (grandmaReact > 0) grandmaReact--;
+  if (zoneNotice > 0) zoneNotice--;
+  if (pullGlow > 0) pullGlow--;
+
+  for (let i = unravelSparks.length - 1; i >= 0; i--) {
+    unravelSparks[i].life -= 0.06;
+    if (unravelSparks[i].life <= 0) unravelSparks.splice(i, 1);
+  }
+  for (let i = flyingThreads.length - 1; i >= 0; i--) {
+    flyingThreads[i].p += 0.075;
+    if (flyingThreads[i].p >= 1) flyingThreads.splice(i, 1);
+  }
+  for (const b of balls) {
+    if (b.count <= 0) continue;
+    if (b.pop > 0) b.pop--;
+    b.x += b.vx; b.rot += b.vx / Math.max(10, b.r); b.vx *= 0.93;
+    if (Math.abs(b.vx) < 0.15) b.x += (b.homeX - b.x) * 0.04; // 転がった後もきれいに列へ戻る
+    if (b.x < 265) { b.x = 265; b.vx = Math.abs(b.vx) * 0.8; }
+    if (b.x > 825) { b.x = 825; b.vx = -Math.abs(b.vx) * 0.8; }
+  }
+
+  // 窓の外の雲と鳥
+  for (const wc of winClouds) { wc.x += wc.s; if (wc.x > 195) wc.x = -35; }
+  birdX += 0.7; if (birdX > 600) birdX = -60;
+
+  // 猫が時々毛糸玉で遊ぶ
+  catTimer--;
+  if (catTimer <= 0) {
+    catTimer = 260 + Math.floor(Math.random() * 220);
+    const active = balls.filter(b => b.count > 0);
+    if (active.length > 0) {
+      const tb = active[Math.floor(Math.random() * active.length)];
+      catTargetX = tb.x - 38;
+      catBat = 35;
+      tb.vx = (Math.random() > 0.4 ? 1 : -1) * 4.5;
+      sndRoll(tb.r);
+    }
+  }
+  if (catBat > 0) catBat--;
+}
+
+// === 描画ヘルパー ===
+function rr(x, y, w, h, r, fill, stroke, lw=2) {
+  ctx.beginPath(); ctx.roundRect(x, y, w, h, r);
+  if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+  if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = lw; ctx.stroke(); }
+}
+
+// === 部屋の小物14個と背景の描画 ===
+function drawRoom() {
+  // 1. 壁紙と腰壁・床・2. ラグ
+  ctx.fillStyle = '#f2e4cf'; ctx.fillRect(0, 0, W, 535);
+  ctx.fillStyle = '#d9c1a3'; ctx.fillRect(0, 430, W, 105);
+  ctx.fillStyle = '#b38862'; ctx.fillRect(0, 535, W, 215);
+  ctx.beginPath(); ctx.ellipse(545, 678, 345, 58, 0, 0, Math.PI*2);
+  ctx.fillStyle = '#c97a63'; ctx.fill();
+  ctx.strokeStyle = '#e8cbb1'; ctx.lineWidth = 5; ctx.stroke();
+
+  // 3. 窓（外の空・動く雲・飛ぶ鳥）
+  ctx.save();
+  rr(48, 70, 155, 190, 8, '#bfe3f7', '#8c6243', 8);
+  ctx.beginPath(); ctx.rect(52, 74, 147, 182); ctx.clip();
+  ctx.fillStyle = '#ffffff';
+  for (const wc of winClouds) {
+    ctx.beginPath(); ctx.arc(52 + wc.x, wc.y, 16, 0, Math.PI*2);
+    ctx.arc(66 + wc.x, wc.y - 4, 19, 0, Math.PI*2); ctx.fill();
+  }
+  if (birdX > 0 && birdX < 180) {
+    const by = 130 + Math.sin(tick * 0.12) * 8, wing = Math.sin(tick * 0.35) * 6;
+    ctx.strokeStyle = '#4a5d6e'; ctx.lineWidth = 2.2; ctx.beginPath();
+    ctx.moveTo(45 + birdX - 7, by - wing); ctx.quadraticCurveTo(45 + birdX, by, 45 + birdX + 7, by - wing); ctx.stroke();
+  }
+  ctx.restore();
+  ctx.strokeStyle = '#8c6243'; ctx.lineWidth = 5;
+  ctx.beginPath(); ctx.moveTo(125, 70); ctx.lineTo(125, 260); ctx.moveTo(48, 165); ctx.lineTo(203, 165); ctx.stroke();
+
+  // 4. 振り子時計
+  rr(225, 68, 46, 86, 10, '#7a4e32', '#593620', 3);
+  const pend = Math.sin(tick * 0.06) * 11;
+  ctx.strokeStyle = '#d9a74a'; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(248, 115); ctx.lineTo(248 + pend, 145); ctx.stroke();
+  ctx.fillStyle = '#e6b84c'; ctx.beginPath(); ctx.arc(248 + pend, 145, 6, 0, Math.PI*2); ctx.fill();
+  ctx.fillStyle = '#fff9ee'; ctx.beginPath(); ctx.arc(248, 92, 16, 0, Math.PI*2); ctx.fill();
+  ctx.strokeStyle = '#4a3222'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(248, 92); ctx.lineTo(248 + Math.cos(tick*0.003)*10, 92 + Math.sin(tick*0.003)*10);
+  ctx.moveTo(248, 92); ctx.lineTo(248, 82); ctx.stroke();
+
+  // 5. 写真立て ＆ 6. 壁棚と本
+  rr(768, 88, 96, 10, 3, '#8c6243');
+  rr(778, 42, 46, 46, 4, '#fff8eb', '#9e6b47', 4);
+  ctx.strokeStyle = '#e0534c'; ctx.lineWidth = 2.5;
+  ctx.beginPath(); ctx.arc(801, 74, 14, Math.PI, 0); ctx.stroke();
+  ctx.strokeStyle = '#65ad5e'; ctx.beginPath(); ctx.arc(801, 74, 10, Math.PI, 0); ctx.stroke();
+  rr(832, 52, 10, 36, 2, '#6c98b8'); rr(843, 56, 10, 32, 2, '#c96f63');
+
+  // 7. フロアランプ
+  ctx.strokeStyle = '#6e4b32'; ctx.lineWidth = 6;
+  ctx.beginPath(); ctx.moveTo(938, 220); ctx.lineTo(938, 550); ctx.moveTo(912, 550); ctx.lineTo(964, 550); ctx.stroke();
+  ctx.fillStyle = 'rgba(255,225,150,0.22)'; ctx.beginPath(); ctx.arc(938, 225, 78, 0, Math.PI*2); ctx.fill();
+  ctx.fillStyle = '#f5cb78'; ctx.beginPath();
+  ctx.moveTo(905, 232); ctx.lineTo(918, 178); ctx.lineTo(958, 178); ctx.lineTo(971, 232); ctx.closePath(); ctx.fill();
+
+  // 8. 観葉植物
+  rr(946, 505, 42, 42, 6, '#b86b48');
+  ctx.fillStyle = '#5e9957';
+  [[-14,-18],[0,-28],[15,-16],[-8,-34],[11,-32]].forEach(([dx,dy]) => {
+    ctx.beginPath(); ctx.ellipse(967+dx, 505+dy, 11, 18, dx*0.04, 0, Math.PI*2); ctx.fill();
+  });
+
+  // 9. サイドテーブル と 10. 湯気の立つティーカップ
+  rr(28, 520, 66, 12, 4, '#87593a');
+  ctx.strokeStyle = '#70472c'; ctx.lineWidth = 6;
+  ctx.beginPath(); ctx.moveTo(42, 532); ctx.lineTo(38, 605); ctx.moveTo(80, 532); ctx.lineTo(84, 605); ctx.stroke();
+  rr(48, 500, 24, 19, 5, '#fff6e8', '#c9b49b', 2);
+  ctx.strokeStyle = 'rgba(255,255,255,0.6)'; ctx.lineWidth = 2;
+  for (let s = 0; s < 2; s++) {
+    const sy = 492 - ((tick * 0.4 + s * 12) % 22), sx = 56 + s * 8 + Math.sin(tick * 0.08 + s) * 3;
+    ctx.beginPath(); ctx.moveTo(sx, sy + 8); ctx.quadraticCurveTo(sx + 4, sy + 4, sx, sy); ctx.stroke();
+  }
+
+  // 11. おばあちゃんの椅子 と 12. 編み物道具かご（紛らわしい固定毛糸玉は置かず布と編み棒を入れる）
+  rr(88, 395, 112, 165, 26, '#9e5448', '#783b31', 4);
+  rr(78, 505, 130, 55, 16, '#ad5f52', '#783b31', 3);
+  ctx.strokeStyle = '#633d24'; ctx.lineWidth = 7;
+  ctx.beginPath(); ctx.arc(144, 575, 72, 0.25, Math.PI - 0.25); ctx.stroke();
+  ctx.strokeStyle = '#8c5835'; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(205, 548); ctx.lineTo(222, 572); ctx.moveTo(214, 546); ctx.lineTo(228, 572); ctx.stroke();
+  rr(194, 566, 52, 36, 10, '#c99b63', '#8f693c', 3);
+  rr(200, 560, 38, 10, 5, '#efe3d1', '#cbb89d', 1.5);
+}
+
+// === おばあちゃんの描画（区画が1つ終わるごとに表情・視線・姿勢が段階的に変わる） ===
+function drawGrandma() {
+  const st = finished ? 3 : curZone;
+  const gx = st === 3 ? 236 : 144;
+  const gy = st === 3 ? 470 : 460 + Math.sin(tick * 0.04) * (st === 0 ? 2.2 : st === 1 ? 0.8 : 0);
+  const bounce = grandmaReact > 0 ? Math.sin(grandmaReact * 0.4) * 3 : (zoneNotice > 40 ? Math.sin(zoneNotice * 0.3) * 2 : 0);
+
+  ctx.save();
+  ctx.translate(gx, gy + bounce);
+  ctx.scale(1.08, 1.08);
+  if (st === 3) { // 全てほどけた後は刺繍画の前のスツールに静かに座る
+    rr(-34, 70, 68, 13, 5, '#87593a');
+    ctx.strokeStyle = '#6b442a'; ctx.lineWidth = 5.5;
+    ctx.beginPath(); ctx.moveTo(-22, 83); ctx.lineTo(-26, 126); ctx.moveTo(22, 83); ctx.lineTo(26, 126); ctx.stroke();
+  }
+  // 体とショール
+  ctx.fillStyle = '#6a7d99';
+  ctx.beginPath(); ctx.ellipse(0, 46, 42, 52, 0, 0, Math.PI*2); ctx.fill();
+  ctx.fillStyle = '#d9b89c';
+  ctx.beginPath(); ctx.arc(0, 20, 35, 0, Math.PI); ctx.fill();
+
+  // 白髪のお団子と顔
+  ctx.fillStyle = '#e0e0e0';
+  ctx.beginPath(); ctx.arc(-19, -56, 15, 0, Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.arc(0, -28, 32, 0, Math.PI*2); ctx.fill();
+  ctx.fillStyle = '#fae0c8';
+  ctx.beginPath(); ctx.arc(3, -24, 27, 0, Math.PI*2); ctx.fill();
+  if (st === 0) { // 第1段階はほっぺたもほんのり温かい
+    ctx.fillStyle = 'rgba(235,140,130,0.28)';
+    ctx.beginPath(); ctx.arc(-4, -14, 5, 0, Math.PI*2); ctx.arc(19, -14, 5, 0, Math.PI*2); ctx.fill();
+  }
+
+  // 段階ごとの視線（0:手元の編み物に夢中 → 1:時々刺繍画を見てハッとする → 2:刺繍画をじっと見つめる → 3:静かに見上げる）
+  const lookAtFrame = st >= 2 || zoneNotice > 0 || grandmaReact > 0 || (st === 1 && (tick % 200 > 95));
+  const ex = lookAtFrame ? 9 : 4, ey = st === 3 ? -29 : lookAtFrame ? -25 : -20;
+
+  // 段階ごとの眉毛（0:穏やかな弧 → 1:少し上がった気づきの眉 → 2・3:八の字に下がった寂しげな眉）
+  ctx.strokeStyle = '#9e9288'; ctx.lineWidth = 2.2; ctx.lineCap = 'round';
+  ctx.beginPath();
+  if (st === 0) {
+    ctx.moveTo(ex - 12, ey - 9); ctx.quadraticCurveTo(ex - 7, ey - 12, -2 + ex, ey - 9);
+    ctx.moveTo(ex + 3, ey - 9); ctx.quadraticCurveTo(ex + 8, ey - 12, ex + 13, ey - 9);
+  } else if (st === 1) {
+    ctx.moveTo(ex - 12, ey - 11); ctx.quadraticCurveTo(ex - 7, ey - 14, ex - 2, ey - 10);
+    ctx.moveTo(ex + 3, ey - 10); ctx.quadraticCurveTo(ex + 8, ey - 14, ex + 13, ey - 11);
+  } else {
+    ctx.moveTo(ex - 12, ey - 8); ctx.lineTo(ex - 3, ey - 12);
+    ctx.moveTo(ex + 4, ey - 12); ctx.lineTo(ex + 13, ey - 8);
+  }
+  ctx.stroke();
+
+  // 眼鏡と目
+  ctx.strokeStyle = '#8c6d46'; ctx.lineWidth = 1.9;
+  ctx.beginPath(); ctx.arc(ex - 7, ey, 6, 0, Math.PI*2); ctx.arc(ex + 8, ey, 6, 0, Math.PI*2);
+  ctx.moveTo(ex - 1, ey); ctx.lineTo(ex + 2, ey); ctx.stroke();
+  ctx.fillStyle = '#3b2b22';
+  if (grandmaReact > 15 || (st === 3 && tick % 240 > 215)) {
+    ctx.beginPath(); ctx.moveTo(ex-10, ey); ctx.lineTo(ex-4, ey); ctx.moveTo(ex+5, ey); ctx.lineTo(ex+11, ey); ctx.stroke();
+  } else {
+    ctx.beginPath(); ctx.arc(ex - 6, ey, 2.3, 0, Math.PI*2); ctx.arc(ex + 9, ey, 2.3, 0, Math.PI*2); ctx.fill();
+  }
+
+  // 口元（0:にっこり笑顔 → 1:「あれ？」の小さな丸口 → 2:寂しく結んだ口 → 3:静かに伏せた口元）
+  ctx.strokeStyle = '#8f5d4c'; ctx.lineWidth = 2.2; ctx.beginPath();
+  if (st === 0) {
+    ctx.arc(7, -11, 6, 0.15, Math.PI - 0.15);
+  } else if (st === 1) {
+    if (lookAtFrame) ctx.arc(8, -9, 3.2, 0, Math.PI * 2);
+    else { ctx.moveTo(3, -9); ctx.lineTo(12, -9); }
+  } else if (st === 2) {
+    ctx.moveTo(3, -7); ctx.quadraticCurveTo(8, -10, 13, -7);
+  } else {
+    ctx.moveTo(4, -8); ctx.quadraticCurveTo(8, -10.5, 12, -8);
+  }
+  ctx.stroke();
+
+  // おばあちゃんの手（0:リズミカルに編む → 1:ゆっくり編む・見る時は止まる → 2・3:手を止めて膝の上に重ねる）
+  if (st < 2) {
+    const spd = st === 0 ? 0.22 : (lookAtFrame ? 0.02 : 0.11);
+    const h1 = Math.sin(tick * spd) * (lookAtFrame && st === 1 ? 1.5 : 6);
+    ctx.strokeStyle = '#b5895a'; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.moveTo(8, 36); ctx.lineTo(34, 18 + h1); ctx.moveTo(14, 38); ctx.lineTo(36, 28 - h1); ctx.stroke();
+    ctx.fillStyle = '#fae0c8';
+    ctx.beginPath(); ctx.arc(14, 34 + h1*0.3, 7, 0, Math.PI*2); ctx.arc(24, 36 - h1*0.3, 7, 0, Math.PI*2); ctx.fill();
+  } else {
+    ctx.fillStyle = '#fae0c8';
+    ctx.beginPath(); ctx.arc(13, 46, 7.5, 0, Math.PI*2); ctx.arc(21, 47, 7.5, 0, Math.PI*2); ctx.fill();
+  }
+  ctx.restore();
+}
+
+// === 下絵の薄い鉛筆線（刺繍がほどけた後にだけくっきり浮かび上がる風景の痕跡） ===
+function drawUnderdrawing() {
+  ctx.save();
+  ctx.translate(FX, FY);
+  ctx.strokeStyle = '#b6a793';
+  ctx.lineWidth = 1.4;
+  ctx.lineCap = 'round';
+
+  // 区画0の下絵：太陽・虹のアーチ・雲3つの輪郭線
+  ctx.beginPath(); ctx.arc(64, 54, 12, 0, Math.PI * 2);
+  for (let a = 0; a < 12; a++) {
+    const ang = (a / 12) * Math.PI * 2;
+    ctx.moveTo(64 + Math.cos(ang)*16, 54 + Math.sin(ang)*16);
+    ctx.lineTo(64 + Math.cos(ang)*26, 54 + Math.sin(ang)*26);
+  }
+  for (let ri = 0; ri < 6; ri++) {
+    const r = 148 - ri * 9;
+    ctx.moveTo(238 - r, 112);
+    ctx.ellipse(238, 112, r, r * 0.54, 0, Math.PI, Math.PI * 2);
+  }
+  [[142,34],[325,32],[392,66]].forEach(([cx, cy]) => {
+    ctx.moveTo(cx + 26, cy + 2);
+    ctx.ellipse(cx, cy, 26, 10, 0, 0, Math.PI * 2);
+  });
+  ctx.stroke();
+
+  // 区画1の下絵：花12輪と蝶3匹の鉛筆スケッチ線
+  ctx.beginPath();
+  for (let f = 0; f < 12; f++) {
+    const fx = 32 + f * 34, fy = 176 + (f % 3) * 14;
+    ctx.moveTo(fx, fy + 4); ctx.lineTo(fx, fy + 25);
+    ctx.moveTo(fx, fy + 16); ctx.lineTo(fx + (f%2?7:-7), fy + 11);
+    for (let p = 0; p < 5; p++) {
+      const a = (p / 5) * Math.PI * 2;
+      ctx.moveTo(fx + Math.cos(a)*8 + 3, fy + Math.sin(a)*8);
+      ctx.arc(fx + Math.cos(a)*8, fy + Math.sin(a)*8, 3.5, 0, Math.PI * 2);
+    }
+  }
+  [[92,144],[232,138],[362,146]].forEach(([bx, by]) => {
+    ctx.moveTo(bx, by - 6); ctx.lineTo(bx, by + 6);
+    ctx.moveTo(bx, by); ctx.ellipse(bx - 6, by - 4, 6, 4, -0.4, 0, Math.PI*2);
+    ctx.moveTo(bx, by); ctx.ellipse(bx + 6, by - 4, 6, 4, 0.4, 0, Math.PI*2);
+  });
+  ctx.stroke();
+
+  // 区画2の下絵：木2本・家・動物3匹の鉛筆スケッチ線
+  ctx.beginPath();
+  [[48,286],[392,284]].forEach(([tx, ty]) => {
+    ctx.rect(tx - 3, ty, 6, 46);
+    ctx.moveTo(tx + 20, ty - 6); ctx.arc(tx, ty - 6, 20, 0, Math.PI * 2);
+  });
+  ctx.rect(164, 286, 72, 48); // 家の壁・屋根・煙突・ドア・窓
+  ctx.moveTo(153, 286); ctx.lineTo(200, 252); ctx.lineTo(247, 286); ctx.closePath();
+  ctx.rect(218, 250, 8, 18); ctx.rect(179, 301, 16, 12); ctx.rect(206, 306, 12, 28);
+  [[114,322],[284,324],[346,320]].forEach(([ax, ay], idx) => {
+    ctx.moveTo(ax + 12, ay + 3); ctx.ellipse(ax - 1, ay + 3, 13, 7, 0, 0, Math.PI * 2);
+    ctx.moveTo(ax - 8, ay - 5); ctx.arc(ax - 13, ay - 5, 5, 0, Math.PI * 2);
+    ctx.moveTo(ax - 10, ay + 9); ctx.lineTo(ax - 10, ay + 18);
+    ctx.moveTo(ax + 8, ay + 9); ctx.lineTo(ax + 8, ay + 18);
+    if (idx === 0) { ctx.moveTo(ax-15, ay-9); ctx.lineTo(ax-15, ay-19); ctx.moveTo(ax-11, ay-9); ctx.lineTo(ax-11, ay-19); }
+    if (idx === 1) { ctx.moveTo(ax+11, ay); ctx.lineTo(ax+18, ay-9); }
+  });
+  ctx.stroke();
+  ctx.restore();
+
+  // ほどけたステッチの針穴と薄い縫い跡（ほどいた部分にだけ残るリアルな痕跡）
+  ctx.strokeStyle = '#c4b6a2'; ctx.lineWidth = 1.1;
+  ctx.fillStyle = '#9e8f7b';
+  for (const s of stitches) {
+    if (!s.done) continue;
+    ctx.beginPath(); ctx.moveTo(s.x1, s.y1); ctx.lineTo(s.x2, s.y2); ctx.stroke();
+    ctx.beginPath(); ctx.arc(s.x1, s.y1, 1.3, 0, Math.PI*2); ctx.arc(s.x2, s.y2, 1.3, 0, Math.PI*2); ctx.fill();
+  }
+}
+
+// === 13. 大きな刺繍画フレーム（3区画の境界・現在区画の強調・光るステッチ・大きな光る糸端） ===
+function drawEmbroidery() {
+  // 木製スタンド脚と外枠
+  ctx.strokeStyle = '#754c2e'; ctx.lineWidth = 12;
+  ctx.beginPath(); ctx.moveTo(345, 475); ctx.lineTo(330, 615); ctx.moveTo(675, 475); ctx.lineTo(690, 615);
+  ctx.moveTo(310, 615); ctx.lineTo(710, 615); ctx.stroke();
+  rr(FX - 16, FY - 16, FW + 32, FH + 32, 14, '#8f5d38', '#5e3a1e', 4);
+  rr(FX, FY, FW, FH, 6, '#faf3e6', '#d4c3a8', 2);
+
+  // まだ順番が来ていない区画はほんのり落ち着いた陰影をかけ、今ほどいている区画を際立たせる
+  for (let z = 0; z < 3; z++) {
+    const zy = FY + z * ZH;
+    if (!finished && z > curZone) {
+      ctx.fillStyle = 'rgba(135, 115, 90, 0.08)';
+      ctx.fillRect(FX + 1, zy, FW - 2, ZH);
+    } else if (!finished && z === curZone) {
+      ctx.fillStyle = 'rgba(255, 238, 195, 0.25)';
+      ctx.fillRect(FX + 1, zy, FW - 2, ZH);
+    }
+  }
+
+  // 下絵の薄い線と針穴の痕跡を描画
+  drawUnderdrawing();
+
+  // 3区画の境目を示すはっきり見える薄いしつけ線と枠の目印ピン
+  ctx.save();
+  ctx.strokeStyle = '#b39c80'; ctx.lineWidth = 1.8; ctx.setLineDash([8, 6]);
+  [FY + ZH, FY + ZH * 2].forEach(ly => {
+    ctx.beginPath(); ctx.moveTo(FX + 4, ly); ctx.lineTo(FX + FW - 4, ly); ctx.stroke();
+    ctx.fillStyle = '#d9b37c';
+    ctx.beginPath(); ctx.arc(FX - 8, ly, 3.5, 0, Math.PI*2); ctx.arc(FX + FW + 8, ly, 3.5, 0, Math.PI*2); ctx.fill();
+  });
+  ctx.restore();
+
+  // 今ほどいている区画を示す温かい枠ハイライト
+  if (!finished) {
+    const azy = FY + curZone * ZH;
+    const glowAlpha = 0.45 + Math.sin(tick * 0.08) * 0.18;
+    rr(FX + 2, azy + 2, FW - 4, ZH - 4, 4, null, `rgba(235, 155, 65, ${glowAlpha})`, 2.8);
+  }
+
+  // まだほどけていない色鮮やかな立体ステッチ（薄い下絵との強い対比）
+  const nextIdx = finished ? -1 : stitches.findIndex(s => s.z === curZone && !s.done);
+  const isPulling = tail.dragging || pullGlow > 0;
+  ctx.lineCap = 'round';
+  for (let i = 0; i < stitches.length; i++) {
+    const s = stitches[i];
+    if (s.done) continue;
+    ctx.strokeStyle = 'rgba(0,0,0,0.16)'; ctx.lineWidth = 7.2;
+    ctx.beginPath(); ctx.moveTo(s.x1, s.y1 + 1.6); ctx.lineTo(s.x2, s.y2 + 1.6); ctx.stroke();
+    ctx.strokeStyle = COLS[s.c]; ctx.lineWidth = 6.2;
+    ctx.beginPath(); ctx.moveTo(s.x1, s.y1); ctx.lineTo(s.x2, s.y2); ctx.stroke();
+    ctx.strokeStyle = 'rgba(255,255,255,0.28)'; ctx.lineWidth = 1.8;
+    ctx.beginPath(); ctx.moveTo(s.x1, s.y1 - 1); ctx.lineTo(s.x2, s.y2 - 1); ctx.stroke();
+  }
+
+  // ドラッグで引っぱっている間、今まさにほどけているステッチが明るく光る
+  if (nextIdx !== -1) {
+    const ns = stitches[nextIdx];
+    const pulse = isPulling ? 1 : (0.45 + Math.sin(tick * 0.12) * 0.25);
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.strokeStyle = `rgba(255, 245, 160, ${0.85 * pulse})`;
+    ctx.lineWidth = isPulling ? 15 : 10;
+    ctx.beginPath(); ctx.moveTo(ns.x1, ns.y1); ctx.lineTo(ns.x2, ns.y2); ctx.stroke();
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = isPulling ? 6 : 3.5;
+    ctx.beginPath(); ctx.moveTo(ns.x1, ns.y1); ctx.lineTo(ns.x2, ns.y2); ctx.stroke();
+    if (isPulling) { // 次に続く2目もほんのり予告発光
+      for (let k = 1; k <= 2; k++) {
+        const ks = stitches[nextIdx + k];
+        if (ks && ks.z === curZone && !ks.done) {
+          ctx.strokeStyle = `rgba(255, 240, 150, ${0.5 - k * 0.15})`; ctx.lineWidth = 10;
+          ctx.beginPath(); ctx.moveTo(ks.x1, ks.y1); ctx.lineTo(ks.x2, ks.y2); ctx.stroke();
+        }
+      }
+    }
+    ctx.restore();
+  }
+
+  // ほどけた瞬間のキラッと光る糸の残像エフェクト
+  for (const sp of unravelSparks) {
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.strokeStyle = `rgba(255, 248, 185, ${sp.life})`;
+    ctx.lineWidth = 12 * sp.life;
+    ctx.beginPath(); ctx.moveTo(sp.x1, sp.y1); ctx.lineTo(sp.x2, sp.y2); ctx.stroke();
+    ctx.fillStyle = `rgba(255, 255, 255, ${sp.life})`;
+    ctx.beginPath(); ctx.arc((sp.x1 + sp.x2) * 0.5, (sp.y1 + sp.y2) * 0.5, 5 * sp.life, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+  }
+
+  // 裏から出ている大きく光る糸の端（5歳児が迷わず掴んで引っぱれる操作ハンドル）
+  if (!finished && nextIdx !== -1) {
+    const nextSt = stitches[nextIdx];
+    const col = COLS[nextSt.c];
+    const anchorY = zoneExitY(curZone);
+
+    // ほどけているステッチから枠の右端の糸穴へ繋がる糸（引っぱるとピンと張って光る）
+    ctx.save();
+    if (isPulling) {
+      ctx.strokeStyle = 'rgba(255, 245, 170, 0.75)'; ctx.lineWidth = 7;
+      ctx.beginPath(); ctx.moveTo(nextSt.x2, nextSt.y2); ctx.lineTo(FX + FW + 4, anchorY); ctx.stroke();
+    }
+    ctx.strokeStyle = col; ctx.lineWidth = isPulling ? 3.8 : 2.8;
+    ctx.setLineDash(isPulling ? [] : [5, 4]);
+    ctx.beginPath(); ctx.moveTo(nextSt.x2, nextSt.y2); ctx.lineTo(FX + FW + 4, anchorY); ctx.stroke();
+    ctx.restore();
+
+    // 枠の糸穴ハトメ
+    ctx.fillStyle = '#e8c47e'; ctx.strokeStyle = '#6e4726'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(FX + FW + 4, anchorY, 6, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+
+    // 糸穴から指先の玉まで伸びる糸
+    ctx.strokeStyle = col; ctx.lineWidth = 5;
+    ctx.beginPath(); ctx.moveTo(FX + FW + 4, anchorY);
+    ctx.quadraticCurveTo((FX + FW + tail.x) * 0.5, anchorY + (tail.dragging ? 10 : 28), tail.x, tail.y); ctx.stroke();
+
+    // 大きく光る後光グラデーションと脈動リング
+    const haloR = (tail.dragging ? 48 : 42) + Math.sin(tick * 0.1) * 5;
+    const grad = ctx.createRadialGradient(tail.x, tail.y, 8, tail.x, tail.y, haloR);
+    grad.addColorStop(0, 'rgba(255, 250, 200, 0.95)');
+    grad.addColorStop(0.5, 'rgba(255, 220, 120, 0.5)');
+    grad.addColorStop(1, 'rgba(255, 200, 90, 0)');
+    ctx.fillStyle = grad;
+    ctx.beginPath(); ctx.arc(tail.x, tail.y, haloR, 0, Math.PI * 2); ctx.fill();
+
+    if (!tail.dragging) {
+      const ringR = 26 + Math.sin(tick * 0.1) * 5;
+      ctx.strokeStyle = 'rgba(255, 245, 190, 0.9)'; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.arc(tail.x, tail.y, ringR, 0, Math.PI * 2); ctx.stroke();
+      // 右へ引っぱる動きを絵だけで伝える小さな光の矢印シェブロン
+      const ax = tail.x + 32 + Math.sin(tick * 0.12) * 4;
+      ctx.strokeStyle = 'rgba(255, 245, 190, 0.85)'; ctx.lineWidth = 3; ctx.lineCap = 'round';
+      ctx.beginPath(); ctx.moveTo(ax - 5, tail.y - 6); ctx.lineTo(ax + 2, tail.y); ctx.lineTo(ax - 5, tail.y + 6); ctx.stroke();
+    }
+
+    // 大きくつまみやすい糸端の丸玉
+    ctx.fillStyle = col;
+    ctx.beginPath(); ctx.arc(tail.x, tail.y, 20, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#fffdf5'; ctx.lineWidth = 3.5; ctx.stroke();
+    ctx.strokeStyle = 'rgba(255,255,255,0.55)'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(tail.x - 3, tail.y - 3, 11, -0.6, 2.1); ctx.stroke();
+  }
+}
+
+// === 靴下編みスタンド（右側に2つ並ぶ足型、完成するのは最後まで『片方だけ』） ===
+function drawSockBoard() {
+  rr(775, 250, 215, 255, 16, '#e6d2b8', '#b08b63', 4);
+
+  // 右側：もう片方の空っぽの靴下ハンガー（点線のシルエットだけが残る対比）
+  ctx.save(); ctx.translate(902, 305);
+  ctx.strokeStyle = '#c4ad91'; ctx.lineWidth = 2.5; ctx.setLineDash([6, 5]);
+  ctx.beginPath();
+  ctx.moveTo(0, 0); ctx.lineTo(36, 0); ctx.lineTo(36, 95);
+  ctx.quadraticCurveTo(36, 128, 8, 132); ctx.lineTo(-18, 132);
+  ctx.quadraticCurveTo(-34, 132, -34, 116); ctx.quadraticCurveTo(-34, 102, -16, 100);
+  ctx.lineTo(0, 92); ctx.closePath(); ctx.stroke(); ctx.setLineDash([]);
+  ctx.restore();
+
+  // 左側：1段ずつ編み上がっていく片方の靴下（最大28段）
+  const sx = 812, sy = 305;
+  for (let r = 0; r < sockRows.length; r++) {
+    let rx = sx, ry = sy + r * 4.5, rw = 38, rh = 5.5;
+    if (r >= 19) {
+      const t = (r - 19) / 8;
+      rx = sx - t * 26; ry = sy + 85 + t * 28; rw = 38 - t * 6;
+    }
+    rr(rx, ry, rw, rh, 3, COLS[sockRows[r]]);
+    ctx.strokeStyle = 'rgba(255,255,255,0.35)'; ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    for (let k = 4; k < rw - 3; k += 7) { ctx.moveTo(rx + k, ry + 1); ctx.lineTo(rx + k + 2, ry + 4); }
+    ctx.stroke();
+  }
+
+  // 編み針のアニメーション
+  if (!finished || knitAnim > 0) {
+    const curY = sy + Math.min(20, sockRows.length) * 4.5 + (sockRows.length > 20 ? (sockRows.length - 20)*2.5 : 0);
+    const ang = knitAnim > 0 ? Math.sin(knitAnim * 0.7) * 0.25 : Math.sin(tick * 0.03) * 0.04;
+    ctx.save(); ctx.translate(sx + 18, curY);
+    ctx.strokeStyle = '#8c5835'; ctx.lineWidth = 3.5;
+    ctx.beginPath(); ctx.moveTo(-32, -10 - ang*20); ctx.lineTo(28, 8 + ang*20);
+    ctx.moveTo(32, -10 + ang*20); ctx.lineTo(-28, 8 - ang*20); ctx.stroke();
+    ctx.restore();
+  }
+}
+
+// === 色ごとに増えて並ぶ8色の毛糸玉トレー・飛んでいく糸・14. 猫の描画 ===
+function drawYarnAndCat() {
+  // 毛糸玉が並ぶ木製トレー（最大8色が左から順に増えて並ぶ場所）
+  rr(270, 690, 535, 18, 8, '#8f5f3b', '#664024', 2.5);
+  for (let i = 0; i < 8; i++) {
+    ctx.fillStyle = 'rgba(70, 40, 20, 0.25)';
+    ctx.beginPath(); ctx.ellipse(304 + i * 65, 696, 16, 4, 0, 0, Math.PI * 2); ctx.fill();
+  }
+
+  // ほどけたステッチからその色の毛糸玉へ巻き取られる糸の軌跡
+  for (const ft of flyingThreads) {
+    const b = balls[ft.c];
+    const ty = b.y - b.r * 0.5;
+    const x = ft.sx + (b.x - ft.sx) * ft.p, y = ft.sy + (ty - ft.sy) * ft.p - Math.sin(ft.p * Math.PI) * 55;
+    ctx.strokeStyle = b.col; ctx.lineWidth = 3.5;
+    ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + (b.x - ft.sx)*0.09, y + 8); ctx.stroke();
+  }
+
+  // 毛糸玉から靴下の編み針へ繋がる供給糸
+  if (knitAnim > 0 && sockRows.length > 0) {
+    const lastC = sockRows[sockRows.length - 1], b = balls[lastC];
+    ctx.strokeStyle = b.col; ctx.lineWidth = 2.8;
+    ctx.beginPath(); ctx.moveTo(b.x, b.y - b.r * 0.6);
+    ctx.quadraticCurveTo(790, 560, 830, 305 + Math.min(24, sockRows.length) * 4.5); ctx.stroke();
+  }
+
+  // 色ごとに増えて並び、ほどいた量で大きく育つ毛糸玉（最大8色）
+  const activeBalls = balls.filter(b => b.count > 0).sort((a, b) => a.order - b.order);
+  for (const b of activeBalls) {
+    const scale = b.pop > 0 ? 1 + Math.sin((b.pop / 16) * Math.PI) * 0.28 : 1;
+    const r = b.r * scale;
+    ctx.save(); ctx.translate(b.x, b.y + 4 - r * 0.85); ctx.rotate(b.rot);
+    ctx.fillStyle = 'rgba(0,0,0,0.2)';
+    ctx.beginPath(); ctx.ellipse(0, r * 0.88, r * 0.88, r * 0.26, 0, 0, Math.PI*2); ctx.fill();
+    ctx.fillStyle = b.col;
+    ctx.beginPath(); ctx.arc(0, 0, r, 0, Math.PI*2); ctx.fill();
+    // 育つほど巻き糸の模様も豊かに増える
+    const wraps = Math.min(7, 3 + Math.floor(b.count / 10));
+    ctx.strokeStyle = 'rgba(255,255,255,0.38)'; ctx.lineWidth = 2;
+    for (let a = 0; a < wraps; a++) {
+      const ang = (a / wraps) * Math.PI * 2;
+      ctx.beginPath(); ctx.arc(0, 0, r * 0.74, ang, ang + 1.25); ctx.stroke();
+    }
+    ctx.strokeStyle = 'rgba(0,0,0,0.14)'; ctx.lineWidth = 1.6;
+    for (let a = 0; a < wraps; a++) {
+      const ang = (a / wraps) * Math.PI * 2 + 0.5;
+      ctx.beginPath(); ctx.arc(0, 0, r * 0.5, ang, ang + 1.1); ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // 茶トラ猫（普段はラグの左端で丸くなって呼吸し、時々起きて育った毛糸玉をちょいちょい突く）
+  const cx = catBat > 0 ? catTargetX : 215, cy = 664;
+  ctx.save(); ctx.translate(cx, cy);
+  const breath = Math.sin(tick * 0.06) * 1.5;
+  ctx.strokeStyle = '#d98a4e'; ctx.lineWidth = 7; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(-26, 8);
+  ctx.quadraticCurveTo(-48, -4 + Math.sin(tick * 0.09) * 12, -38, -18); ctx.stroke();
+  ctx.fillStyle = '#e39659';
+  ctx.beginPath(); ctx.ellipse(0, 6, 28, 18 + breath, 0, 0, Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.arc(22, -4, 15, 0, Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(12,-14); ctx.lineTo(16,-26); ctx.lineTo(23,-17);
+  ctx.moveTo(24,-17); ctx.lineTo(31,-26); ctx.lineTo(34,-13); ctx.fill();
+  ctx.strokeStyle = '#4a2e1b'; ctx.lineWidth = 2;
+  if (catBat > 0) {
+    ctx.fillStyle = '#4a2e1b';
+    ctx.beginPath(); ctx.arc(20, -5, 2, 0, Math.PI*2); ctx.arc(29, -5, 2, 0, Math.PI*2); ctx.fill();
+    ctx.fillStyle = '#e39659';
+    ctx.beginPath(); ctx.ellipse(38 + Math.sin(catBat*0.6)*8, 6, 9, 5, 0, 0, Math.PI*2); ctx.fill();
+  } else {
+    ctx.beginPath(); ctx.arc(19, -4, 3, 0.2, Math.PI-0.2); ctx.arc(28, -4, 3, 0.2, Math.PI-0.2); ctx.stroke();
+  }
+  ctx.restore();
+}
+
+// === メインループ ===
+function loop() {
+  update();
+  ctx.clearRect(0, 0, W, H);
+  drawRoom();
+  drawEmbroidery();
+  drawSockBoard();
+  drawGrandma();
+  drawYarnAndCat();
+  requestAnimationFrame(loop);
+}
+loop();
+</script>
+</body>
+</html>
