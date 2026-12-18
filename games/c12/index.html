@@ -1,0 +1,3819 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<title>うそを教える先生</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #88ddff;
+    touch-action: none;
+    font-family: "Hiragino Maru Gothic ProN", "Rounded Mplus 1c", sans-serif;
+  }
+  canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    touch-action: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="gameCanvas"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('gameCanvas');
+  const ctx = canvas.getContext('2d');
+
+  // Logical iPad Pro Landscape Stage (1180x820)
+  const STAGE_W = 1180;
+  const STAGE_H = 820;
+
+  let viewW = window.innerWidth;
+  let viewH = window.innerHeight;
+  let dpr = Math.min(window.devicePixelRatio || 1, 2);
+  let stageScale = 1;
+  let stageOffsetX = 0;
+  let stageOffsetY = 0;
+
+  function resize() {
+    viewW = window.innerWidth;
+    viewH = window.innerHeight;
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.floor(viewW * dpr);
+    canvas.height = Math.floor(viewH * dpr);
+    stageScale = Math.min(viewW / STAGE_W, viewH / STAGE_H);
+    stageOffsetX = (viewW - STAGE_W * stageScale) * 0.5;
+    stageOffsetY = (viewH - STAGE_H * stageScale) * 0.5;
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  function clientToStage(clientX, clientY) {
+    return {
+      x: (clientX - stageOffsetX) / stageScale,
+      y: (clientY - stageOffsetY) / stageScale
+    };
+  }
+
+  function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
+  function lerp(a, b, t) { return a + (b - a) * t; }
+  function easeOutBack(t) {
+    const c1 = 1.70158;
+    const c3 = c1 + 1;
+    return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
+  }
+  function easeInOutCubic(t) {
+    return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+  }
+
+  // Bug-free RGB array color math (eliminates `rgb(...)` parseInt NaN black-out bug!)
+  function lerpRgb(cA, cB, t) {
+    return [
+      cA[0] + (cB[0] - cA[0]) * t,
+      cA[1] + (cB[1] - cA[1]) * t,
+      cA[2] + (cB[2] - cA[2]) * t
+    ];
+  }
+  function rgbStr(c, alpha = 1) {
+    const r = clamp(Math.round(c[0]), 0, 255);
+    const g = clamp(Math.round(c[1]), 0, 255);
+    const b = clamp(Math.round(c[2]), 0, 255);
+    if (alpha < 0.999) return `rgba(${r},${g},${b},${alpha})`;
+    return `rgb(${r},${g},${b})`;
+  }
+  function tintRgb(c, addR, addG, addB) {
+    return [
+      clamp(c[0] + addR, 0, 255),
+      clamp(c[1] + addG, 0, 255),
+      clamp(c[2] + addB, 0, 255)
+    ];
+  }
+
+  // Deterministic PRNG for reproducible tree textures & trace placements
+  function mulberry32(seed) {
+    let a = seed >>> 0;
+    return function() {
+      a |= 0;
+      a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  const rng = mulberry32(20261218);
+
+  // =========================================================================
+  // Procedural WebAudio Engine (Gentle, Warm Synthesized SFX)
+  // =========================================================================
+  class SoundEngine {
+    constructor() {
+      this.ctx = null;
+      this.master = null;
+      this.muted = false;
+      this.lastStepTime = 0;
+    }
+
+    unlock() {
+      if (!this.ctx) {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return;
+        this.ctx = new AudioCtx();
+        this.master = this.ctx.createGain();
+        this.master.gain.value = 0.42;
+        this.master.connect(this.ctx.destination);
+      }
+      if (this.ctx && this.ctx.state === 'suspended') {
+        this.ctx.resume().catch(() => {});
+      }
+    }
+
+    toggleMute() {
+      this.unlock();
+      this.muted = !this.muted;
+      if (this.master && this.ctx) {
+        this.master.gain.setTargetAtTime(this.muted ? 0 : 0.42, this.ctx.currentTime, 0.03);
+      }
+      if (!this.muted) this.playWoodTap();
+    }
+
+    tone(freq, dur, type = 'sine', vol = 0.24, delay = 0, freqEnd = null) {
+      if (!this.ctx || this.muted) return;
+      const t0 = this.ctx.currentTime + delay;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(Math.max(30, freq), t0);
+      if (freqEnd !== null) {
+        osc.frequency.exponentialRampToValueAtTime(Math.max(30, freqEnd), t0 + dur);
+      }
+      gain.gain.setValueAtTime(0.0001, t0);
+      gain.gain.linearRampToValueAtTime(vol, t0 + Math.min(0.018, dur * 0.25));
+      gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+      osc.connect(gain);
+      gain.connect(this.master);
+      osc.start(t0);
+      osc.stop(t0 + dur + 0.02);
+    }
+
+    noise(dur, filterFreq = 800, vol = 0.14, delay = 0, q = 1.8) {
+      if (!this.ctx || this.muted) return;
+      const t0 = this.ctx.currentTime + delay;
+      const len = Math.max(1, Math.floor(this.ctx.sampleRate * dur));
+      const buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+      const data = buf.getChannelData(0);
+      for (let i = 0; i < len; i++) {
+        data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (len * 0.45));
+      }
+      const src = this.ctx.createBufferSource();
+      src.buffer = buf;
+      const filt = this.ctx.createBiquadFilter();
+      filt.type = 'bandpass';
+      filt.frequency.setValueAtTime(filterFreq, t0);
+      filt.Q.value = q;
+      const gain = this.ctx.createGain();
+      gain.gain.setValueAtTime(vol, t0);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+      src.connect(filt);
+      filt.connect(gain);
+      gain.connect(this.master);
+      src.start(t0);
+    }
+
+    playWoodTap() {
+      this.tone(430, 0.08, 'triangle', 0.26, 0, 300);
+      this.tone(780, 0.045, 'sine', 0.14, 0.01, 590);
+    }
+
+    playRobotNod(isSneaky = false) {
+      this.playWoodTap();
+      this.tone(523.25, 0.12, 'triangle', 0.22, 0.07);
+      this.tone(659.25, 0.16, 'triangle', 0.24, 0.18);
+      if (isSneaky) {
+        this.tone(720, 0.06, 'sine', 0.09, 0.30, 680);
+      }
+    }
+
+    playRobotShake() {
+      this.playWoodTap();
+      this.tone(340, 0.12, 'triangle', 0.22, 0.07, 305);
+      this.tone(265, 0.16, 'triangle', 0.22, 0.19, 238);
+    }
+
+    playStep() {
+      if (!this.ctx || this.muted) return;
+      const now = this.ctx.currentTime;
+      if (now - this.lastStepTime < 0.14) return;
+      this.lastStepTime = now;
+      this.noise(0.055, 620, 0.08, 0, 1.5);
+      this.tone(245 + Math.random() * 35, 0.05, 'sine', 0.07, 0, 185);
+    }
+
+    playPathCommit() {
+      const notes = [392, 493.88, 587.33, 783.99];
+      notes.forEach((f, i) => this.tone(f, 0.15, 'triangle', 0.18, i * 0.055));
+    }
+
+    playNutPoko(idx = 0) {
+      const base = 480 + idx * 72;
+      this.tone(base, 0.11, 'sine', 0.30, 0, base * 1.48);
+      this.tone(base * 1.5, 0.09, 'triangle', 0.16, 0.03);
+    }
+
+    playSignCollect() {
+      this.tone(587.33, 0.10, 'triangle', 0.2, 0);
+      this.tone(783.99, 0.14, 'triangle', 0.22, 0.08);
+      this.tone(1046.5, 0.22, 'sine', 0.18, 0.16);
+    }
+
+    playTrapSound(type) {
+      if (type === 'pond') {
+        this.noise(0.38, 520, 0.22, 0.02, 1.2);
+        this.tone(320, 0.19, 'sine', 0.30, 0, 140);
+        this.tone(260, 0.15, 'sine', 0.28, 0.10, 660);
+        this.tone(460, 0.11, 'sine', 0.18, 0.25, 740);
+      } else if (type === 'mud') {
+        this.noise(0.26, 280, 0.20, 0, 1.8);
+        this.tone(180, 0.15, 'triangle', 0.28, 0, 105);
+        this.tone(155, 0.12, 'sine', 0.24, 0.14, 290);
+        this.tone(195, 0.12, 'sine', 0.22, 0.28, 340);
+      } else if (type === 'upside_arrow') {
+        this.tone(680, 0.28, 'sine', 0.24, 0, 250);
+        this.tone(250, 0.25, 'sine', 0.22, 0.26, 560);
+      } else if (type === 'swirl') {
+        this.noise(0.50, 920, 0.16, 0, 2.5);
+        [523, 659, 784, 659, 523].forEach((f, i) => {
+          this.tone(f, 0.11, 'sine', 0.14, i * 0.075);
+        });
+      } else if (type === 'raincloud') {
+        this.noise(0.48, 1400, 0.13, 0, 1.0);
+        [880, 740, 987, 659, 830].forEach((f, i) => {
+          this.tone(f, 0.09, 'sine', 0.14, 0.04 + i * 0.075);
+        });
+      } else if (type === 'mushroom') {
+        this.tone(180, 0.26, 'sine', 0.30, 0, 500);
+        this.tone(215, 0.26, 'triangle', 0.22, 0.25, 570);
+      } else {
+        this.noise(0.34, 1100, 0.22, 0, 1.3);
+        this.noise(0.24, 850, 0.16, 0.13, 1.4);
+        this.tone(360, 0.12, 'triangle', 0.16, 0.05, 240);
+      }
+    }
+
+    playRobotLaugh() {
+      const seq = [540, 680, 560, 720, 620];
+      seq.forEach((f, i) => {
+        this.tone(f, 0.075, 'triangle', 0.18, 0.18 + i * 0.085, f * 1.08);
+      });
+    }
+
+    playRobotShock() {
+      this.tone(320, 0.22, 'triangle', 0.24, 0.05, 760);
+      this.tone(620, 0.12, 'sine', 0.18, 0.25, 480);
+    }
+
+    playRobotRemorse() {
+      const notes = [523.25, 493.88, 440.0, 392.0];
+      notes.forEach((f, i) => {
+        this.tone(f, 0.35, 'sine', 0.20, i * 0.18);
+        this.tone(f * 0.5, 0.35, 'triangle', 0.10, i * 0.18);
+      });
+    }
+
+    playStarryChime() {
+      const notes = [523.25, 659.25, 783.99, 1046.5, 1174.66, 1567.98];
+      notes.forEach((f, i) => {
+        this.tone(f, 0.55, 'sine', 0.16, i * 0.11);
+      });
+    }
+
+    playAnimalDanceMelody() {
+      const melody = [
+        [523.25, 0.00, 0.20], [587.33, 0.22, 0.20], [659.25, 0.44, 0.20], [783.99, 0.66, 0.32],
+        [659.25, 1.02, 0.20], [783.99, 1.24, 0.34],
+        [880.00, 1.66, 0.20], [783.99, 1.88, 0.20], [659.25, 2.10, 0.20], [587.33, 2.32, 0.32],
+        [659.25, 2.68, 0.20], [587.33, 2.90, 0.20], [523.25, 3.14, 0.50], [1046.5, 3.32, 0.45]
+      ];
+      melody.forEach(([f, t, d]) => {
+        this.tone(f, d, 'triangle', 0.20, t);
+        this.tone(f * 0.5, d * 0.9, 'sine', 0.11, t);
+      });
+    }
+
+    playBirdChirp() {
+      this.tone(1650, 0.06, 'sine', 0.045, 0, 2100);
+      this.tone(1950, 0.07, 'sine', 0.04, 0.08, 1700);
+    }
+  }
+
+  const sfx = new SoundEngine();
+
+  // =========================================================================
+  // Destination-Scene Sign Types (12 distinct destination illustrations >= 8)
+  // 5 Good Destination Scenes + 7 Lie Destination Scenes (>= 6)
+  // =========================================================================
+  const GOOD_SIGN_TYPES = ['nut_tree', 'orchard', 'flower_field', 'berry_bush', 'chestnut_grove'];
+  const LIE_SIGN_TYPES = ['pond', 'mud', 'upside_arrow', 'swirl', 'raincloud', 'mushroom', 'leafpile'];
+
+  function makeBag(list) {
+    let bag = [];
+    return function next() {
+      if (bag.length === 0) {
+        bag = list.slice();
+        for (let i = bag.length - 1; i > 0; i--) {
+          const j = Math.floor(Math.random() * (i + 1));
+          const tmp = bag[i];
+          bag[i] = bag[j];
+          bag[j] = tmp;
+        }
+      }
+      return bag.pop();
+    };
+  }
+  const nextGoodSign = makeBag(GOOD_SIGN_TYPES);
+  const nextDecoySign = makeBag(LIE_SIGN_TYPES);
+
+  // =========================================================================
+  // Bright, Distinct RGB Palettes Across Time-of-Day Stages
+  // 0: Bright Morning (明るい朝: 水色〜若草色, vivid layered greens!)
+  // 1: Clear Day (昼: 鮮やかな青空と太陽)
+  // 2: Sunset (夕方: 茜色〜オレンジに染まる空)
+  // 3: Remorseful Soft Sunset-Twilight (しょんぼり期: やわらかな薄暮ピンク〜藤色)
+  // 4: Starry Night (星空の夜: 満天の星と月明かりに照らされた青緑の森)
+  // =========================================================================
+  const PALETTES = [
+    { // 0: Bright Morning (朝: 明るい水色〜若草色、木々の緑の濃淡がくっきり分かる)
+      skyTop: [122, 218, 255],
+      skyMid: [195, 245, 232],
+      skyBot: [232, 252, 188],
+      hillBack: [158, 224, 138],
+      hillMid: [122, 204, 104],
+      groundTop: [150, 224, 108],
+      groundBot: [98, 184, 72],
+      pathMain: [244, 218, 168],
+      pathEdge: [208, 174, 118],
+      treeBackBase: [118, 198, 110],
+      treeBackLight: [164, 232, 142],
+      treeMidBase: [74, 174, 78],
+      treeMidLight: [128, 216, 110],
+      treeFrontBase: [48, 146, 62],
+      treeFrontLight: [98, 196, 94],
+      trunkBase: [138, 94, 58],
+      trunkLight: [172, 122, 82],
+      sunAlpha: 1.0,
+      starAlpha: 0.0,
+      fireflyAlpha: 0.0
+    },
+    { // 1: Clear Sunny Day (昼: くっきり澄んだ青空)
+      skyTop: [46, 164, 248],
+      skyMid: [132, 214, 255],
+      skyBot: [218, 248, 225],
+      hillBack: [124, 204, 116],
+      hillMid: [90, 180, 86],
+      groundTop: [122, 206, 92],
+      groundBot: [74, 162, 60],
+      pathMain: [238, 206, 150],
+      pathEdge: [196, 158, 102],
+      treeBackBase: [96, 182, 94],
+      treeBackLight: [142, 218, 128],
+      treeMidBase: [58, 156, 66],
+      treeMidLight: [108, 202, 98],
+      treeFrontBase: [38, 128, 52],
+      treeFrontLight: [84, 178, 82],
+      trunkBase: [126, 82, 50],
+      trunkLight: [160, 110, 72],
+      sunAlpha: 1.0,
+      starAlpha: 0.0,
+      fireflyAlpha: 0.0
+    },
+    { // 2: Glowing Sunset (夕方: ドラマチックなオレンジ〜茜色の夕焼け)
+      skyTop: [104, 62, 138],
+      skyMid: [238, 114, 76],
+      skyBot: [255, 204, 106],
+      hillBack: [156, 152, 88],
+      hillMid: [124, 134, 72],
+      groundTop: [148, 172, 78],
+      groundBot: [92, 126, 54],
+      pathMain: [234, 180, 122],
+      pathEdge: [184, 130, 78],
+      treeBackBase: [132, 144, 78],
+      treeBackLight: [192, 176, 96],
+      treeMidBase: [96, 126, 56],
+      treeMidLight: [162, 162, 78],
+      treeFrontBase: [68, 98, 44],
+      treeFrontLight: [128, 138, 64],
+      trunkBase: [108, 68, 46],
+      trunkLight: [152, 98, 64],
+      sunAlpha: 0.92,
+      starAlpha: 0.16,
+      fireflyAlpha: 0.35
+    },
+    { // 3: Remorseful Gentle Twilight (しょんぼり期: 優しいラベンダー〜桃色の薄暮)
+      skyTop: [82, 92, 164],
+      skyMid: [172, 134, 194],
+      skyBot: [248, 192, 158],
+      hillBack: [118, 154, 124],
+      hillMid: [90, 132, 102],
+      groundTop: [114, 164, 98],
+      groundBot: [72, 118, 68],
+      pathMain: [218, 184, 146],
+      pathEdge: [168, 134, 98],
+      treeBackBase: [98, 142, 110],
+      treeBackLight: [144, 182, 148],
+      treeMidBase: [72, 118, 86],
+      treeMidLight: [118, 162, 124],
+      treeFrontBase: [52, 92, 66],
+      treeFrontLight: [94, 136, 102],
+      trunkBase: [96, 68, 54],
+      trunkLight: [132, 96, 76],
+      sunAlpha: 0.45,
+      starAlpha: 0.38,
+      fireflyAlpha: 0.58
+    },
+    { // 4: Moonlit Starry Night (星空の夜: 満天の星空、月明かりで木々の青緑の濃淡もしっかり見える)
+      skyTop: [16, 28, 72],
+      skyMid: [34, 58, 118],
+      skyBot: [64, 98, 154],
+      hillBack: [56, 98, 104],
+      hillMid: [44, 82, 88],
+      groundTop: [54, 106, 90],
+      groundBot: [34, 72, 64],
+      pathMain: [158, 156, 148],
+      pathEdge: [112, 110, 106],
+      treeBackBase: [52, 96, 102],
+      treeBackLight: [82, 136, 142],
+      treeMidBase: [38, 80, 86],
+      treeMidLight: [68, 122, 126],
+      treeFrontBase: [28, 62, 68],
+      treeFrontLight: [56, 104, 108],
+      trunkBase: [68, 54, 54],
+      trunkLight: [98, 80, 78],
+      sunAlpha: 0.0,
+      starAlpha: 1.0,
+      fireflyAlpha: 1.0
+    }
+  ];
+
+  const PALETTE_COLOR_KEYS = [
+    'skyTop', 'skyMid', 'skyBot', 'hillBack', 'hillMid',
+    'groundTop', 'groundBot', 'pathMain', 'pathEdge',
+    'treeBackBase', 'treeBackLight', 'treeMidBase', 'treeMidLight',
+    'treeFrontBase', 'treeFrontLight', 'trunkBase', 'trunkLight'
+  ];
+
+  function clonePalette(p) {
+    const out = {};
+    PALETTE_COLOR_KEYS.forEach(k => { out[k] = p[k].slice(); });
+    out.sunAlpha = p.sunAlpha;
+    out.starAlpha = p.starAlpha;
+    out.fireflyAlpha = p.fireflyAlpha;
+    return out;
+  }
+
+  let curPal = clonePalette(PALETTES[0]);
+
+  // =========================================================================
+  // Forest World Entities: 36 Multi-Tone Trees (>= 30), Clouds, Stars, 10+ Creatures
+  // =========================================================================
+  const trees = [];
+  function initTrees() {
+    trees.length = 0;
+    // Layer 0: 14 distant canopy trees across wide horizon
+    for (let i = 0; i < 14; i++) {
+      const t = i / 13;
+      const x = -120 + t * (STAGE_W + 240) + Math.sin(i * 2.3) * 24;
+      trees.push({
+        layer: 0,
+        x,
+        y: 286 + Math.cos(i * 1.7) * 16,
+        scale: 0.64 + (i % 3) * 0.1,
+        kind: i % 3 === 0 ? 'pine' : 'round',
+        hueShift: ((i % 5) - 2) * 8,
+        phase: i * 0.9,
+        shake: 0
+      });
+    }
+    // Layer 1: 14 mid-ground forest trees framing Left Glade, Center, and Right Glade
+    const midPositions = [
+      -100, -25, 55, 130, 465,
+      530, 650, 715,
+      1050, 1125, 1205, 1280, 395, 785
+    ];
+    midPositions.forEach((x, i) => {
+      trees.push({
+        layer: 1,
+        x,
+        y: 342 + (i % 4) * 20,
+        scale: 0.86 + (i % 3) * 0.12,
+        kind: i % 2 === 0 ? 'round' : 'pine',
+        hueShift: ((i % 5) - 2) * 10,
+        phase: i * 1.3 + 0.5,
+        shake: 0
+      });
+    });
+    // Layer 2: 8 large foreground framing trees on left and right edges (keeping wider forest stage clear!)
+    const frontPositions = [-105, -22, 68, 148, 1032, 1112, 1202, 1285];
+    frontPositions.forEach((x, i) => {
+      trees.push({
+        layer: 2,
+        x,
+        y: 525 + (i % 2) * 62,
+        scale: 1.12 + (i % 2) * 0.15,
+        kind: i % 3 === 1 ? 'pine' : 'round',
+        hueShift: ((i % 4) - 1.5) * 9,
+        phase: i * 1.7 + 1.1,
+        shake: 0
+      });
+    });
+    // Total trees = 14 + 14 + 8 = 36 trees (>= 30)
+  }
+  initTrees();
+
+  // 7 Drifting Fluffy Clouds
+  const clouds = Array.from({ length: 7 }, (_, i) => ({
+    x: -160 + i * 230,
+    y: 52 + (i % 3) * 44,
+    scale: 0.74 + (i % 3) * 0.25,
+    speed: 12 + (i % 4) * 4.5
+  }));
+
+  // 68 Twinkling Stars + Occasional Shooting Star
+  const stars = Array.from({ length: 68 }, (_, i) => ({
+    x: -120 + ((i * 173) % (STAGE_W + 240)),
+    y: 16 + ((i * 97) % 245),
+    r: 1.3 + (i % 3) * 0.9,
+    phase: i * 0.85
+  }));
+  const shootingStar = { active: false, x: 0, y: 0, vx: 0, vy: 0, timer: 4 };
+
+  // Persistent Living Creatures (4 Butterflies + 3 Birds + 1 Squirrel + 1 Bunny + 16 Fireflies)
+  const butterflies = [
+    { x: 260, y: 470, tx: 420, ty: 390, color: '#ffe066', accent: '#ff922b', phase: 0, timer: 2.0 },
+    { x: 910, y: 450, tx: 760, ty: 390, color: '#ff9ebb', accent: '#f06595', phase: 1.7, timer: 3.1 },
+    { x: 520, y: 360, tx: 650, ty: 330, color: '#a9e34b', accent: '#2f9e44', phase: 3.2, timer: 1.4 },
+    { x: 640, y: 540, tx: 350, ty: 520, color: '#74c0fc', accent: '#1c7ed6', phase: 4.5, timer: 2.8 }
+  ];
+
+  const birds = [
+    { x: 135, y: 255, startX: 135, startY: 255, tx: 530, ty: 235, state: 'perch', timer: 2.5, t: 0, dur: 1.8, color: '#339af0', belly: '#e7f5ff', facing: 1, hopPhase: 0 },
+    { x: 970, y: 260, startX: 970, startY: 260, tx: 650, ty: 245, state: 'perch', timer: 4.2, t: 0, dur: 2.0, color: '#ff6b6b', belly: '#fff5f5', facing: -1, hopPhase: 1.5 },
+    { x: 540, y: 235, startX: 540, startY: 235, tx: 1045, ty: 255, state: 'fly', timer: 1.0, t: 0.3, dur: 2.2, color: '#fcc419', belly: '#fff9db', facing: 1, hopPhase: 3.0 }
+  ];
+
+  const squirrel = { baseX: 146, baseY: 465, climb: 0, dir: 1, timer: 1.5, tailPhase: 0 };
+  const bunny = { baseX: 1034, baseY: 605, peek: 0.5, targetPeek: 0.85, hopOffset: 0, timer: 2.2, earPhase: 0 };
+
+  const fireflies = Array.from({ length: 16 }, (_, i) => ({
+    x: 80 + ((i * 139) % (STAGE_W - 160)),
+    y: 240 + ((i * 83) % 440),
+    phase: i * 1.1,
+    speedX: (i % 2 === 0 ? 1 : -1) * (10 + (i % 4) * 4),
+    speedY: 7 + (i % 3) * 4
+  }));
+
+  const ambientLeaves = Array.from({ length: 14 }, (_, i) => ({
+    x: rng() * STAGE_W,
+    y: rng() * (STAGE_H - 90),
+    vx: 16 + rng() * 20,
+    vy: 10 + rng() * 14,
+    rot: rng() * Math.PI * 2,
+    vrot: (rng() - 0.5) * 2.5,
+    colorIdx: i % 3
+  }));
+
+  const particles = [];
+  function spawnParticle(p) {
+    if (particles.length > 180) particles.shift();
+    particles.push(p);
+  }
+
+  // =========================================================================
+  // Persistent Forest Footsteps & History Layer (歩いた履歴の痕跡)
+  // Accumulates puddles, muddy bootprints, blooming flowers, mushroom rings,
+  // fallen leaves, rainbow dew patches, and swirling petals across the forest!
+  // =========================================================================
+  const forestTraces = [];
+  const TRACE_SPOTS_LEFT = [
+    [290, 565], [385, 518], [240, 495], [338, 608], [435, 575],
+    [215, 585], [312, 468], [408, 642], [255, 650], [362, 548],
+    [195, 530], [452, 502]
+  ];
+  const TRACE_SPOTS_RIGHT = [
+    [890, 565], [795, 518], [940, 495], [842, 608], [745, 575],
+    [965, 585], [868, 468], [772, 642], [925, 650], [818, 548],
+    [985, 530], [728, 502]
+  ];
+
+  function addForestTrace(side, kind) {
+    const spots = side === -1 ? TRACE_SPOTS_LEFT : TRACE_SPOTS_RIGHT;
+    const sideCount = forestTraces.filter(tr => tr.side === side).length;
+    const base = spots[sideCount % spots.length];
+    const jitterX = (rng() - 0.5) * 26;
+    const jitterY = (rng() - 0.5) * 18;
+    forestTraces.push({
+      side,
+      kind, // 'flowers' | 'pond' | 'mud' | 'mushroom' | 'leafpile' | 'raincloud' | 'swirl' | 'upside_arrow'
+      x: base[0] + jitterX,
+      y: base[1] + jitterY,
+      grow: 0,
+      seed: rng() * 100,
+      dirAngle: side === -1 ? -0.58 : 0.58
+    });
+    if (forestTraces.length > 34) {
+      forestTraces.shift();
+    }
+  }
+
+  // =========================================================================
+  // Camera Zoom/Pan System so Destination Scenes & Outcomes Fill View Clearly!
+  // =========================================================================
+  const cam = {
+    x: STAGE_W * 0.5,
+    y: STAGE_H * 0.5,
+    zoom: 1.0,
+    tx: STAGE_W * 0.5,
+    ty: STAGE_H * 0.5,
+    tzoom: 1.0
+  };
+
+  function setCameraTarget(tx, ty, tzoom) {
+    cam.tx = tx;
+    cam.ty = ty;
+    cam.tzoom = tzoom;
+  }
+
+  // =========================================================================
+  // Core Game State & Progression Logic
+  // =========================================================================
+  const STATE_FORK = 'FORK';
+  const STATE_WALKING = 'WALKING';
+  const STATE_OUTCOME = 'OUTCOME';
+  const STATE_DANCE = 'DANCE';
+  const STATE_FINALE = 'FINALE';
+
+  let gameState = STATE_FORK;
+  let stateTimer = 0;
+  let worldTime = 0;
+  let idleTime = 0;
+  let welcomeBannerAlpha = 1;
+  let hasInteractedOnce = false;
+
+  // Progression Counters
+  let forkCount = 1;            // 15+ forks
+  let totalNuts = 0;
+  let basketNuts = [];          // 0..10 in wicker basket
+  let danceCharms = 0;          // 10-nut Animal Dance badges
+  let collectedLies = [];       // Growing list of { type, bounce } (NO empty placeholder slots!)
+  let remorseForksLeft = 0;     // Stage 3 triggered when collectedLies.length === 5
+  let remorseTriggered = false;
+  let starryNightUnlocked = false; // Stage 4 triggered when collectedLies.length === 10
+  let starryFinalCompleted = false;
+  let pendingAnimalDance = false;
+  let pendingStarryFinale = false;
+
+  // Layout Coordinates (Expanded forest scene thanks to slim dynamic bottom strip!)
+  const LEFT_SIGN_POS = { x: 332, y: 446 };
+  const RIGHT_SIGN_POS = { x: 848, y: 446 };
+  const LEFT_DEST_POS = { x: 248, y: 344 };
+  const RIGHT_DEST_POS = { x: 932, y: 344 };
+  const HERO_HOME_X = STAGE_W * 0.5;
+  const HERO_HOME_Y = 636;
+  const BASKET_POS = { x: 100, y: 82 };
+
+  const currentFork = {
+    isLie: false,
+    recommendedSide: -1,
+    isStarryFinalFork: false,
+    left: {
+      shownType: 'nut_tree',
+      realOutcome: 'nuts',
+      trapType: 'pond',
+      disguised: false,
+      peelProgress: 0,
+      wobble: 0,
+      tapCount: 0
+    },
+    right: {
+      shownType: 'pond',
+      realOutcome: 'honest_trap',
+      trapType: 'pond',
+      disguised: false,
+      peelProgress: 0,
+      wobble: 0,
+      tapCount: 0
+    }
+  };
+
+  // Sensei Robot
+  const robot = {
+    x: STAGE_W * 0.5,
+    y: 432,
+    eyeBlink: 0,
+    blinkTimer: 2.8,
+    pointSide: -1,
+    pointerExtend: 0.35,
+    nodTimer: 0,
+    shakeTimer: 0,
+    actionSide: -1,
+    mood: 'normal',
+    sneakyTellTimer: 0,
+    capJump: 0,
+    lookTargetX: STAGE_W * 0.5,
+    idleGestureTimer: 8.5,
+    noteSpawnTimer: 0
+  };
+
+  // Protagonist (Little Traveler Child)
+  const hero = {
+    x: HERO_HOME_X,
+    y: HERO_HOME_Y,
+    scale: 1,
+    dragging: false,
+    pointerId: null,
+    dragOffsetX: 0,
+    dragOffsetY: 0,
+    hoverSide: 0,
+    walkCycle: 0,
+    facing: 0,
+    blink: 0,
+    blinkTimer: 3.3,
+    hintRingTimer: 0,
+    pose: 'stand',
+    poseTimer: 0,
+    mudSpots: 0
+  };
+
+  const flyingItems = []; // Screen-space collectibles flying into UI Basket or UI Shelf
+  let chosenSide = 0;
+  let outcomeData = null;
+  let forkFadeAlpha = 0;
+
+  function getTargetPaletteState() {
+    const lies = collectedLies.length;
+    if (starryNightUnlocked || lies >= 10) {
+      return { a: PALETTES[4], b: PALETTES[4], t: 0, stage: 'night' };
+    }
+    if (remorseForksLeft > 0) {
+      return { a: PALETTES[3], b: PALETTES[3], t: 0, stage: 'remorse' };
+    }
+    // Stage 1: First 2 forks are guaranteed 100% Bright Morning!
+    if (forkCount <= 2 && lies === 0) {
+      return { a: PALETTES[0], b: PALETTES[0], t: 0, stage: 'morning' };
+    }
+    // Stage 2: Distinct progression from Morning -> Clear Day -> Vivid Sunset!
+    const progress = clamp((forkCount - 2) * 0.14 + lies * 0.11, 0, 1);
+    if (progress < 0.45) {
+      return { a: PALETTES[0], b: PALETTES[1], t: progress / 0.45, stage: 'day' };
+    }
+    return { a: PALETTES[1], b: PALETTES[2], t: (progress - 0.45) / 0.55, stage: 'sunset' };
+  }
+
+  function pickNextLieType() {
+    const owned = new Set(collectedLies.map(item => item.type));
+    const missing = LIE_SIGN_TYPES.filter(t => !owned.has(t));
+    if (missing.length > 0) {
+      return missing[Math.floor(Math.random() * missing.length)];
+    }
+    return LIE_SIGN_TYPES[Math.floor(Math.random() * LIE_SIGN_TYPES.length)];
+  }
+
+  function decideIfForkIsLie() {
+    const lies = collectedLies.length;
+    if (starryNightUnlocked && !starryFinalCompleted) {
+      return true;
+    }
+    if (forkCount <= 2) {
+      return false; // Stage 1: Honest morning forks
+    }
+    if (remorseForksLeft > 0) {
+      // Stage 3: Right after 5 Lie Signs, Sensei feels sorry and tells the truth again!
+      if (remorseForksLeft >= 3) return false;
+      if (remorseForksLeft === 2) return Math.random() < 0.22;
+      return Math.random() < 0.65;
+    }
+    if (forkCount === 5 || forkCount === 12) {
+      return false; // Guarantees 15+ forks across a full 10-lie journey
+    }
+    const baseRate = clamp(0.58 + (forkCount - 3) * 0.05 + lies * 0.025, 0.58, 0.84);
+    return Math.random() < baseRate;
+  }
+
+  function setupFork() {
+    if (collectedLies.length >= 10 && !starryNightUnlocked) {
+      starryNightUnlocked = true;
+      sfx.playStarryChime();
+    }
+
+    const isLie = decideIfForkIsLie();
+    const recSide = Math.random() < 0.5 ? -1 : 1;
+
+    currentFork.isLie = isLie;
+    currentFork.recommendedSide = recSide;
+    currentFork.isStarryFinalFork = starryNightUnlocked && !starryFinalCompleted;
+
+    const recObj = recSide === -1 ? currentFork.left : currentFork.right;
+    const altObj = recSide === -1 ? currentFork.right : currentFork.left;
+
+    const goodIcon = nextGoodSign();
+    let decoyIcon = nextDecoySign();
+
+    if (!isLie) {
+      recObj.shownType = goodIcon;
+      recObj.realOutcome = 'nuts';
+      recObj.trapType = decoyIcon;
+      recObj.disguised = false;
+      recObj.peelProgress = 0;
+      recObj.wobble = 0;
+      recObj.tapCount = 0;
+
+      altObj.shownType = decoyIcon;
+      altObj.realOutcome = 'honest_trap';
+      altObj.trapType = decoyIcon;
+      altObj.disguised = false;
+      altObj.peelProgress = 0;
+      altObj.wobble = 0;
+      altObj.tapCount = 0;
+    } else {
+      const lieTrap = pickNextLieType();
+      if (decoyIcon === lieTrap) decoyIcon = nextDecoySign();
+
+      recObj.shownType = goodIcon;
+      recObj.realOutcome = 'lie_trap';
+      recObj.trapType = lieTrap;
+      recObj.disguised = true;
+      recObj.peelProgress = 0;
+      recObj.wobble = 0;
+      recObj.tapCount = 0;
+
+      altObj.shownType = decoyIcon;
+      altObj.realOutcome = 'outsmarted_nuts';
+      altObj.trapType = nextGoodSign();
+      altObj.disguised = true;
+      altObj.peelProgress = 0;
+      altObj.wobble = 0;
+      altObj.tapCount = 0;
+    }
+
+    robot.pointSide = recSide;
+    robot.pointerExtend = 0.42;
+    robot.nodTimer = 0;
+    robot.shakeTimer = 0;
+    robot.capJump = 0;
+    robot.mood = remorseForksLeft > 0 ? 'remorse' : 'normal';
+    robot.sneakyTellTimer = isLie ? 1.7 : 999;
+
+    hero.x = HERO_HOME_X;
+    hero.y = HERO_HOME_Y;
+    hero.scale = 1;
+    hero.hoverSide = 0;
+    hero.facing = 0;
+    hero.pose = 'stand';
+    hero.poseTimer = 0;
+    hero.mudSpots *= 0.35;
+    if (hero.mudSpots < 0.1) hero.mudSpots = 0;
+
+    chosenSide = 0;
+    outcomeData = null;
+    setCameraTarget(STAGE_W * 0.5, STAGE_H * 0.5, 1.0);
+    gameState = STATE_FORK;
+    stateTimer = 0;
+  }
+
+  setupFork();
+
+  // =========================================================================
+  // Dynamic Bottom Collection Tray Geometry (Grows ONLY as signs are collected!)
+  // =========================================================================
+  function getCollectedCardLayout(index, totalCount) {
+    const count = Math.max(1, totalCount);
+    const maxBandW = 920;
+    const step = Math.min(72, maxBandW / count);
+    const cardW = Math.min(62, step - 6);
+    const totalW = step * count;
+    const startX = (STAGE_W - totalW) * 0.5 + 24;
+    return {
+      x: startX + step * (index + 0.5),
+      y: 782,
+      cardW,
+      cardH: 52,
+      trayW: totalW + 84
+    };
+  }
+
+  function worldToScreenStage(wx, wy) {
+    return {
+      x: STAGE_W * 0.5 + (wx - cam.x) * cam.zoom,
+      y: STAGE_H * 0.5 + (wy - cam.y) * cam.zoom
+    };
+  }
+
+  // =========================================================================
+  // Sign Tap & Protagonist Drag Interaction
+  // =========================================================================
+  function tapSign(side) {
+    const signObj = side === -1 ? currentFork.left : currentFork.right;
+    signObj.wobble = 1.0;
+    signObj.tapCount++;
+
+    robot.actionSide = side;
+    robot.pointSide = side;
+    robot.pointerExtend = 1.0;
+
+    let shouldNod = (side === currentFork.recommendedSide);
+    let isSneaky = false;
+
+    if (currentFork.isLie) {
+      isSneaky = true;
+      if (signObj.tapCount >= 3 && Math.random() < 0.45) {
+        shouldNod = !shouldNod;
+      }
+    }
+
+    if (shouldNod) {
+      robot.nodTimer = 0.85;
+      robot.shakeTimer = 0;
+      sfx.playRobotNod(isSneaky);
+    } else {
+      robot.shakeTimer = 0.85;
+      robot.nodTimer = 0;
+      sfx.playRobotShake();
+    }
+
+    if (currentFork.isLie) {
+      robot.sneakyTellTimer = 0.35;
+    }
+
+    const pos = side === -1 ? LEFT_SIGN_POS : RIGHT_SIGN_POS;
+    for (let i = 0; i < 7; i++) {
+      const ang = (Math.PI * 2 * i) / 7 + Math.random() * 0.4;
+      spawnParticle({
+        x: pos.x,
+        y: pos.y - 54,
+        vx: Math.cos(ang) * 65,
+        vy: Math.sin(ang) * 65 - 15,
+        life: 0.48,
+        maxLife: 0.48,
+        r: 4.5,
+        color: '#fff3bf',
+        kind: 'spark'
+      });
+    }
+  }
+
+  function commitPathChoice(side) {
+    chosenSide = side;
+    gameState = STATE_WALKING;
+    stateTimer = 0;
+    hero.dragging = false;
+    hero.pointerId = null;
+    hero.facing = side;
+    sfx.playPathCommit();
+
+    // Begin panning/zooming toward the chosen destination glade so the scene opens up clearly!
+    const dest = side === -1 ? LEFT_DEST_POS : RIGHT_DEST_POS;
+    setCameraTarget(
+      lerp(STAGE_W * 0.5, dest.x, 0.56),
+      lerp(STAGE_H * 0.5, dest.y + 10, 0.52),
+      1.36
+    );
+  }
+
+  function spawnNutDrop(worldX, worldY, count, goodSceneType) {
+    const scr = worldToScreenStage(worldX, worldY - 48);
+    const nutIconMap = {
+      nut_tree: 'acorn_nut',
+      orchard: 'apple_nut',
+      flower_field: 'berry_nut',
+      berry_bush: 'berry_nut',
+      chestnut_grove: 'chestnut_nut'
+    };
+    const nutType = nutIconMap[goodSceneType] || 'acorn_nut';
+    for (let i = 0; i < count; i++) {
+      flyingItems.push({
+        kind: 'nut',
+        subType: nutType,
+        startX: scr.x + (i - (count - 1) * 0.5) * 44,
+        startY: scr.y,
+        targetX: BASKET_POS.x + ((totalNuts + i) % 5 - 2) * 10,
+        targetY: BASKET_POS.y + 4,
+        t: -0.25 - i * 0.24,
+        dur: 0.84,
+        index: i
+      });
+    }
+  }
+
+  function triggerOutcome() {
+    gameState = STATE_OUTCOME;
+    stateTimer = 0;
+    const signObj = chosenSide === -1 ? currentFork.left : currentFork.right;
+    const dest = chosenSide === -1 ? LEFT_DEST_POS : RIGHT_DEST_POS;
+
+    // Hold zoomed-in camera right on the destination scene (while keeping Sensei Robot visible nearby!)
+    setCameraTarget(
+      lerp(STAGE_W * 0.5, dest.x, 0.52),
+      lerp(STAGE_H * 0.5, dest.y + 12, 0.48),
+      1.38
+    );
+
+    if (signObj.realOutcome === 'lie_trap') {
+      const trap = signObj.trapType;
+      outcomeData = { mode: 'lie_trap', trapType: trap, x: dest.x, y: dest.y, dropAnim: 0 };
+      signObj.peelProgress = 0.01;
+      hero.pose = trap;
+      hero.poseTimer = 0;
+      if (trap === 'mud') hero.mudSpots = 1;
+
+      robot.mood = 'laugh';
+      robot.pointSide = chosenSide;
+      sfx.playTrapSound(trap);
+      sfx.playRobotLaugh();
+      spawnTrapParticles(trap, dest.x, dest.y);
+
+      // Record persistent history trace in the forest!
+      addForestTrace(chosenSide, trap);
+
+      // Fly newly uncovered Lie Sign into the dynamic bottom collection strip!
+      const signPos = chosenSide === -1 ? LEFT_SIGN_POS : RIGHT_SIGN_POS;
+      const scrSign = worldToScreenStage(signPos.x, signPos.y - 54);
+      const nextCount = collectedLies.length + 1;
+      const slotLayout = getCollectedCardLayout(nextCount - 1, nextCount);
+      flyingItems.push({
+        kind: 'lie_sign',
+        subType: trap,
+        startX: scrSign.x,
+        startY: scrSign.y,
+        targetX: slotLayout.x,
+        targetY: slotLayout.y,
+        t: -0.55,
+        dur: 0.90
+      });
+    } else if (signObj.realOutcome === 'outsmarted_nuts') {
+      const goodScene = signObj.trapType;
+      outcomeData = { mode: 'outsmarted', goodType: goodScene, x: dest.x, y: dest.y, dropAnim: 0 };
+      signObj.peelProgress = 0.01;
+      hero.pose = 'joy';
+      robot.mood = 'shock';
+      robot.capJump = 1.0;
+      sfx.playRobotShock();
+      spawnNutDrop(dest.x, dest.y, 2, goodScene);
+      spawnJoyParticles(dest.x, dest.y);
+
+      // Blooming flowers trace on true path!
+      addForestTrace(chosenSide, 'flowers');
+    } else if (signObj.realOutcome === 'nuts') {
+      const goodScene = signObj.shownType;
+      outcomeData = { mode: 'nuts', goodType: goodScene, x: dest.x, y: dest.y, dropAnim: 0 };
+      hero.pose = 'joy';
+      robot.mood = remorseForksLeft > 0 ? 'remorse' : 'happy';
+      spawnNutDrop(dest.x, dest.y, 2, goodScene);
+      spawnJoyParticles(dest.x, dest.y);
+
+      // Blooming flowers trace on true path!
+      addForestTrace(chosenSide, 'flowers');
+    } else {
+      const trap = signObj.trapType;
+      outcomeData = { mode: 'honest_trap', trapType: trap, x: dest.x, y: dest.y, dropAnim: 0 };
+      hero.pose = trap;
+      if (trap === 'mud') hero.mudSpots = 1;
+      robot.mood = 'oops';
+      sfx.playTrapSound(trap);
+      spawnTrapParticles(trap, dest.x, dest.y);
+
+      // Record persistent history trace in the forest!
+      addForestTrace(chosenSide, trap);
+    }
+
+    if (currentFork.isStarryFinalFork && !starryFinalCompleted) {
+      starryFinalCompleted = true;
+      pendingStarryFinale = true;
+    }
+  }
+
+  function spawnTrapParticles(trap, x, y) {
+    const colors = {
+      pond: ['#4dabf7', '#a5d8ff', '#ffffff'],
+      mud: ['#8d5b3c', '#6f452b', '#b07d56'],
+      upside_arrow: ['#ff8787', '#ffd43b', '#74c0fc'],
+      swirl: ['#63e6be', '#c3fae8', '#ffd43b'],
+      raincloud: ['#74c0fc', '#b197fc', '#ffe066'],
+      mushroom: ['#ff6b6b', '#fff5f5', '#ffd43b'],
+      leafpile: ['#ff922b', '#f76707', '#fcc419']
+    }[trap] || ['#ffd43b'];
+
+    for (let i = 0; i < 24; i++) {
+      const ang = -Math.PI + Math.random() * Math.PI;
+      const spd = 75 + Math.random() * 130;
+      spawnParticle({
+        x: x + (Math.random() - 0.5) * 42,
+        y: y + 6,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 55,
+        gravity: 240,
+        life: 0.8 + Math.random() * 0.4,
+        maxLife: 1.2,
+        r: 5 + Math.random() * 4.5,
+        color: colors[i % colors.length],
+        kind: trap === 'leafpile' ? 'leaf' : 'drop'
+      });
+    }
+  }
+
+  function spawnJoyParticles(x, y) {
+    const cols = ['#ffd43b', '#ff8787', '#69db7c', '#74c0fc'];
+    for (let i = 0; i < 20; i++) {
+      const ang = (Math.PI * 2 * i) / 20;
+      const spd = 65 + Math.random() * 85;
+      spawnParticle({
+        x,
+        y: y - 24,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 40,
+        gravity: 95,
+        life: 0.9,
+        maxLife: 0.9,
+        r: 5.5,
+        color: cols[i % cols.length],
+        kind: 'spark'
+      });
+    }
+  }
+
+  function resetToMorning() {
+    forkCount = 1;
+    totalNuts = 0;
+    basketNuts = [];
+    danceCharms = 0;
+    collectedLies = [];
+    forestTraces.length = 0;
+    remorseForksLeft = 0;
+    remorseTriggered = false;
+    starryNightUnlocked = false;
+    starryFinalCompleted = false;
+    pendingAnimalDance = false;
+    pendingStarryFinale = false;
+    flyingItems.length = 0;
+    curPal = clonePalette(PALETTES[0]);
+    sfx.playStarryChime();
+    setupFork();
+  }
+
+  // =========================================================================
+  // Unified Pointer Input (Tap & Drag Only, iPad Touch Safe)
+  // =========================================================================
+  canvas.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    sfx.unlock();
+    idleTime = 0;
+    hasInteractedOnce = true;
+
+    const p = clientToStage(e.clientX, e.clientY);
+
+    // Top-right Mute Button
+    if (Math.hypot(p.x - 1126, p.y - 52) < 34) {
+      sfx.toggleMute();
+      return;
+    }
+
+    // Top-right Reset-to-Morning Medallion (after Starry Finale)
+    if (starryFinalCompleted && Math.hypot(p.x - 1054, p.y - 52) < 32) {
+      resetToMorning();
+      return;
+    }
+
+    // Top-left Nut Basket tap jiggle
+    if (Math.hypot(p.x - BASKET_POS.x, p.y - BASKET_POS.y) < 58) {
+      sfx.playNutPoko(1);
+      for (let i = 0; i < 4; i++) {
+        spawnParticle({
+          x: BASKET_POS.x + (Math.random() - 0.5) * 34,
+          y: BASKET_POS.y - 12,
+          vx: (Math.random() - 0.5) * 40,
+          vy: -45 - Math.random() * 35,
+          gravity: 120,
+          life: 0.5,
+          maxLife: 0.5,
+          r: 4,
+          color: '#ffd43b',
+          kind: 'spark'
+        });
+      }
+      return;
+    }
+
+    // Dynamic Bottom Collection Tray: Tap any collected Lie Sign to hear & wiggle it!
+    if (collectedLies.length > 0 && p.y >= 742) {
+      for (let i = 0; i < collectedLies.length; i++) {
+        const slot = getCollectedCardLayout(i, collectedLies.length);
+        if (Math.abs(p.x - slot.x) < slot.cardW * 0.55 && Math.abs(p.y - slot.y) < 32) {
+          collectedLies[i].bounce = 1.0;
+          sfx.playTrapSound(collectedLies[i].type);
+          return;
+        }
+      }
+    }
+
+    if (gameState !== STATE_FORK) return;
+
+    // 1. Check Protagonist Drag Start
+    if (Math.hypot(p.x - hero.x, p.y - (hero.y - 36)) < 88) {
+      hero.dragging = true;
+      hero.pointerId = e.pointerId;
+      hero.dragOffsetX = hero.x - p.x;
+      hero.dragOffsetY = hero.y - p.y;
+      hero.hintRingTimer = 1.2;
+      try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+      sfx.playStep();
+      return;
+    }
+
+    // 2. Check Large Left Sign or Right Sign Tap
+    if (Math.abs(p.x - LEFT_SIGN_POS.x) < 102 && Math.abs(p.y - (LEFT_SIGN_POS.y - 54)) < 98) {
+      tapSign(-1);
+      return;
+    }
+    if (Math.abs(p.x - RIGHT_SIGN_POS.x) < 102 && Math.abs(p.y - (RIGHT_SIGN_POS.y - 54)) < 98) {
+      tapSign(1);
+      return;
+    }
+
+    // 3. Tapping Sensei Robot makes Sensei point at recommended sign
+    if (Math.abs(p.x - robot.x) < 66 && Math.abs(p.y - (robot.y - 44)) < 82) {
+      tapSign(currentFork.recommendedSide);
+      return;
+    }
+
+    // 4. Tapping trees shakes foliage playfully
+    for (let i = trees.length - 1; i >= 0; i--) {
+      const tr = trees[i];
+      if (Math.hypot(p.x - tr.x, p.y - (tr.y - 62 * tr.scale)) < 72 * tr.scale) {
+        tr.shake = 1.0;
+        sfx.playWoodTap();
+        for (let k = 0; k < 5; k++) {
+          spawnParticle({
+            x: tr.x + (Math.random() - 0.5) * 55,
+            y: tr.y - 68 * tr.scale,
+            vx: (Math.random() - 0.5) * 45,
+            vy: 15 + Math.random() * 25,
+            gravity: 35,
+            life: 1.1,
+            maxLife: 1.1,
+            r: 5,
+            color: '#94d82d',
+            kind: 'leaf'
+          });
+        }
+        hero.hintRingTimer = 1.1;
+        return;
+      }
+    }
+
+    hero.hintRingTimer = 1.2;
+  }, { passive: false });
+
+  canvas.addEventListener('pointermove', (e) => {
+    if (!hero.dragging || e.pointerId !== hero.pointerId || gameState !== STATE_FORK) return;
+    e.preventDefault();
+    idleTime = 0;
+
+    const p = clientToStage(e.clientX, e.clientY);
+    const nx = clamp(p.x + hero.dragOffsetX, 165, STAGE_W - 165);
+    const ny = clamp(p.y + hero.dragOffsetY, 415, 705);
+
+    const moved = Math.hypot(nx - hero.x, ny - hero.y);
+    if (moved > 1.5) {
+      hero.walkCycle += moved * 0.08;
+      sfx.playStep();
+    }
+    hero.x = nx;
+    hero.y = ny;
+    robot.lookTargetX = nx;
+
+    const dx = hero.x - STAGE_W * 0.5;
+    if (dx < -95) {
+      hero.hoverSide = -1;
+      hero.facing = -1;
+    } else if (dx > 95) {
+      hero.hoverSide = 1;
+      hero.facing = 1;
+    } else {
+      hero.hoverSide = 0;
+      hero.facing = 0;
+    }
+
+    if (hero.y < 475 && Math.abs(dx) > 118) {
+      commitPathChoice(dx < 0 ? -1 : 1);
+    }
+  }, { passive: false });
+
+  function endDrag(e) {
+    if (!hero.dragging || e.pointerId !== hero.pointerId) return;
+    e.preventDefault();
+    hero.dragging = false;
+    hero.pointerId = null;
+
+    if (gameState !== STATE_FORK) return;
+    if (hero.hoverSide !== 0) {
+      commitPathChoice(hero.hoverSide);
+    } else {
+      hero.hintRingTimer = 1.2;
+    }
+  }
+  canvas.addEventListener('pointerup', endDrag, { passive: false });
+  canvas.addEventListener('pointercancel', endDrag, { passive: false });
+
+  // =========================================================================
+  // Simulation Update Loop (dt >= 0)
+  // =========================================================================
+  function update(dt) {
+    worldTime += dt;
+    idleTime += dt;
+
+    if (hasInteractedOnce && welcomeBannerAlpha > 0) {
+      welcomeBannerAlpha = Math.max(0, welcomeBannerAlpha - dt * 1.6);
+    }
+
+    // Smooth RGB Palette Transitions (Never produces NaN!)
+    const palState = getTargetPaletteState();
+    const rate = clamp(dt * 2.0, 0, 1);
+    PALETTE_COLOR_KEYS.forEach(k => {
+      const targetRgb = lerpRgb(palState.a[k], palState.b[k], palState.t);
+      curPal[k] = lerpRgb(curPal[k], targetRgb, rate);
+    });
+    curPal.sunAlpha = lerp(curPal.sunAlpha, lerp(palState.a.sunAlpha, palState.b.sunAlpha, palState.t), rate);
+    curPal.starAlpha = lerp(curPal.starAlpha, lerp(palState.a.starAlpha, palState.b.starAlpha, palState.t), rate);
+    curPal.fireflyAlpha = lerp(curPal.fireflyAlpha, lerp(palState.a.fireflyAlpha, palState.b.fireflyAlpha, palState.t), rate);
+
+    // Smooth Camera Zoom/Pan
+    const camSpeed = clamp(dt * 4.2, 0, 1);
+    cam.x = lerp(cam.x, cam.tx, camSpeed);
+    cam.y = lerp(cam.y, cam.ty, camSpeed);
+    cam.zoom = lerp(cam.zoom, cam.tzoom, camSpeed);
+
+    // Grow persistent forest traces smoothly
+    forestTraces.forEach(tr => {
+      if (tr.grow < 1) tr.grow = Math.min(1, tr.grow + dt * 1.8);
+    });
+
+    // Clouds drift continuously
+    clouds.forEach(c => {
+      c.x += c.speed * dt;
+      if (c.x > STAGE_W + 250) c.x = -250;
+    });
+
+    // Shooting star at night
+    if (curPal.starAlpha > 0.5) {
+      shootingStar.timer -= dt;
+      if (!shootingStar.active && shootingStar.timer <= 0) {
+        shootingStar.active = true;
+        shootingStar.x = 180 + Math.random() * 620;
+        shootingStar.y = 35 + Math.random() * 90;
+        shootingStar.vx = 320;
+        shootingStar.vy = 135;
+      }
+      if (shootingStar.active) {
+        shootingStar.x += shootingStar.vx * dt;
+        shootingStar.y += shootingStar.vy * dt;
+        if (shootingStar.y > 250 || shootingStar.x > STAGE_W + 100) {
+          shootingStar.active = false;
+          shootingStar.timer = 4.5 + Math.random() * 5.0;
+        }
+      }
+    }
+
+    trees.forEach(tr => {
+      if (tr.shake > 0) tr.shake = Math.max(0, tr.shake - dt * 1.8);
+    });
+
+    ambientLeaves.forEach(lf => {
+      lf.x += (lf.vx + Math.sin(worldTime * 0.8 + lf.rot) * 12) * dt;
+      lf.y += lf.vy * dt;
+      lf.rot += lf.vrot * dt;
+      if (lf.x > STAGE_W + 120 || lf.y > STAGE_H - 40) {
+        lf.x = -60 + Math.random() * (STAGE_W * 0.7);
+        lf.y = -20 - Math.random() * 60;
+      }
+    });
+
+    // Update 4 Butterflies
+    butterflies.forEach((bf, idx) => {
+      bf.phase += dt * 9.5;
+      bf.timer -= dt;
+      if (bf.timer <= 0) {
+        bf.timer = 2.4 + Math.random() * 3.2;
+        bf.tx = 150 + Math.random() * (STAGE_W - 300);
+        bf.ty = 260 + Math.random() * 360;
+      }
+      bf.x = lerp(bf.x, bf.tx, clamp(dt * 1.1, 0, 1)) + Math.sin(worldTime * 2.4 + idx) * 24 * dt;
+      bf.y = lerp(bf.y, bf.ty, clamp(dt * 1.1, 0, 1)) + Math.cos(worldTime * 3.1 + idx) * 18 * dt;
+    });
+
+    // Update 3 Birds
+    const perches = [
+      { x: 135, y: 255 }, { x: 225, y: 272 }, { x: 495, y: 245 },
+      { x: 685, y: 245 }, { x: 955, y: 260 }, { x: 1045, y: 270 }
+    ];
+    birds.forEach(b => {
+      b.hopPhase += dt * 5;
+      if (b.state === 'perch') {
+        b.timer -= dt;
+        if (b.timer <= 0) {
+          const target = perches[Math.floor(Math.random() * perches.length)];
+          b.startX = b.x;
+          b.startY = b.y;
+          b.tx = target.x + (Math.random() - 0.5) * 24;
+          b.ty = target.y + (Math.random() - 0.5) * 14;
+          b.t = 0;
+          b.dur = 1.4 + Math.hypot(b.tx - b.x, b.ty - b.y) / 360;
+          b.facing = b.tx >= b.x ? 1 : -1;
+          b.state = 'fly';
+          if (Math.random() < 0.35 && gameState === STATE_FORK) sfx.playBirdChirp();
+        }
+      } else {
+        b.t += dt / b.dur;
+        if (b.t >= 1) {
+          b.x = b.tx;
+          b.y = b.ty;
+          b.state = 'perch';
+          b.timer = 2.5 + Math.random() * 4.5;
+        } else {
+          const u = easeInOutCubic(b.t);
+          b.x = lerp(b.startX, b.tx, u);
+          b.y = lerp(b.startY, b.ty, u) - Math.sin(b.t * Math.PI) * 55;
+        }
+      }
+    });
+
+    // Update Squirrel & Bunny
+    squirrel.tailPhase += dt * 4.5;
+    squirrel.timer -= dt;
+    if (squirrel.timer <= 0) {
+      squirrel.dir = Math.random() < 0.5 ? 1 : -1;
+      squirrel.timer = 1.5 + Math.random() * 2.5;
+    }
+    squirrel.climb = clamp(squirrel.climb + squirrel.dir * dt * 28, -32, 48);
+
+    bunny.earPhase += dt * 3.2;
+    bunny.timer -= dt;
+    if (bunny.timer <= 0) {
+      bunny.targetPeek = idleTime > 10 ? 1.0 : (Math.random() < 0.65 ? 0.85 : 0.3);
+      bunny.timer = 2.5 + Math.random() * 3.0;
+    }
+    bunny.peek = lerp(bunny.peek, bunny.targetPeek, clamp(dt * 2.5, 0, 1));
+    bunny.hopOffset = idleTime > 12 ? Math.abs(Math.sin(worldTime * 2.6)) * 16 : 0;
+
+    // Update Fireflies
+    fireflies.forEach(ff => {
+      ff.phase += dt * 2.8;
+      ff.x += Math.sin(worldTime * 0.7 + ff.phase) * ff.speedX * dt;
+      ff.y += Math.cos(worldTime * 0.9 + ff.phase) * ff.speedY * dt;
+    });
+
+    [currentFork.left, currentFork.right].forEach(s => {
+      if (s.wobble > 0) s.wobble = Math.max(0, s.wobble - dt * 2.2);
+      if (s.peelProgress > 0 && s.peelProgress < 1) {
+        s.peelProgress = Math.min(1, s.peelProgress + dt * 2.2);
+      }
+    });
+
+    collectedLies.forEach(item => {
+      if (item.bounce > 0) item.bounce = Math.max(0, item.bounce - dt * 2.8);
+    });
+
+    // Sensei Robot animation & 30s+ continuous idle life
+    robot.blinkTimer -= dt;
+    if (robot.blinkTimer <= 0) {
+      robot.eyeBlink = 1.0;
+      robot.blinkTimer = 2.4 + Math.random() * 2.4;
+    }
+    if (robot.eyeBlink > 0) robot.eyeBlink = Math.max(0, robot.eyeBlink - dt * 7.5);
+    if (robot.nodTimer > 0) robot.nodTimer = Math.max(0, robot.nodTimer - dt);
+    if (robot.shakeTimer > 0) robot.shakeTimer = Math.max(0, robot.shakeTimer - dt);
+    if (robot.capJump > 0) robot.capJump = Math.max(0, robot.capJump - dt * 1.8);
+    robot.pointerExtend = lerp(robot.pointerExtend, 0.38, clamp(dt * 2.2, 0, 1));
+
+    if (currentFork.isLie && gameState === STATE_FORK) {
+      robot.sneakyTellTimer -= dt;
+      if (robot.sneakyTellTimer < -0.35) {
+        robot.sneakyTellTimer = 2.6 + Math.random() * 1.8;
+      }
+    }
+
+    if (gameState === STATE_FORK && !hero.dragging) {
+      robot.lookTargetX = lerp(robot.lookTargetX, butterflies[0].x, clamp(dt * 1.5, 0, 1));
+      robot.idleGestureTimer -= dt;
+      if (robot.idleGestureTimer <= 0) {
+        robot.idleGestureTimer = 7.5 + Math.random() * 4.0;
+        robot.pointerExtend = 0.88;
+        robot.pointSide = currentFork.recommendedSide;
+      }
+      if (idleTime > 15) {
+        robot.noteSpawnTimer -= dt;
+        if (robot.noteSpawnTimer <= 0) {
+          robot.noteSpawnTimer = 2.2;
+          spawnParticle({
+            x: robot.x + 26,
+            y: robot.y - 95,
+            vx: 14,
+            vy: -28,
+            gravity: 0,
+            life: 1.6,
+            maxLife: 1.6,
+            r: 8,
+            color: '#ffe066',
+            kind: 'note'
+          });
+        }
+      }
+    }
+
+    hero.blinkTimer -= dt;
+    if (hero.blinkTimer <= 0) {
+      hero.blink = 1.0;
+      hero.blinkTimer = 2.8 + Math.random() * 2.5;
+    }
+    if (hero.blink > 0) hero.blink = Math.max(0, hero.blink - dt * 8);
+    if (hero.hintRingTimer > 0) hero.hintRingTimer = Math.max(0, hero.hintRingTimer - dt);
+
+    if (gameState === STATE_FORK && !hero.dragging) {
+      hero.x = lerp(hero.x, HERO_HOME_X, clamp(dt * 9, 0, 1));
+      hero.y = lerp(hero.y, HERO_HOME_Y, clamp(dt * 9, 0, 1));
+      hero.hoverSide = 0;
+      if (idleTime > 6) {
+        hero.facing = Math.sin(worldTime * 0.9) > 0.35 ? 1 : (Math.sin(worldTime * 0.9) < -0.35 ? -1 : 0);
+      }
+    }
+
+    // Flying collectibles (Screen-space arc into Basket or Dynamic Bottom Strip)
+    for (let i = flyingItems.length - 1; i >= 0; i--) {
+      const it = flyingItems[i];
+      it.t += dt / it.dur;
+      if (it.t >= 1) {
+        if (it.kind === 'nut') {
+          totalNuts++;
+          basketNuts.push(it.subType);
+          sfx.playNutPoko(it.index || 0);
+          if (basketNuts.length >= 10) {
+            pendingAnimalDance = true;
+          }
+        } else if (it.kind === 'lie_sign') {
+          collectedLies.push({ type: it.subType, bounce: 1.0 });
+          sfx.playSignCollect();
+          if (collectedLies.length === 5 && !remorseTriggered) {
+            remorseTriggered = true;
+            remorseForksLeft = 4;
+            robot.mood = 'remorse';
+            sfx.playRobotRemorse();
+          }
+          if (collectedLies.length === 10 && !starryNightUnlocked) {
+            starryNightUnlocked = true;
+            sfx.playStarryChime();
+          }
+        }
+        flyingItems.splice(i, 1);
+      }
+    }
+
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.life -= dt;
+      if (p.life <= 0) {
+        particles.splice(i, 1);
+        continue;
+      }
+      p.vy += (p.gravity || 0) * dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+    }
+
+    // State Machine Transitions
+    if (gameState === STATE_WALKING) {
+      stateTimer += dt;
+      const dur = 0.86;
+      const u = clamp(stateTimer / dur, 0, 1);
+      const dest = chosenSide === -1 ? LEFT_DEST_POS : RIGHT_DEST_POS;
+      hero.x = lerp(hero.x, dest.x, clamp(dt * 5.0, 0, 1));
+      hero.y = lerp(hero.y, dest.y, clamp(dt * 5.0, 0, 1));
+      hero.scale = lerp(1.0, 0.94, u); // Keep hero large & clear at destination!
+      hero.walkCycle += dt * 16;
+      sfx.playStep();
+      if (u >= 1) {
+        hero.x = dest.x;
+        hero.y = dest.y;
+        triggerOutcome();
+      }
+    } else if (gameState === STATE_OUTCOME) {
+      stateTimer += dt;
+      hero.poseTimer += dt;
+      if (outcomeData) outcomeData.dropAnim = Math.min(1, outcomeData.dropAnim + dt * 1.9);
+      if (stateTimer >= 2.45 && flyingItems.length === 0) {
+        if (pendingAnimalDance) {
+          pendingAnimalDance = false;
+          gameState = STATE_DANCE;
+          stateTimer = 0;
+          setCameraTarget(STAGE_W * 0.5, STAGE_H * 0.5, 1.0);
+          hero.x = STAGE_W * 0.5;
+          hero.y = 565;
+          hero.scale = 1;
+          hero.pose = 'joy';
+          sfx.playAnimalDanceMelody();
+        } else if (pendingStarryFinale) {
+          pendingStarryFinale = false;
+          gameState = STATE_FINALE;
+          stateTimer = 0;
+          setCameraTarget(STAGE_W * 0.5, STAGE_H * 0.5, 1.0);
+          hero.x = STAGE_W * 0.5;
+          hero.y = 565;
+          hero.scale = 1;
+          hero.pose = 'joy';
+          sfx.playAnimalDanceMelody();
+          sfx.playStarryChime();
+        } else {
+          advanceToNextFork();
+        }
+      }
+    } else if (gameState === STATE_DANCE) {
+      stateTimer += dt;
+      if (Math.random() < dt * 14) {
+        spawnJoyParticles(260 + Math.random() * 660, 340 + Math.random() * 140);
+      }
+      if (stateTimer >= 4.2) {
+        danceCharms++;
+        basketNuts = [];
+        if (pendingStarryFinale) {
+          pendingStarryFinale = false;
+          gameState = STATE_FINALE;
+          stateTimer = 0;
+          sfx.playStarryChime();
+        } else {
+          advanceToNextFork();
+        }
+      }
+    } else if (gameState === STATE_FINALE) {
+      stateTimer += dt;
+      if (Math.random() < dt * 16) {
+        spawnJoyParticles(200 + Math.random() * 780, 180 + Math.random() * 260);
+      }
+      if (stateTimer >= 4.8) {
+        advanceToNextFork();
+      }
+    }
+
+    if (forkFadeAlpha > 0) {
+      forkFadeAlpha = Math.max(0, forkFadeAlpha - dt * 2.6);
+    }
+  }
+
+  function advanceToNextFork() {
+    if (remorseForksLeft > 0) {
+      remorseForksLeft--;
+    }
+    forkCount++;
+    forkFadeAlpha = 0.35;
+    setupFork();
+  }
+
+  // =========================================================================
+  // Drawing: Bright Multi-Tone Sky, Sun/Stars, Meadow, Paths & Forest History Traces
+  // =========================================================================
+  function drawSkyAndGround() {
+    const minX = -420;
+    const maxX = STAGE_W + 420;
+    const minY = -320;
+    const maxY = STAGE_H + 320;
+    const fullW = maxX - minX;
+
+    // Sky vertical gradient (Morning: bright sky-blue -> fresh young-grass green!)
+    const skyGrad = ctx.createLinearGradient(0, 0, 0, 355);
+    skyGrad.addColorStop(0, rgbStr(curPal.skyTop));
+    skyGrad.addColorStop(0.55, rgbStr(curPal.skyMid));
+    skyGrad.addColorStop(1, rgbStr(curPal.skyBot));
+    ctx.fillStyle = skyGrad;
+    ctx.fillRect(minX, minY, fullW, 375 - minY);
+
+    // Sun / Sunset Golden Orb & Soft Sunbeams
+    if (curPal.sunAlpha > 0.02) {
+      ctx.save();
+      ctx.globalAlpha = curPal.sunAlpha;
+      const sunY = lerp(215, 88, curPal.sunAlpha);
+      const rad = ctx.createRadialGradient(930, sunY, 14, 930, sunY, 145);
+      rad.addColorStop(0, 'rgba(255,253,220,0.98)');
+      rad.addColorStop(0.35, 'rgba(255,230,145,0.52)');
+      rad.addColorStop(1, 'rgba(255,220,120,0)');
+      ctx.fillStyle = rad;
+      ctx.beginPath();
+      ctx.arc(930, sunY, 145, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = 'rgba(255,252,215,0.11)';
+      for (let i = 0; i < 4; i++) {
+        const sway = Math.sin(worldTime * 0.4 + i) * 26;
+        ctx.beginPath();
+        ctx.moveTo(890 - i * 165, -40);
+        ctx.lineTo(960 - i * 165, -40);
+        ctx.lineTo(750 - i * 155 + sway, 480);
+        ctx.lineTo(620 - i * 155 + sway, 480);
+        ctx.closePath();
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // Stars & Crescent Moon at Dusk / Night
+    if (curPal.starAlpha > 0.02) {
+      ctx.save();
+      stars.forEach(st => {
+        const tw = 0.45 + 0.55 * Math.sin(worldTime * 2.6 + st.phase);
+        ctx.globalAlpha = curPal.starAlpha * tw;
+        ctx.fillStyle = '#fff9db';
+        ctx.beginPath();
+        ctx.arc(st.x, st.y, st.r, 0, Math.PI * 2);
+        ctx.fill();
+      });
+
+      if (curPal.starAlpha > 0.35) {
+        ctx.globalAlpha = curPal.starAlpha;
+        ctx.fillStyle = '#fff3bf';
+        ctx.beginPath();
+        ctx.arc(940, 92, 35, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = rgbStr(curPal.skyTop);
+        ctx.beginPath();
+        ctx.arc(926, 84, 31, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      if (shootingStar.active) {
+        ctx.globalAlpha = curPal.starAlpha * 0.9;
+        ctx.strokeStyle = '#fff9db';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.moveTo(shootingStar.x, shootingStar.y);
+        ctx.lineTo(shootingStar.x - 58, shootingStar.y - 24);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // Drifting Fluffy Clouds
+    clouds.forEach(c => {
+      ctx.save();
+      ctx.translate(c.x, c.y);
+      ctx.scale(c.scale, c.scale);
+      ctx.globalAlpha = lerp(0.90, 0.24, curPal.starAlpha);
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(0, 0, 28, 0, Math.PI * 2);
+      ctx.arc(26, -8, 34, 0, Math.PI * 2);
+      ctx.arc(58, 0, 26, 0, Math.PI * 2);
+      ctx.arc(28, 10, 26, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    });
+
+    // Distant Rolling Forest Hills
+    ctx.fillStyle = rgbStr(curPal.hillBack);
+    ctx.beginPath();
+    ctx.moveTo(minX, 360);
+    for (let x = minX; x <= maxX + 120; x += 120) {
+      ctx.quadraticCurveTo(x + 60, 250 + Math.sin(x * 0.006) * 26, x + 120, 295);
+    }
+    ctx.lineTo(maxX, 400);
+    ctx.lineTo(minX, 400);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.fillStyle = rgbStr(curPal.hillMid);
+    ctx.beginPath();
+    ctx.moveTo(minX, 380);
+    for (let x = minX; x <= maxX + 140; x += 140) {
+      ctx.quadraticCurveTo(x + 70, 282 + Math.cos(x * 0.008) * 20, x + 140, 320);
+    }
+    ctx.lineTo(maxX, 420);
+    ctx.lineTo(minX, 420);
+    ctx.closePath();
+    ctx.fill();
+
+    // Expansive Lush Forest Meadow (now reaching all the way to the bottom!)
+    const grd = ctx.createLinearGradient(0, 305, 0, STAGE_H);
+    grd.addColorStop(0, rgbStr(curPal.groundTop));
+    grd.addColorStop(1, rgbStr(curPal.groundBot));
+    ctx.fillStyle = grd;
+    ctx.fillRect(minX, 305, fullW, maxY - 305);
+
+    drawForkingRoad();
+    drawForestHistoryTraces();
+  }
+
+  function drawForkingRoad() {
+    ctx.save();
+    // Destination Glade Circles at the end of Left & Right paths so destinations feel tangible!
+    ctx.fillStyle = rgbStr(curPal.pathEdge);
+    ctx.beginPath();
+    ctx.ellipse(LEFT_DEST_POS.x, LEFT_DEST_POS.y + 8, 108, 42, 0, 0, Math.PI * 2);
+    ctx.ellipse(RIGHT_DEST_POS.x, RIGHT_DEST_POS.y + 8, 108, 42, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    traceForkRoadShape(12);
+    ctx.fill();
+
+    ctx.fillStyle = rgbStr(curPal.pathMain);
+    ctx.beginPath();
+    ctx.ellipse(LEFT_DEST_POS.x, LEFT_DEST_POS.y + 6, 98, 35, 0, 0, Math.PI * 2);
+    ctx.ellipse(RIGHT_DEST_POS.x, RIGHT_DEST_POS.y + 6, 98, 35, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    traceForkRoadShape(0);
+    ctx.fill();
+
+    // Soft glowing highlight when dragging protagonist toward Left or Right path
+    if (gameState === STATE_FORK && hero.hoverSide !== 0) {
+      ctx.save();
+      ctx.globalAlpha = 0.46 + 0.16 * Math.sin(worldTime * 7);
+      ctx.fillStyle = '#fff3bf';
+      ctx.beginPath();
+      if (hero.hoverSide === -1) {
+        ctx.ellipse(330, 465, 140, 74, -0.45, 0, Math.PI * 2);
+      } else {
+        ctx.ellipse(850, 465, 140, 74, 0.45, 0, Math.PI * 2);
+      }
+      ctx.fill();
+      ctx.restore();
+    }
+
+    if (currentFork.isStarryFinalFork) {
+      drawStarLantern(205, 455);
+      drawStarLantern(975, 455);
+    }
+    ctx.restore();
+  }
+
+  function traceForkRoadShape(pad) {
+    ctx.beginPath();
+    ctx.moveTo(450 - pad, 835);
+    ctx.quadraticCurveTo(475 - pad, 600, 335 - pad, 485);
+    ctx.quadraticCurveTo(235 - pad, 400, 185 - pad, 340);
+    ctx.lineTo(315 + pad, 340);
+    ctx.quadraticCurveTo(375 + pad, 405, 520, 495 - pad * 0.5);
+    ctx.quadraticCurveTo(590, 520 - pad * 0.5, 660, 495 - pad * 0.5);
+    ctx.quadraticCurveTo(805 - pad, 405, 865 - pad, 340);
+    ctx.lineTo(995 + pad, 340);
+    ctx.quadraticCurveTo(945 + pad, 400, 845 + pad, 485);
+    ctx.quadraticCurveTo(705 + pad, 600, 730 + pad, 835);
+    ctx.closePath();
+  }
+
+  function drawStarLantern(x, y) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.strokeStyle = '#7c5333';
+    ctx.lineWidth = 5;
+    ctx.beginPath();
+    ctx.moveTo(0, 30);
+    ctx.lineTo(0, -32);
+    ctx.quadraticCurveTo(0, -46, 16, -46);
+    ctx.stroke();
+
+    const glow = ctx.createRadialGradient(18, -36, 3, 18, -36, 34);
+    glow.addColorStop(0, 'rgba(255,243,160,0.95)');
+    glow.addColorStop(1, 'rgba(255,220,100,0)');
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.arc(18, -36, 34, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#ffe066';
+    ctx.beginPath();
+    ctx.arc(18, -36, 9, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // Persistent Forest Footsteps & History Layer (歩いた履歴の蓄積描画)
+  // =========================================================================
+  function drawForestHistoryTraces() {
+    forestTraces.forEach((tr) => {
+      const s = easeOutBack(tr.grow);
+      ctx.save();
+      ctx.translate(tr.x, tr.y);
+      ctx.scale(s, s);
+
+      if (tr.kind === 'pond') {
+        // Shimmering Water Puddle + Lily Pad remaining where hero splashed!
+        ctx.fillStyle = 'rgba(77, 171, 247, 0.82)';
+        ctx.beginPath();
+        ctx.ellipse(0, 0, 28, 12, 0.1, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(231, 245, 255, 0.78)';
+        ctx.lineWidth = 2;
+        const rip = 12 + Math.sin(worldTime * 3 + tr.seed) * 5;
+        ctx.beginPath();
+        ctx.ellipse(0, 0, rip, rip * 0.4, 0, 0, Math.PI * 2);
+        ctx.stroke();
+        // Little green lily pad
+        ctx.fillStyle = '#51cf66';
+        ctx.beginPath();
+        ctx.arc(15, -3, 6.5, 0.3, Math.PI * 1.9);
+        ctx.lineTo(15, -3);
+        ctx.fill();
+      } else if (tr.kind === 'mud') {
+        // Trail of Muddy Bootprints + Tiny Mud Splash!
+        ctx.rotate(tr.dirAngle);
+        ctx.fillStyle = 'rgba(118, 74, 40, 0.78)';
+        [[-8, 14], [7, 4], [-7, -7], [8, -17]].forEach(([fx, fy]) => {
+          ctx.beginPath();
+          ctx.ellipse(fx, fy, 4.5, 7, 0, 0, Math.PI * 2);
+          ctx.fill();
+        });
+      } else if (tr.kind === 'flowers') {
+        // Blooming Colorful Flower Patch along the true path!
+        const cols = ['#ff8787', '#ffd43b', '#ff9ebb', '#ffffff'];
+        [[-14, 4], [2, -5], [15, 5], [-4, 10]].forEach(([fx, fy], idx) => {
+          const sway = Math.sin(worldTime * 3 + tr.seed + idx) * 2;
+          ctx.fillStyle = '#40c057';
+          ctx.fillRect(fx + sway * 0.5 - 1, fy, 2.2, 8);
+          ctx.fillStyle = cols[(idx + Math.floor(tr.seed)) % cols.length];
+          for (let p = 0; p < 5; p++) {
+            const a = (Math.PI * 2 * p) / 5;
+            ctx.beginPath();
+            ctx.arc(fx + sway + Math.cos(a) * 4.5, fy - 2 + Math.sin(a) * 4.5, 3.4, 0, Math.PI * 2);
+            ctx.fill();
+          }
+          ctx.fillStyle = '#fcc419';
+          ctx.beginPath();
+          ctx.arc(fx + sway, fy - 2, 2.6, 0, Math.PI * 2);
+          ctx.fill();
+        });
+      } else if (tr.kind === 'mushroom') {
+        // Cute Polka-Dot Fairy-Ring Mini Mushrooms!
+        [[-11, 3, 0.85], [3, -4, 1.0], [13, 5, 0.75]].forEach(([mx, my, ms]) => {
+          ctx.save();
+          ctx.translate(mx, my);
+          ctx.scale(ms, ms);
+          ctx.fillStyle = '#fff4e6';
+          ctx.fillRect(-3, -2, 6, 9);
+          ctx.fillStyle = '#fa5252';
+          ctx.beginPath();
+          ctx.ellipse(0, -2, 10, 7, 0, Math.PI, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = '#ffffff';
+          ctx.beginPath();
+          ctx.arc(-4, -5, 1.8, 0, Math.PI * 2);
+          ctx.arc(3, -6, 2.0, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        });
+      } else if (tr.kind === 'leafpile') {
+        // Scattered Warm Autumn Leaves
+        const cols = ['#f76707', '#fcc419', '#e8590c'];
+        [[-12, 3, 0.3], [0, -3, -0.4], [11, 4, 0.6], [4, 7, -0.1]].forEach(([lx, ly, rot], idx) => {
+          ctx.save();
+          ctx.translate(lx, ly);
+          ctx.rotate(rot);
+          ctx.fillStyle = cols[idx % 3];
+          ctx.beginPath();
+          ctx.ellipse(0, 0, 8, 4.5, 0, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        });
+      } else if (tr.kind === 'raincloud') {
+        // Dewy Puddle + Tiny Twin Sprouts + Mini Rainbow Arc!
+        ctx.fillStyle = 'rgba(116, 192, 252, 0.68)';
+        ctx.beginPath();
+        ctx.ellipse(0, 4, 20, 8, 0, 0, Math.PI * 2);
+        ctx.fill();
+        const rCols = ['#ff6b6b', '#ffd43b', '#51cf66', '#4dabf7'];
+        rCols.forEach((rc, i) => {
+          ctx.strokeStyle = rc;
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.arc(0, 4, 16 - i * 2.2, Math.PI, 0);
+          ctx.stroke();
+        });
+      } else if (tr.kind === 'swirl' || tr.kind === 'upside_arrow') {
+        // Spiraling Petal Swirl / U-Turn Footprints on the ground!
+        ctx.strokeStyle = tr.kind === 'swirl' ? 'rgba(99, 230, 190, 0.78)' : 'rgba(255, 135, 135, 0.78)';
+        ctx.lineWidth = 2.8;
+        ctx.beginPath();
+        for (let t = 0; t < Math.PI * 3.2; t += 0.25) {
+          const r = 2 + t * 2.1;
+          const px = Math.cos(t) * r;
+          const py = Math.sin(t) * r * 0.55;
+          if (t === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        }
+        ctx.stroke();
+      }
+      ctx.restore();
+    });
+  }
+
+  // =========================================================================
+  // Multi-Tone Layered Trees (Clear Shape, Bark Highlights & Sunlit Foliage Shades!)
+  // =========================================================================
+  function drawTreesByLayer(layer) {
+    const baseRgb = layer === 0
+      ? curPal.treeBackBase
+      : (layer === 1 ? curPal.treeMidBase : curPal.treeFrontBase);
+    const lightRgb = layer === 0
+      ? curPal.treeBackLight
+      : (layer === 1 ? curPal.treeMidLight : curPal.treeFrontLight);
+
+    trees.forEach(tr => {
+      if (tr.layer !== layer) return;
+      ctx.save();
+      const wind = Math.sin(worldTime * 1.4 + tr.phase) * (2.5 + layer * 1.2)
+                 + Math.sin(worldTime * 18) * tr.shake * 8;
+      ctx.translate(tr.x, tr.y);
+      ctx.scale(tr.scale, tr.scale);
+
+      const shadeCol = rgbStr(tintRgb(baseRgb, -14 + tr.hueShift * 0.4, -12 + tr.hueShift, -10));
+      const midCol = rgbStr(tintRgb(baseRgb, tr.hueShift * 0.5, tr.hueShift, 0));
+      const crownCol = rgbStr(tintRgb(lightRgb, tr.hueShift * 0.5, tr.hueShift, 4));
+
+      // Ground shadow under trunk
+      ctx.fillStyle = 'rgba(20, 45, 25, 0.16)';
+      ctx.beginPath();
+      ctx.ellipse(0, 8, 28, 8, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Trunk with warm sunlit bark highlight & branches
+      ctx.fillStyle = rgbStr(curPal.trunkBase);
+      ctx.beginPath();
+      ctx.moveTo(-13, 10);
+      ctx.lineTo(-8 + wind * 0.25, -58);
+      ctx.lineTo(8 + wind * 0.25, -58);
+      ctx.lineTo(14, 10);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.fillStyle = rgbStr(curPal.trunkLight);
+      ctx.beginPath();
+      ctx.moveTo(-3, 10);
+      ctx.lineTo(-1 + wind * 0.25, -56);
+      ctx.lineTo(6 + wind * 0.25, -56);
+      ctx.lineTo(9, 10);
+      ctx.closePath();
+      ctx.fill();
+
+      // Multi-shaded Foliage Canopy so every tree has crisp 3D volume & green gradation!
+      ctx.translate(wind, 0);
+      if (tr.kind === 'pine') {
+        for (let k = 0; k < 3; k++) {
+          const w = 54 - k * 11;
+          const topY = -142 + k * 28;
+          const botY = -52 + k * 18;
+          // Deep green base tier
+          ctx.fillStyle = k === 0 ? midCol : shadeCol;
+          ctx.beginPath();
+          ctx.moveTo(0, topY);
+          ctx.lineTo(-w, botY);
+          ctx.lineTo(w, botY);
+          ctx.closePath();
+          ctx.fill();
+
+          // Sunlit right-upper pine facet
+          ctx.fillStyle = k === 2 ? midCol : crownCol;
+          ctx.beginPath();
+          ctx.moveTo(0, topY);
+          ctx.lineTo(-w * 0.18, botY - 3);
+          ctx.lineTo(w * 0.88, botY - 2);
+          ctx.closePath();
+          ctx.fill();
+        }
+      } else {
+        // Bottom shadow foliage cluster
+        ctx.fillStyle = shadeCol;
+        ctx.beginPath();
+        ctx.arc(-28, -62, 31, 0, Math.PI * 2);
+        ctx.arc(28, -62, 31, 0, Math.PI * 2);
+        ctx.arc(0, -52, 34, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Rich mid-green main canopy
+        ctx.fillStyle = midCol;
+        ctx.beginPath();
+        ctx.arc(-22, -74, 30, 0, Math.PI * 2);
+        ctx.arc(24, -74, 30, 0, Math.PI * 2);
+        ctx.arc(0, -86, 42, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Bright sunlit young-leaf puffs on upper crown!
+        ctx.fillStyle = crownCol;
+        ctx.beginPath();
+        ctx.arc(8, -96, 27, 0, Math.PI * 2);
+        ctx.arc(-14, -86, 20, 0, Math.PI * 2);
+        ctx.arc(24, -78, 19, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    });
+  }
+
+  // =========================================================================
+  // Clear Destination-Scene Sign Illustrations (行き先そのものの風景絵!)
+  // =========================================================================
+  function drawSmallNutToken(nutType, x, y, s = 1) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(s, s);
+    if (nutType === 'apple_nut') {
+      ctx.fillStyle = '#ff4d4f';
+      ctx.beginPath();
+      ctx.arc(-5, 2, 12, 0, Math.PI * 2);
+      ctx.arc(5, 2, 12, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#51cf66';
+      ctx.beginPath();
+      ctx.ellipse(6, -12, 7, 4, -0.3, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (nutType === 'berry_nut') {
+      ctx.fillStyle = '#fa5252';
+      [[-7, 2, 9], [7, 2, 9], [0, 8, 10]].forEach(([bx, by, br]) => {
+        ctx.beginPath();
+        ctx.arc(bx, by, br, 0, Math.PI * 2);
+        ctx.fill();
+      });
+      ctx.fillStyle = '#51cf66';
+      ctx.beginPath();
+      ctx.ellipse(0, -9, 9, 4, 0, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (nutType === 'chestnut_nut') {
+      ctx.fillStyle = '#8d4925';
+      ctx.beginPath();
+      ctx.moveTo(0, -16);
+      ctx.bezierCurveTo(18, -6, 18, 14, 0, 15);
+      ctx.bezierCurveTo(-18, 14, -18, -6, 0, -16);
+      ctx.fill();
+      ctx.fillStyle = '#e5b887';
+      ctx.beginPath();
+      ctx.ellipse(0, 11, 11, 5, 0, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      // Acorn
+      ctx.fillStyle = '#c97a3a';
+      ctx.beginPath();
+      ctx.ellipse(0, 4, 12, 14, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#7c4a21';
+      ctx.beginPath();
+      ctx.arc(0, -5, 14, Math.PI, 0);
+      ctx.fillRect(-14, -7, 28, 5);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  // Draws a full miniature DESTINATION SCENE inside a 108x84 frame centered at (x, y)
+  function drawDestinationPicture(type, x, y, s = 1) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(s, s);
+
+    // Rounded picture clip window (-52..-52 to +52..+38)
+    ctx.beginPath();
+    ctx.roundRect(-50, -39, 100, 78, 10);
+    ctx.clip();
+
+    // Mini sunny sky & green meadow inside every destination sign so it reads as a PLACE!
+    ctx.fillStyle = (type === 'raincloud') ? '#ced4da' : '#d0f4ff';
+    ctx.fillRect(-52, -42, 104, 84);
+    ctx.fillStyle = '#8ce99a';
+    ctx.beginPath();
+    ctx.ellipse(0, 32, 66, 26, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (type === 'nut_tree') {
+      // 木の実の木 (Big Acorn Oak Tree with acorns hanging & dropping!)
+      ctx.fillStyle = '#8d5b3c';
+      ctx.fillRect(-7, -8, 14, 34);
+      ctx.fillStyle = '#37b24d';
+      ctx.beginPath();
+      ctx.arc(0, -18, 28, 0, Math.PI * 2);
+      ctx.arc(-20, -12, 18, 0, Math.PI * 2);
+      ctx.arc(20, -12, 18, 0, Math.PI * 2);
+      ctx.fill();
+      drawSmallNutToken('acorn_nut', -16, -14, 0.55);
+      drawSmallNutToken('acorn_nut', 14, -18, 0.55);
+      drawSmallNutToken('acorn_nut', 2, 10, 0.58);
+    } else if (type === 'orchard') {
+      // 果物畑 (Sunny Fruit Orchard with two apple trees full of bright red apples!)
+      [-22, 20].forEach((tx, idx) => {
+        ctx.fillStyle = '#8d5b3c';
+        ctx.fillRect(tx - 5, -4, 10, 28);
+        ctx.fillStyle = idx === 0 ? '#40c057' : '#2f9e44';
+        ctx.beginPath();
+        ctx.arc(tx, -15, 20, 0, Math.PI * 2);
+        ctx.fill();
+        [[-8, -18], [7, -14], [-1, -7]].forEach(([ax, ay]) => {
+          ctx.fillStyle = '#ff3b30';
+          ctx.beginPath();
+          ctx.arc(tx + ax, ay, 5.2, 0, Math.PI * 2);
+          ctx.fill();
+        });
+      });
+    } else if (type === 'flower_field') {
+      // 花畑＋木の実 (Blooming Flower Meadow with colorful flowers & sweet berries!)
+      ctx.fillStyle = '#69db7c';
+      ctx.beginPath();
+      ctx.ellipse(0, 26, 62, 28, 0, 0, Math.PI * 2);
+      ctx.fill();
+      const fCols = ['#ff6b6b', '#ffd43b', '#ff9ebb', '#ffffff', '#ffa94d'];
+      [[-32, 10], [-14, 18], [4, 8], [22, 18], [34, 8], [-20, 2], [14, -1]].forEach(([fx, fy], idx) => {
+        ctx.fillStyle = fCols[idx % fCols.length];
+        for (let p = 0; p < 5; p++) {
+          const a = (Math.PI * 2 * p) / 5;
+          ctx.beginPath();
+          ctx.arc(fx + Math.cos(a) * 5.2, fy + Math.sin(a) * 5.2, 4, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.fillStyle = '#fcc419';
+        ctx.beginPath();
+        ctx.arc(fx, fy, 3.2, 0, Math.PI * 2);
+        ctx.fill();
+      });
+    } else if (type === 'berry_bush') {
+      // 木いちご畑 (Lush Berry Bushes laden with plump red & gold berries!)
+      ctx.fillStyle = '#2f9e44';
+      ctx.beginPath();
+      ctx.arc(-18, 12, 20, 0, Math.PI * 2);
+      ctx.arc(18, 12, 20, 0, Math.PI * 2);
+      ctx.arc(0, 4, 24, 0, Math.PI * 2);
+      ctx.fill();
+      [[-24, 10], [-8, -2], [10, -3], [24, 10], [0, 14], [-14, 18], [14, 18]].forEach(([bx, by]) => {
+        ctx.fillStyle = '#fa5252';
+        ctx.beginPath();
+        ctx.arc(bx, by, 5.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = 'rgba(255,255,255,0.6)';
+        ctx.beginPath();
+        ctx.arc(bx - 1.8, by - 1.8, 1.8, 0, Math.PI * 2);
+        ctx.fill();
+      });
+    } else if (type === 'chestnut_grove') {
+      // くり林 (Golden Chestnut Grove with chestnuts on tree & ground)
+      ctx.fillStyle = '#8d5b3c';
+      ctx.fillRect(-6, -6, 12, 30);
+      ctx.fillStyle = '#51cf66';
+      ctx.beginPath();
+      ctx.arc(0, -18, 25, 0, Math.PI * 2);
+      ctx.fill();
+      drawSmallNutToken('chestnut_nut', -14, -14, 0.52);
+      drawSmallNutToken('chestnut_nut', 13, -15, 0.52);
+      drawSmallNutToken('chestnut_nut', -16, 20, 0.58);
+      drawSmallNutToken('chestnut_nut', 16, 20, 0.58);
+    } else if (type === 'pond') {
+      // 池 (Blue Forest Pond with Water Splash Crown, Cattails & Yellow Duck!)
+      ctx.fillStyle = '#228be6';
+      ctx.beginPath();
+      ctx.ellipse(0, 15, 42, 18, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#e7f5ff';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.ellipse(0, 15, 28, 10, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      // Big unmistakable water splash crown!
+      ctx.fillStyle = '#74c0fc';
+      ctx.beginPath();
+      ctx.moveTo(-18, 12);
+      ctx.lineTo(-24, -10);
+      ctx.lineTo(-9, 2);
+      ctx.lineTo(0, -16);
+      ctx.lineTo(9, 2);
+      ctx.lineTo(24, -10);
+      ctx.lineTo(18, 12);
+      ctx.closePath();
+      ctx.fill();
+      // Floating yellow duck
+      ctx.fillStyle = '#ffd43b';
+      ctx.beginPath();
+      ctx.ellipse(22, 16, 9, 6, 0, 0, Math.PI * 2);
+      ctx.arc(17, 10, 5.5, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (type === 'mud') {
+      // 泥んこ沼 (Big Bubbling Chocolate-Brown Mud Bog & Splatter Drops!)
+      ctx.fillStyle = '#6f4524';
+      ctx.beginPath();
+      ctx.ellipse(0, 15, 42, 18, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#9c6644';
+      [[-16, 12, 8], [6, 16, 9], [20, 10, 6], [-4, 6, 7]].forEach(([bx, by, br]) => {
+        ctx.beginPath();
+        ctx.arc(bx, by, br, 0, Math.PI * 2);
+        ctx.fill();
+      });
+      // Flying mud splash droplets
+      ctx.fillStyle = '#6f4524';
+      [[-24, -10, 5], [0, -16, 6], [22, -8, 5], [-10, -4, 4]].forEach(([dx, dy, dr]) => {
+        ctx.beginPath();
+        ctx.arc(dx, dy, dr, 0, Math.PI * 2);
+        ctx.fill();
+      });
+    } else if (type === 'upside_arrow') {
+      // 逆さま矢印のびっくり坂 (Giant Red Upside-Down Loop U-Turn Road!)
+      ctx.strokeStyle = '#e03131';
+      ctx.lineWidth = 10;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.arc(-2, -4, 18, Math.PI, 0, false);
+      ctx.lineTo(16, 14);
+      ctx.stroke();
+      ctx.fillStyle = '#e03131';
+      ctx.beginPath();
+      ctx.moveTo(16, 29);
+      ctx.lineTo(1, 12);
+      ctx.lineTo(31, 12);
+      ctx.closePath();
+      ctx.fill();
+    } else if (type === 'swirl') {
+      // ぐるぐるつむじ風 (Whirling Green Tornado Gust & Flying Leaves!)
+      ctx.strokeStyle = '#12b886';
+      ctx.lineWidth = 4.5;
+      ctx.lineCap = 'round';
+      for (let k = 0; k < 4; k++) {
+        const yy = 18 - k * 12;
+        const ww = 10 + k * 8;
+        ctx.beginPath();
+        ctx.ellipse(0, yy, ww, 5, 0, 0, Math.PI * 1.65);
+        ctx.stroke();
+      }
+      ctx.fillStyle = '#ffa94d';
+      [[-26, -16], [26, -10], [-20, 4]].forEach(([lx, ly]) => {
+        ctx.beginPath();
+        ctx.ellipse(lx, ly, 6, 3.5, 0.5, 0, Math.PI * 2);
+        ctx.fill();
+      });
+    } else if (type === 'raincloud') {
+      // ここだけ雨雲 (Dark Purple Raincloud Pouring Heavy Rain Curtain into Puddle!)
+      ctx.fillStyle = '#4dabf7';
+      ctx.beginPath();
+      ctx.ellipse(0, 24, 34, 10, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#228be6';
+      ctx.lineWidth = 3;
+      [-18, -9, 0, 9, 18].forEach(rx => {
+        ctx.beginPath();
+        ctx.moveTo(rx, -2);
+        ctx.lineTo(rx - 5, 20);
+        ctx.stroke();
+      });
+      ctx.fillStyle = '#5c7cfa';
+      ctx.beginPath();
+      ctx.arc(-16, -12, 13, 0, Math.PI * 2);
+      ctx.arc(0, -19, 17, 0, Math.PI * 2);
+      ctx.arc(17, -11, 13, 0, Math.PI * 2);
+      ctx.fillRect(-16, -12, 33, 13);
+      ctx.fill();
+    } else if (type === 'mushroom') {
+      // ぼよよんキノコ谷 (Giant Bouncy Red Polka-Dot Trampoline Mushroom!)
+      ctx.fillStyle = '#fff4e6';
+      ctx.beginPath();
+      ctx.roundRect(-11, 2, 22, 26, 7);
+      ctx.fill();
+      ctx.fillStyle = '#fa5252';
+      ctx.beginPath();
+      ctx.ellipse(0, 4, 34, 23, 0, Math.PI, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      [[-16, -6, 5], [0, -13, 6], [16, -5, 5]].forEach(([mx, my, mr]) => {
+        ctx.beginPath();
+        ctx.arc(mx, my, mr, 0, Math.PI * 2);
+        ctx.fill();
+      });
+    } else if (type === 'leafpile') {
+      // ふかふか落ち葉の山 (Big Fluffy Mountain of Orange & Gold Autumn Leaves!)
+      const cols = ['#e8590c', '#f59f00', '#d9480f', '#fcc419'];
+      [[-22, 18], [22, 18], [-12, 8], [12, 8], [0, 16], [-18, 0], [18, 0], [0, -6]].forEach(([lx, ly], idx) => {
+        ctx.fillStyle = cols[idx % cols.length];
+        ctx.beginPath();
+        ctx.ellipse(lx, ly, 17, 10, (idx - 3) * 0.22, 0, Math.PI * 2);
+        ctx.fill();
+      });
+    }
+
+    ctx.restore();
+  }
+
+  function drawSignpost(side) {
+    const pos = side === -1 ? LEFT_SIGN_POS : RIGHT_SIGN_POS;
+    const signObj = side === -1 ? currentFork.left : currentFork.right;
+
+    ctx.save();
+    ctx.translate(pos.x, pos.y + 48);
+    const rot = Math.sin(worldTime * 22) * signObj.wobble * 0.14;
+    ctx.rotate(rot);
+
+    // Grass shadow
+    ctx.fillStyle = 'rgba(0,0,0,0.18)';
+    ctx.beginPath();
+    ctx.ellipse(0, 3, 44, 11, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Sturdy Wooden Post
+    ctx.fillStyle = '#8d5b3c';
+    ctx.strokeStyle = '#5e3c22';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.roundRect(-11, -136, 22, 138, 6);
+    ctx.fill();
+    ctx.stroke();
+
+    // Large Picture-Board Arrow Plaque (~154x106 so destination scene is huge & crystal clear!)
+    ctx.save();
+    ctx.translate(0, -104);
+    ctx.fillStyle = '#b07d50';
+    ctx.strokeStyle = '#5e3c22';
+    ctx.lineWidth = 4.5;
+    ctx.beginPath();
+    if (side === -1) {
+      ctx.moveTo(-88, 0);
+      ctx.lineTo(-58, -53);
+      ctx.lineTo(68, -53);
+      ctx.lineTo(68, 53);
+      ctx.lineTo(-58, 53);
+    } else {
+      ctx.moveTo(88, 0);
+      ctx.lineTo(58, -53);
+      ctx.lineTo(-68, -53);
+      ctx.lineTo(-68, 53);
+      ctx.lineTo(58, 53);
+    }
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Cream frame backing
+    const frameOffsetX = side === -1 ? 4 : -4;
+    ctx.translate(frameOffsetX, 0);
+    ctx.fillStyle = '#fffdf5';
+    ctx.beginPath();
+    ctx.roundRect(-54, -43, 108, 86, 12);
+    ctx.fill();
+
+    if (signObj.disguised && signObj.peelProgress > 0) {
+      drawDestinationPicture(signObj.trapType, 0, 0, 1.0);
+      if (signObj.peelProgress < 1) {
+        ctx.save();
+        ctx.translate(signObj.peelProgress * 85 * side, -signObj.peelProgress * 55);
+        ctx.rotate(signObj.peelProgress * 1.15 * side);
+        ctx.globalAlpha = 1 - signObj.peelProgress;
+        ctx.fillStyle = '#fff9eb';
+        ctx.beginPath();
+        ctx.roundRect(-54, -43, 108, 86, 12);
+        ctx.fill();
+        drawDestinationPicture(signObj.shownType, 0, 0, 1.0);
+        ctx.restore();
+      }
+    } else {
+      drawDestinationPicture(signObj.shownType, 0, 0, 1.0);
+
+      // Subtle playful paper-curl tell on disguised Lie Signs
+      if (signObj.disguised) {
+        const flutter = 6 + Math.max(0, Math.sin(worldTime * 2.7 + side)) * 7;
+        ctx.fillStyle = signObj.realOutcome === 'lie_trap' ? '#74c0fc' : '#ffe066';
+        ctx.beginPath();
+        ctx.moveTo(50, 39 - flutter);
+        ctx.lineTo(50, 39);
+        ctx.lineTo(50 - flutter, 39);
+        ctx.closePath();
+        ctx.fill();
+
+        ctx.fillStyle = '#e8d5b5';
+        ctx.beginPath();
+        ctx.moveTo(50, 39 - flutter);
+        ctx.lineTo(50 - flutter, 39);
+        ctx.lineTo(50 - flutter * 0.85, 39 - flutter * 0.85);
+        ctx.closePath();
+        ctx.fill();
+      }
+    }
+
+    ctx.restore();
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // Large, Dramatic Outcome Destination Scenes (大きくはっきり見える行き先場面!)
+  // =========================================================================
+  function drawOutcomeSceneBack() {
+    if (!outcomeData) return;
+    const { mode, trapType, goodType, x, y, dropAnim } = outcomeData;
+    ctx.save();
+    ctx.translate(x, y);
+
+    if (mode === 'nuts' || mode === 'outsmarted') {
+      const scene = goodType || 'nut_tree';
+      if (scene === 'orchard') {
+        // Full Sunny Fruit Orchard Glade with two big apple trees & falling apples!
+        [-58, 56].forEach((tx, i) => {
+          ctx.fillStyle = '#7c4a21';
+          ctx.fillRect(tx - 10, -96, 20, 100);
+          ctx.fillStyle = i === 0 ? '#40c057' : '#2f9e44';
+          ctx.beginPath();
+          ctx.arc(tx, -118, 46, 0, Math.PI * 2);
+          ctx.arc(tx - 26, -104, 30, 0, Math.PI * 2);
+          ctx.arc(tx + 26, -104, 30, 0, Math.PI * 2);
+          ctx.fill();
+          [[-18, -124], [16, -116], [0, -98]].forEach(([ax, ay]) => {
+            drawSmallNutToken('apple_nut', tx + ax, ay, 0.72);
+          });
+        });
+        // Big falling apples bouncing down!
+        const fallY = lerp(-98, 10, easeOutBack(clamp(dropAnim, 0, 1)));
+        drawSmallNutToken('apple_nut', -36, fallY, 0.85);
+        drawSmallNutToken('apple_nut', 38, fallY, 0.85);
+      } else if (scene === 'flower_field') {
+        // Lush Blooming Flower & Berry Meadow around hero!
+        ctx.fillStyle = '#69db7c';
+        ctx.beginPath();
+        ctx.ellipse(0, 6, 104, 38, 0, 0, Math.PI * 2);
+        ctx.fill();
+        const cols = ['#ff6b6b', '#ffd43b', '#ff9ebb', '#ffffff'];
+        for (let i = 0; i < 12; i++) {
+          const ang = (Math.PI * 2 * i) / 12;
+          const fx = Math.cos(ang) * 76;
+          const fy = Math.sin(ang) * 26 + 4;
+          ctx.fillStyle = cols[i % cols.length];
+          for (let p = 0; p < 5; p++) {
+            const pa = (Math.PI * 2 * p) / 5;
+            ctx.beginPath();
+            ctx.arc(fx + Math.cos(pa) * 6, fy + Math.sin(pa) * 6, 5, 0, Math.PI * 2);
+            ctx.fill();
+          }
+          ctx.fillStyle = '#fcc419';
+          ctx.beginPath();
+          ctx.arc(fx, fy, 4, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      } else if (scene === 'berry_bush') {
+        // Big Berry Hedges bursting with berries!
+        [-52, 0, 52].forEach((bx, idx) => {
+          ctx.fillStyle = idx === 1 ? '#37b24d' : '#2b8a3e';
+          ctx.beginPath();
+          ctx.arc(bx, -26, 38, 0, Math.PI * 2);
+          ctx.fill();
+          [[-14, -34], [12, -28], [0, -14]].forEach(([rx, ry]) => {
+            drawSmallNutToken('berry_nut', bx + rx, ry, 0.65);
+          });
+        });
+      } else {
+        // Giant Acorn / Chestnut Mother Tree shaking & dropping big nuts!
+        const nutTok = scene === 'chestnut_grove' ? 'chestnut_nut' : 'acorn_nut';
+        const shake = Math.sin(worldTime * 22) * (1 - dropAnim) * 5;
+        ctx.fillStyle = '#7c4a21';
+        ctx.fillRect(-16 + shake * 0.3, -115, 32, 118);
+        ctx.fillStyle = '#37b24d';
+        ctx.beginPath();
+        ctx.arc(shake, -138, 66, 0, Math.PI * 2);
+        ctx.arc(-46 + shake, -118, 44, 0, Math.PI * 2);
+        ctx.arc(46 + shake, -118, 44, 0, Math.PI * 2);
+        ctx.fill();
+        [[-34, -134], [32, -138], [0, -112]].forEach(([nx, ny]) => {
+          drawSmallNutToken(nutTok, nx + shake, ny, 0.78);
+        });
+        const fallY = lerp(-105, 10, easeOutBack(clamp(dropAnim, 0, 1)));
+        drawSmallNutToken(nutTok, -46, fallY, 0.92);
+        drawSmallNutToken(nutTok, 46, fallY, 0.92);
+      }
+    } else if (trapType === 'pond') {
+      // Big Sparkling Blue Forest Pond!
+      ctx.fillStyle = '#228be6';
+      ctx.beginPath();
+      ctx.ellipse(0, 10, 96, 38, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#a5d8ff';
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.ellipse(0, 10, 68 + Math.sin(worldTime * 8) * 7, 25, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      // Cattails on pond bank
+      [-78, 76].forEach(cx => {
+        ctx.strokeStyle = '#2b8a3e';
+        ctx.lineWidth = 3.5;
+        ctx.beginPath();
+        ctx.moveTo(cx, 2);
+        ctx.lineTo(cx, -38);
+        ctx.stroke();
+        ctx.fillStyle = '#6f4524';
+        ctx.beginPath();
+        ctx.roundRect(cx - 4, -34, 8, 18, 4);
+        ctx.fill();
+      });
+    } else if (trapType === 'mud') {
+      // Huge Bubbling Mud Puddle!
+      ctx.fillStyle = '#6f4528';
+      ctx.beginPath();
+      ctx.ellipse(0, 10, 94, 36, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#9c6644';
+      [[-42, 8, 14], [38, 12, 16], [-18, 20, 11], [20, -2, 12]].forEach(([mx, my, mr], i) => {
+        const pulse = mr + Math.sin(worldTime * 9 + i) * 3;
+        ctx.beginPath();
+        ctx.arc(mx, my, pulse, 0, Math.PI * 2);
+        ctx.fill();
+      });
+    } else if (trapType === 'mushroom') {
+      const squish = 1 + Math.sin(hero.poseTimer * 14) * 0.16;
+      ctx.scale(1 / squish, squish);
+      ctx.fillStyle = '#fff4e6';
+      ctx.beginPath();
+      ctx.roundRect(-22, -16, 44, 36, 10);
+      ctx.fill();
+      ctx.fillStyle = '#fa5252';
+      ctx.beginPath();
+      ctx.ellipse(0, -14, 68, 34, 0, Math.PI, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      [[-32, -26, 8], [0, -36, 10], [32, -26, 8]].forEach(([mx, my, mr]) => {
+        ctx.beginPath();
+        ctx.arc(mx, my, mr, 0, Math.PI * 2);
+        ctx.fill();
+      });
+    } else if (trapType === 'leafpile') {
+      const cols = ['#e8590c', '#f59f00', '#d9480f'];
+      for (let i = -4; i <= 4; i++) {
+        ctx.fillStyle = cols[Math.abs(i) % 3];
+        ctx.beginPath();
+        ctx.ellipse(i * 18, 6, 28, 18, i * 0.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    ctx.restore();
+  }
+
+  function drawOutcomeSceneFront() {
+    if (!outcomeData) return;
+    const { mode, trapType, x, y } = outcomeData;
+    if (mode === 'nuts' || mode === 'outsmarted') return;
+
+    ctx.save();
+    ctx.translate(x, y);
+    if (trapType === 'pond') {
+      // Animated Water Splash Crown & Floating Duckling right in front!
+      const splashFade = Math.max(0, 1 - hero.poseTimer * 0.75);
+      if (splashFade > 0.05) {
+        ctx.save();
+        ctx.globalAlpha = splashFade;
+        ctx.fillStyle = '#a5d8ff';
+        ctx.beginPath();
+        ctx.moveTo(-38, 10);
+        ctx.lineTo(-52, -32);
+        ctx.lineTo(-20, -6);
+        ctx.lineTo(0, -44);
+        ctx.lineTo(20, -6);
+        ctx.lineTo(52, -32);
+        ctx.lineTo(38, 10);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      }
+      ctx.fillStyle = '#ffd43b';
+      ctx.beginPath();
+      ctx.ellipse(52, 12, 15, 10, 0, 0, Math.PI * 2);
+      ctx.arc(44, 2, 9, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ff922b';
+      ctx.beginPath();
+      ctx.ellipse(36, 2, 5, 2.6, 0, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (trapType === 'raincloud') {
+      ctx.translate(0, -112 + Math.sin(worldTime * 4) * 5);
+      ctx.fillStyle = '#5c7cfa';
+      ctx.beginPath();
+      ctx.arc(-26, 0, 22, 0, Math.PI * 2);
+      ctx.arc(0, -12, 28, 0, Math.PI * 2);
+      ctx.arc(26, 0, 22, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#74c0fc';
+      ctx.lineWidth = 3.2;
+      for (let i = -3; i <= 3; i++) {
+        const dropY = ((worldTime * 110 + i * 19) % 62);
+        ctx.beginPath();
+        ctx.moveTo(i * 12, 16 + dropY);
+        ctx.lineTo(i * 12 - 3, 29 + dropY);
+        ctx.stroke();
+      }
+    } else if (trapType === 'leafpile') {
+      const cols = ['#f76707', '#fcc419', '#e8590c'];
+      [[-34, 10], [0, 12], [34, 10], [-18, 2], [18, 2]].forEach(([lx, ly], idx) => {
+        ctx.fillStyle = cols[idx % 3];
+        ctx.beginPath();
+        ctx.ellipse(lx, ly, 26, 14, (idx - 2) * 0.25, 0, Math.PI * 2);
+        ctx.fill();
+      });
+    } else if (trapType === 'swirl') {
+      ctx.strokeStyle = 'rgba(99, 230, 190, 0.85)';
+      ctx.lineWidth = 5;
+      for (let k = 0; k < 4; k++) {
+        const yy = -10 - k * 24;
+        const off = Math.sin(worldTime * 12 + k) * 18;
+        ctx.beginPath();
+        ctx.ellipse(off, yy, 42 - k * 4, 10, 0, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // Sensei Robot (Teacher Cap, Pointer Stick, Expressive Betrayal & Remorse LEDs)
+  // =========================================================================
+  function drawSenseiRobot() {
+    ctx.save();
+    const isRemorse = robot.mood === 'remorse';
+    const bob = isRemorse
+      ? Math.sin(worldTime * 1.8) * 2 + 5
+      : (robot.mood === 'laugh' ? Math.abs(Math.sin(worldTime * 16)) * -10 : Math.sin(worldTime * 2.8) * 3.5);
+
+    const nodY = robot.nodTimer > 0 ? Math.sin(robot.nodTimer * Math.PI * 6) * 9 : 0;
+    const shakeX = robot.shakeTimer > 0 ? Math.sin(robot.shakeTimer * Math.PI * 7) * 11 : 0;
+
+    ctx.translate(robot.x, robot.y + 38);
+
+    ctx.fillStyle = 'rgba(0,0,0,0.20)';
+    ctx.beginPath();
+    ctx.ellipse(0, 4, 44, 11, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.translate(0, bob);
+
+    if (currentFork.isLie && gameState === STATE_FORK && !isRemorse) {
+      const sideBack = -robot.pointSide;
+      ctx.save();
+      ctx.translate(sideBack * 34, -44);
+      ctx.strokeStyle = '#9aa5b1';
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(sideBack * 10, 8);
+      ctx.moveTo(sideBack * 4, 10);
+      ctx.lineTo(sideBack * 12, 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Legs
+    ctx.fillStyle = '#52606d';
+    ctx.beginPath();
+    ctx.roundRect(-22, -22, 14, 22, 5);
+    ctx.roundRect(8, -22, 14, 22, 5);
+    ctx.fill();
+    ctx.fillStyle = '#e4ebf1';
+    ctx.beginPath();
+    ctx.ellipse(-15, 0, 12, 6, 0, 0, Math.PI * 2);
+    ctx.ellipse(15, 0, 12, 6, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Torso
+    ctx.fillStyle = '#cbd5e1';
+    ctx.strokeStyle = '#486581';
+    ctx.lineWidth = 3.5;
+    ctx.beginPath();
+    ctx.roundRect(-34, -76, 68, 56, 16);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#e6fcf5';
+    ctx.beginPath();
+    ctx.roundRect(-21, -60, 42, 26, 8);
+    ctx.fill();
+    ctx.fillStyle = isRemorse ? '#74c0fc' : (robot.mood === 'laugh' ? '#ffa94d' : '#38d9a9');
+    for (let i = -1; i <= 1; i++) {
+      const h = 6 + Math.abs(Math.sin(worldTime * 5 + i)) * 8;
+      ctx.fillRect(i * 10 - 3, -47 - h * 0.5, 6, h);
+    }
+
+    // Red teacher bow-tie
+    ctx.fillStyle = '#fa5252';
+    ctx.beginPath();
+    ctx.moveTo(0, -68);
+    ctx.lineTo(-12, -74);
+    ctx.lineTo(-12, -62);
+    ctx.closePath();
+    ctx.moveTo(0, -68);
+    ctx.lineTo(12, -74);
+    ctx.lineTo(12, -62);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#ffc9c9';
+    ctx.beginPath();
+    ctx.arc(0, -68, 3.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Pointer Arm & Teacher's Pointer Stick
+    const pSide = robot.pointSide || -1;
+    const armX = pSide * 33;
+    const signTargetX = pSide * (165 * robot.pointerExtend + 46);
+    const signTargetY = -92 - robot.pointerExtend * 18 + nodY;
+
+    ctx.strokeStyle = '#627d98';
+    ctx.lineWidth = 8;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(armX, -62);
+    ctx.quadraticCurveTo(armX + pSide * 22, -55, armX + pSide * 28, -68);
+    ctx.stroke();
+
+    ctx.strokeStyle = '#d9a05b';
+    ctx.lineWidth = 4.5;
+    ctx.beginPath();
+    ctx.moveTo(armX + pSide * 26, -68);
+    ctx.lineTo(signTargetX, signTargetY);
+    ctx.stroke();
+    ctx.fillStyle = '#ff4d4f';
+    ctx.beginPath();
+    ctx.arc(signTargetX, signTargetY, 6.8, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Other Arm
+    const otherX = -armX;
+    ctx.strokeStyle = '#627d98';
+    ctx.lineWidth = 8;
+    ctx.beginPath();
+    ctx.moveTo(otherX, -62);
+    if (isRemorse) {
+      ctx.quadraticCurveTo(otherX * 1.4, -44, otherX * 0.9, -36);
+      ctx.stroke();
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.moveTo(otherX * 0.9, -36);
+      ctx.lineTo(otherX * 0.9 - 8, -20);
+      ctx.lineTo(otherX * 0.9 + 7, -22);
+      ctx.closePath();
+      ctx.fill();
+    } else if (robot.shakeTimer > 0) {
+      const wave = Math.sin(worldTime * 25) * 10;
+      ctx.quadraticCurveTo(otherX * 1.6, -75, otherX * 1.5 + wave, -92);
+      ctx.stroke();
+    } else {
+      ctx.quadraticCurveTo(otherX * 1.35, -48, otherX * 1.15, -36);
+      ctx.stroke();
+    }
+
+    // Head
+    ctx.save();
+    ctx.translate(shakeX, -82 + nodY + (isRemorse ? 6 : 0));
+    if (isRemorse) ctx.rotate(0.08 * pSide);
+    if (robot.mood === 'laugh') ctx.rotate(Math.sin(worldTime * 14) * 0.08);
+
+    ctx.fillStyle = '#e4ebf1';
+    ctx.strokeStyle = '#486581';
+    ctx.lineWidth = 3.5;
+    ctx.beginPath();
+    ctx.roundRect(-40, -56, 80, 54, 16);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#829ab1';
+    ctx.fillRect(-46, -38, 6, 18);
+    ctx.fillRect(40, -38, 6, 18);
+
+    ctx.fillStyle = '#1f2933';
+    ctx.beginPath();
+    ctx.roundRect(-31, -48, 62, 38, 10);
+    ctx.fill();
+
+    const sneakyActive = currentFork.isLie && robot.sneakyTellTimer < 0 && !isRemorse && gameState === STATE_FORK;
+    const antBend = isRemorse ? 14 : (sneakyActive ? Math.sin(worldTime * 45) * 9 : 0);
+    ctx.strokeStyle = '#486581';
+    ctx.lineWidth = 3.5;
+    ctx.beginPath();
+    ctx.moveTo(0, -56);
+    ctx.quadraticCurveTo(antBend * 0.5, -70, antBend, isRemorse ? -66 : -75);
+    ctx.stroke();
+    ctx.fillStyle = sneakyActive || robot.mood === 'laugh' ? '#ffa94d' : '#4dabf7';
+    ctx.beginPath();
+    ctx.arc(antBend, isRemorse ? -66 : -75, 5.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Teacher's Mortarboard Cap
+    ctx.save();
+    ctx.translate(0, -55 - robot.capJump * 22);
+    ctx.rotate(robot.capJump * 0.25);
+    ctx.fillStyle = '#243b53';
+    ctx.beginPath();
+    ctx.moveTo(0, -14);
+    ctx.lineTo(38, -4);
+    ctx.lineTo(0, 5);
+    ctx.lineTo(-38, -4);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillRect(-20, -2, 40, 8);
+    ctx.strokeStyle = '#fcc419';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.moveTo(24, -4);
+    ctx.quadraticCurveTo(33, 6, 31 + Math.sin(worldTime * 4) * 4, 15);
+    ctx.stroke();
+    if (starryNightUnlocked) {
+      ctx.fillStyle = '#ffe066';
+      ctx.beginPath();
+      ctx.arc(0, -5, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+
+    const lookShift = clamp((robot.lookTargetX - robot.x) * 0.012, -5, 5);
+    drawRobotFaceLEDs(lookShift, isRemorse, sneakyActive);
+
+    ctx.restore();
+    ctx.restore();
+  }
+
+  function drawRobotFaceLEDs(lookShift, isRemorse, sneakyActive) {
+    if (robot.mood === 'laugh') {
+      ctx.strokeStyle = '#ffa94d';
+      ctx.lineWidth = 3.5;
+      ctx.lineCap = 'round';
+      [-14, 14].forEach(ex => {
+        ctx.beginPath();
+        ctx.arc(ex, -31, 7, Math.PI * 1.1, Math.PI * 1.9);
+        ctx.stroke();
+      });
+      ctx.fillStyle = '#ffa94d';
+      ctx.beginPath();
+      ctx.arc(0, -21, 8, 0, Math.PI);
+      ctx.fill();
+    } else if (robot.mood === 'shock') {
+      ctx.strokeStyle = '#66d9e8';
+      ctx.lineWidth = 3;
+      [-14, 14].forEach(ex => {
+        ctx.beginPath();
+        ctx.arc(ex, -32, 7.5, 0, Math.PI * 2);
+        ctx.stroke();
+      });
+      ctx.fillStyle = '#66d9e8';
+      ctx.beginPath();
+      ctx.arc(0, -19, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (isRemorse) {
+      ctx.strokeStyle = '#74c0fc';
+      ctx.lineWidth = 3;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(-20, -35);
+      ctx.lineTo(-9, -31);
+      ctx.moveTo(20, -35);
+      ctx.lineTo(9, -31);
+      ctx.stroke();
+
+      const blinkH = robot.eyeBlink > 0.2 ? 1.2 : 4.2;
+      ctx.fillStyle = '#74c0fc';
+      ctx.beginPath();
+      ctx.ellipse(-14, -27, 4.5, blinkH, 0, 0, Math.PI * 2);
+      ctx.ellipse(14, -27, 4.5, blinkH, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.beginPath();
+      ctx.arc(0, -15, 6, Math.PI * 1.15, Math.PI * 1.85);
+      ctx.stroke();
+    } else if (robot.nodTimer > 0 || robot.mood === 'happy') {
+      ctx.strokeStyle = sneakyActive ? '#ffa94d' : '#63e6be';
+      ctx.lineWidth = 3.2;
+      ctx.lineCap = 'round';
+      [-14, 14].forEach(ex => {
+        ctx.beginPath();
+        ctx.arc(ex, -29, 6.5, Math.PI * 1.15, Math.PI * 1.85);
+        ctx.stroke();
+      });
+      ctx.beginPath();
+      ctx.arc(0, -22, 6, 0.15 * Math.PI, 0.85 * Math.PI);
+      ctx.stroke();
+    } else if (robot.mood === 'oops') {
+      ctx.strokeStyle = '#ffd43b';
+      ctx.lineWidth = 3;
+      [-14, 14].forEach(ex => {
+        ctx.beginPath();
+        ctx.arc(ex, -31, 5.5, 0, Math.PI * 2);
+        ctx.stroke();
+      });
+      ctx.beginPath();
+      ctx.arc(0, -18, 4, 0, Math.PI * 2);
+      ctx.stroke();
+    } else {
+      const blinkH = robot.eyeBlink > 0.2 ? 1.0 : 6.0;
+      ctx.fillStyle = '#63e6be';
+      ctx.beginPath();
+      ctx.ellipse(-14 + lookShift, -31, 5.2, blinkH, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = sneakyActive ? '#ffa94d' : '#63e6be';
+      ctx.beginPath();
+      ctx.ellipse(14 + lookShift, -31, 5.2, sneakyActive ? 2.0 : blinkH, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = '#63e6be';
+      ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      ctx.arc(lookShift * 0.5, -22, 6.5, 0.15 * Math.PI, 0.85 * Math.PI);
+      ctx.stroke();
+    }
+  }
+
+  // =========================================================================
+  // Protagonist (Little Traveler Child in Yellow Hooded Cape & Red Boots)
+  // =========================================================================
+  function drawProtagonist() {
+    ctx.save();
+
+    if (gameState === STATE_FORK && !hero.dragging && (hero.hintRingTimer > 0 || forkCount === 1)) {
+      const pulse = 0.45 + 0.35 * Math.sin(worldTime * 5);
+      ctx.save();
+      ctx.translate(hero.x, hero.y - 30);
+      ctx.globalAlpha = hero.hintRingTimer > 0 ? Math.min(1, hero.hintRingTimer) * 0.85 : pulse * 0.68;
+      ctx.strokeStyle = '#fff3bf';
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.arc(0, 0, 58 + Math.sin(worldTime * 5) * 4, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.fillStyle = '#fff3bf';
+      [-1, 1].forEach(dir => {
+        const ax = dir * (76 + Math.sin(worldTime * 6) * 5);
+        ctx.beginPath();
+        ctx.moveTo(ax + dir * 13, -6);
+        ctx.lineTo(ax, -19);
+        ctx.lineTo(ax, 7);
+        ctx.closePath();
+        ctx.fill();
+      });
+      ctx.restore();
+    }
+
+    let drawY = hero.y;
+    let rot = 0;
+    if (hero.pose === 'mushroom') {
+      drawY -= Math.abs(Math.sin(hero.poseTimer * 7)) * 78;
+    } else if (hero.pose === 'joy' || gameState === STATE_DANCE || gameState === STATE_FINALE) {
+      drawY -= Math.abs(Math.sin(worldTime * 9)) * 24;
+    } else if (hero.pose === 'upside_arrow') {
+      rot = Math.min(Math.PI, hero.poseTimer * 6);
+      drawY -= 32;
+    } else if (hero.pose === 'swirl') {
+      rot = Math.sin(hero.poseTimer * 14) * 0.38;
+    } else if (hero.dragging) {
+      drawY -= 8;
+      rot = clamp((hero.x - STAGE_W * 0.5) * 0.0008, -0.18, 0.18);
+    }
+
+    ctx.translate(hero.x, drawY);
+    ctx.scale(hero.scale, hero.scale);
+
+    if (hero.pose !== 'pond' && hero.pose !== 'leafpile') {
+      ctx.fillStyle = 'rgba(0,0,0,0.20)';
+      ctx.beginPath();
+      ctx.ellipse(0, 4, 27, 8, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.rotate(rot);
+
+    if (hero.pose === 'pond' || hero.pose === 'leafpile') {
+      ctx.beginPath();
+      ctx.rect(-75, -130, 150, 134);
+      ctx.clip();
+      ctx.translate(0, 24);
+    }
+
+    const stepL = (hero.dragging || gameState === STATE_WALKING) ? Math.sin(hero.walkCycle) * 8 : 0;
+    const stepR = (hero.dragging || gameState === STATE_WALKING) ? -Math.sin(hero.walkCycle) * 8 : 0;
+
+    // Red Rain-Boots
+    ctx.fillStyle = '#e03131';
+    ctx.beginPath();
+    ctx.roundRect(-16, -15 + stepL, 12, 16, 5);
+    ctx.roundRect(4, -15 + stepR, 12, 16, 5);
+    ctx.fill();
+
+    // Backpack
+    ctx.fillStyle = '#8d5b3c';
+    ctx.beginPath();
+    ctx.roundRect(-22, -46, 12, 22, 5);
+    ctx.fill();
+
+    // Yellow Explorer Cape
+    ctx.fillStyle = '#fab005';
+    ctx.strokeStyle = '#c97a10';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(0, -56);
+    ctx.quadraticCurveTo(28, -42, 26, -14);
+    ctx.quadraticCurveTo(0, -8, -26, -14);
+    ctx.quadraticCurveTo(-28, -42, 0, -56);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#7c4a21';
+    ctx.beginPath();
+    ctx.roundRect(-5, -43, 10, 5, 2);
+    ctx.fill();
+
+    if (hero.mudSpots > 0.1 || hero.pose === 'mud') {
+      ctx.fillStyle = 'rgba(111, 69, 40, 0.88)';
+      [[-11, -24, 5.5], [10, -30, 5], [3, -18, 4]].forEach(([mx, my, mr]) => {
+        ctx.beginPath();
+        ctx.arc(mx, my, mr, 0, Math.PI * 2);
+        ctx.fill();
+      });
+    }
+
+    const breathe = Math.sin(worldTime * 3.2) * 1.5;
+    ctx.translate(0, -64 + breathe);
+
+    ctx.fillStyle = '#fcc419';
+    ctx.strokeStyle = '#c97a10';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(0, 0, 24, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#ffe3cc';
+    ctx.beginPath();
+    ctx.arc(hero.facing * 2, 2, 18, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#6c472b';
+    ctx.beginPath();
+    ctx.arc(hero.facing * 2, -6, 16, Math.PI * 1.08, Math.PI * 1.92);
+    ctx.fill();
+
+    ctx.fillStyle = 'rgba(255, 135, 135, 0.55)';
+    ctx.beginPath();
+    ctx.arc(-10 + hero.facing * 2, 6, 4, 0, Math.PI * 2);
+    ctx.arc(10 + hero.facing * 2, 6, 4, 0, Math.PI * 2);
+    ctx.fill();
+
+    const eyeH = hero.blink > 0.2 ? 0.8 : 3.4;
+    ctx.fillStyle = '#2b2b2b';
+    if (hero.pose === 'joy' || hero.pose === 'mushroom') {
+      ctx.strokeStyle = '#2b2b2b';
+      ctx.lineWidth = 2.4;
+      [-6, 6].forEach(ex => {
+        ctx.beginPath();
+        ctx.arc(ex + hero.facing * 3, 1, 3.5, Math.PI * 1.1, Math.PI * 1.9);
+        ctx.stroke();
+      });
+    } else {
+      ctx.beginPath();
+      ctx.ellipse(-6 + hero.facing * 3, 1, 2.6, eyeH, 0, 0, Math.PI * 2);
+      ctx.ellipse(6 + hero.facing * 3, 1, 2.6, eyeH, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.strokeStyle = '#c9624c';
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    if (hero.pose === 'pond' || hero.pose === 'upside_arrow' || hero.pose === 'swirl') {
+      ctx.arc(hero.facing * 2, 9, 3, 0, Math.PI * 2);
+    } else {
+      ctx.arc(hero.facing * 2, 7, 4.5, 0.15 * Math.PI, 0.85 * Math.PI);
+    }
+    ctx.stroke();
+
+    if (hero.pose === 'pond') {
+      ctx.fillStyle = '#51cf66';
+      ctx.beginPath();
+      ctx.ellipse(0, -26, 9, 6, 0, 0, Math.PI * 2);
+      ctx.arc(-5, -31, 3.5, 0, Math.PI * 2);
+      ctx.arc(5, -31, 3.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#1f2933';
+      ctx.beginPath();
+      ctx.arc(-5, -31, 1.5, 0, Math.PI * 2);
+      ctx.arc(5, -31, 1.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    if (hero.pose === 'raincloud') {
+      ctx.strokeStyle = '#40c057';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.moveTo(0, -24);
+      ctx.lineTo(0, -35);
+      ctx.stroke();
+      ctx.fillStyle = '#51cf66';
+      ctx.beginPath();
+      ctx.ellipse(-5, -36, 5, 2.8, -0.4, 0, Math.PI * 2);
+      ctx.ellipse(5, -36, 5, 2.8, 0.4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // Living Woodland Creatures & 10-Nut Animal Dance
+  // =========================================================================
+  function drawCreatures() {
+    // Squirrel
+    ctx.save();
+    ctx.translate(squirrel.baseX, squirrel.baseY - squirrel.climb);
+    const tailWag = Math.sin(squirrel.tailPhase) * 0.25;
+    ctx.fillStyle = '#d97724';
+    ctx.save();
+    ctx.rotate(tailWag);
+    ctx.beginPath();
+    ctx.ellipse(-12, -4, 9, 14, -0.4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 8, 10, 0, 0, Math.PI * 2);
+    ctx.arc(4, -10, 6.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#2b2b2b';
+    ctx.beginPath();
+    ctx.arc(6, -11, 1.6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // Bunny
+    ctx.save();
+    ctx.translate(bunny.baseX - bunny.hopOffset * 1.2, bunny.baseY - bunny.hopOffset);
+    ctx.fillStyle = rgbStr(curPal.treeFrontBase);
+    ctx.beginPath();
+    ctx.arc(16, 6, 26, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.save();
+    ctx.translate(0, (1 - bunny.peek) * 20);
+    const earWig = Math.sin(bunny.earPhase) * 0.14;
+    ctx.fillStyle = '#fff5f5';
+    ctx.beginPath();
+    ctx.ellipse(-4, -22, 4, 11, -0.15 + earWig, 0, Math.PI * 2);
+    ctx.ellipse(4, -22, 4, 11, 0.15 - earWig, 0, Math.PI * 2);
+    ctx.arc(0, -8, 10, 0, Math.PI * 2);
+    ctx.ellipse(2, 5, 11, 9, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#faa2c1';
+    ctx.beginPath();
+    ctx.arc(-4, -9, 1.7, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+    ctx.fillStyle = rgbStr(curPal.treeMidLight);
+    ctx.beginPath();
+    ctx.arc(-4, 12, 18, 0, Math.PI * 2);
+    ctx.arc(18, 14, 20, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // 3 Birds
+    birds.forEach(b => {
+      ctx.save();
+      const hopY = b.state === 'perch' ? -Math.abs(Math.sin(b.hopPhase)) * 3 : 0;
+      ctx.translate(b.x, b.y + hopY);
+      ctx.scale(b.facing, 1);
+      ctx.fillStyle = b.color;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, 11, 8, 0, 0, Math.PI * 2);
+      ctx.arc(8, -5, 6.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = b.belly;
+      ctx.beginPath();
+      ctx.ellipse(2, 2, 7, 4.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+      const flap = b.state === 'fly' ? Math.sin(worldTime * 28) * 10 : -2;
+      ctx.fillStyle = b.color;
+      ctx.beginPath();
+      ctx.ellipse(-2, flap * 0.5, 7, 4 + Math.abs(flap) * 0.4, -0.3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#fcc419';
+      ctx.beginPath();
+      ctx.moveTo(13, -6);
+      ctx.lineTo(19, -4);
+      ctx.lineTo(13, -2);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#1f2933';
+      ctx.beginPath();
+      ctx.arc(10, -6, 1.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    });
+
+    // 4 Butterflies
+    butterflies.forEach(bf => {
+      ctx.save();
+      ctx.translate(bf.x, bf.y);
+      const wingScale = 0.3 + 0.7 * Math.abs(Math.sin(bf.phase));
+      ctx.scale(wingScale, 1);
+      ctx.fillStyle = bf.color;
+      ctx.beginPath();
+      ctx.ellipse(-7, -4, 8, 6, -0.4, 0, Math.PI * 2);
+      ctx.ellipse(7, -4, 8, 6, 0.4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = bf.accent;
+      ctx.beginPath();
+      ctx.ellipse(-6, 4, 6, 5, 0.4, 0, Math.PI * 2);
+      ctx.ellipse(6, 4, 6, 5, -0.4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    });
+
+    const leafColors = ['#94d82d', '#ffd43b', '#ffa94d'];
+    ambientLeaves.forEach(lf => {
+      ctx.save();
+      ctx.translate(lf.x, lf.y);
+      ctx.rotate(lf.rot);
+      ctx.fillStyle = leafColors[lf.colorIdx];
+      ctx.globalAlpha = 0.75;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, 6, 3.2, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    });
+
+    if (curPal.fireflyAlpha > 0.05) {
+      fireflies.forEach(ff => {
+        const glowA = curPal.fireflyAlpha * (0.35 + 0.65 * Math.abs(Math.sin(ff.phase)));
+        ctx.save();
+        ctx.globalAlpha = glowA;
+        const g = ctx.createRadialGradient(ff.x, ff.y, 1, ff.x, ff.y, 14);
+        g.addColorStop(0, '#fff9db');
+        g.addColorStop(0.4, '#ffe066');
+        g.addColorStop(1, 'rgba(255,224,102,0)');
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(ff.x, ff.y, 14, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      });
+    }
+  }
+
+  function drawDancingAnimals() {
+    if (gameState !== STATE_DANCE && gameState !== STATE_FINALE) return;
+
+    const dancers = [
+      { kind: 'rabbit', angle: 0, color: '#fff0f6' },
+      { kind: 'bear', angle: Math.PI * 0.4, color: '#b07d56' },
+      { kind: 'fox', angle: Math.PI * 0.8, color: '#f76707' },
+      { kind: 'squirrel', angle: Math.PI * 1.2, color: '#e8590c' },
+      { kind: 'hedgehog', angle: Math.PI * 1.6, color: '#868e96' }
+    ];
+
+    const cx = STAGE_W * 0.5;
+    const cy = 565;
+
+    dancers.forEach((d, idx) => {
+      const a = d.angle + worldTime * 1.45;
+      const ax = cx + Math.cos(a) * 195;
+      const ay = cy + Math.sin(a) * 58;
+      const hop = Math.abs(Math.sin(worldTime * 8.5 + idx)) * 24;
+
+      ctx.save();
+      ctx.translate(ax, ay - hop);
+      ctx.fillStyle = 'rgba(0,0,0,0.18)';
+      ctx.beginPath();
+      ctx.ellipse(0, hop + 4, 20, 6, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = d.color;
+      ctx.beginPath();
+      ctx.ellipse(0, -14, 16, 15, 0, 0, Math.PI * 2);
+      ctx.arc(0, -32, 13, 0, Math.PI * 2);
+      ctx.fill();
+
+      if (d.kind === 'rabbit') {
+        ctx.beginPath();
+        ctx.ellipse(-6, -50, 4, 12, -0.1, 0, Math.PI * 2);
+        ctx.ellipse(6, -50, 4, 12, 0.1, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (d.kind === 'bear') {
+        ctx.beginPath();
+        ctx.arc(-10, -42, 5.5, 0, Math.PI * 2);
+        ctx.arc(10, -42, 5.5, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (d.kind === 'fox' || d.kind === 'squirrel') {
+        ctx.beginPath();
+        ctx.moveTo(-12, -40); ctx.lineTo(-6, -52); ctx.lineTo(-1, -42);
+        ctx.moveTo(12, -40); ctx.lineTo(6, -52); ctx.lineTo(1, -42);
+        ctx.fill();
+      }
+
+      ctx.strokeStyle = '#2b2b2b';
+      ctx.lineWidth = 2.2;
+      [-5, 5].forEach(ex => {
+        ctx.beginPath();
+        ctx.arc(ex, -33, 3, Math.PI * 1.1, Math.PI * 1.9);
+        ctx.stroke();
+      });
+      ctx.restore();
+    });
+
+    if (gameState === STATE_FINALE && collectedLies.length > 0) {
+      collectedLies.forEach((item, i) => {
+        const ang = (Math.PI * 2 * i) / collectedLies.length + worldTime * 1.1;
+        const sx = cx + Math.cos(ang) * 290;
+        const sy = 240 + Math.sin(ang) * 65;
+        ctx.save();
+        ctx.translate(sx, sy);
+        ctx.fillStyle = '#fff9eb';
+        ctx.strokeStyle = '#fcc419';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.roundRect(-30, -24, 60, 48, 10);
+        ctx.fill();
+        ctx.stroke();
+        drawDestinationPicture(item.type, 0, 0, 0.56);
+        ctx.restore();
+      });
+    }
+  }
+
+  function drawWorldParticles() {
+    particles.forEach(p => {
+      const alpha = clamp(p.life / p.maxLife, 0, 1);
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = p.color;
+      if (p.kind === 'note') {
+        ctx.strokeStyle = p.color;
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, 4, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.moveTo(p.x + 3.5, p.y);
+        ctx.lineTo(p.x + 3.5, p.y - 13);
+        ctx.lineTo(p.x + 11, p.y - 10);
+        ctx.stroke();
+      } else if (p.kind === 'leaf') {
+        ctx.translate(p.x, p.y);
+        ctx.rotate(p.life * 5);
+        ctx.beginPath();
+        ctx.ellipse(0, 0, p.r * 1.4, p.r * 0.75, 0, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    });
+  }
+
+  // =========================================================================
+  // Screen-Space UI: Nut Basket, Journey Vine, Slim Dynamic Lie Collection Strip
+  // =========================================================================
+  function drawNutBasketUI() {
+    ctx.save();
+    ctx.translate(BASKET_POS.x, BASKET_POS.y);
+
+    ctx.fillStyle = 'rgba(255, 252, 240, 0.42)';
+    ctx.beginPath();
+    ctx.arc(0, 4, 60, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.strokeStyle = '#8d5b3c';
+    ctx.lineWidth = 6;
+    ctx.beginPath();
+    ctx.arc(0, 6, 34, Math.PI, 0);
+    ctx.stroke();
+
+    const nutOffsets = [
+      [-18, 2], [0, 4], [18, 2], [-10, -7], [10, -7],
+      [-20, -12], [0, -14], [20, -12], [-9, -20], [9, -20]
+    ];
+    basketNuts.slice(0, 10).forEach((nType, idx) => {
+      const [nx, ny] = nutOffsets[idx];
+      drawSmallNutToken(nType, nx, ny, 0.62);
+    });
+
+    ctx.fillStyle = '#c98a4b';
+    ctx.strokeStyle = '#7c4a21';
+    ctx.lineWidth = 3.5;
+    ctx.beginPath();
+    ctx.moveTo(-40, 2);
+    ctx.lineTo(-28, 34);
+    ctx.quadraticCurveTo(0, 40, 28, 34);
+    ctx.lineTo(40, 2);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.strokeStyle = 'rgba(124,74,33,0.45)';
+    ctx.lineWidth = 2;
+    for (let x = -22; x <= 22; x += 11) {
+      ctx.beginPath();
+      ctx.moveTo(x, 4);
+      ctx.lineTo(x * 0.75, 34);
+      ctx.stroke();
+    }
+
+    // 10-Nut Accumulation Ring Dots
+    for (let i = 0; i < 10; i++) {
+      const px = 64 + (i % 5) * 20;
+      const py = -8 + Math.floor(i / 5) * 22;
+      const filled = i < basketNuts.length;
+      ctx.fillStyle = filled ? '#fcc419' : 'rgba(255,255,255,0.45)';
+      ctx.strokeStyle = filled ? '#e67700' : 'rgba(90,60,30,0.35)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(px, py, 7, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    for (let c = 0; c < Math.min(danceCharms, 5); c++) {
+      const sx = 68 + c * 22;
+      const sy = 36;
+      ctx.fillStyle = '#ffe066';
+      ctx.strokeStyle = '#f08c00';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(sx, sy, 8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    ctx.restore();
+  }
+
+  function drawJourneyVineAndButtons() {
+    ctx.save();
+    const startX = 355;
+    const step = 30;
+    ctx.strokeStyle = 'rgba(255,255,255,0.55)';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(startX, 36);
+    ctx.lineTo(startX + step * 14, 36);
+    ctx.stroke();
+
+    for (let i = 0; i < 15; i++) {
+      const lx = startX + i * step;
+      const reached = forkCount > i;
+      const isCurrent = (Math.min(forkCount, 15) - 1) === i;
+      ctx.fillStyle = reached ? (isCurrent ? '#ffe066' : '#69db7c') : 'rgba(255,255,255,0.35)';
+      ctx.strokeStyle = 'rgba(40,80,40,0.35)';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(lx, 36, isCurrent ? 7.5 : 5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // Mute Button
+    ctx.save();
+    ctx.translate(1126, 52);
+    ctx.fillStyle = 'rgba(35, 58, 48, 0.42)';
+    ctx.strokeStyle = 'rgba(255,255,255,0.75)';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.arc(0, 0, 26, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#fff9db';
+    ctx.beginPath();
+    ctx.moveTo(-10, -5);
+    ctx.lineTo(-3, -5);
+    ctx.lineTo(5, -12);
+    ctx.lineTo(5, 12);
+    ctx.lineTo(-3, 5);
+    ctx.lineTo(-10, 5);
+    ctx.closePath();
+    ctx.fill();
+
+    if (sfx.muted) {
+      ctx.strokeStyle = '#ff6b6b';
+      ctx.lineWidth = 3.5;
+      ctx.beginPath();
+      ctx.moveTo(9, -7);
+      ctx.lineTo(18, 7);
+      ctx.moveTo(18, -7);
+      ctx.lineTo(9, 7);
+      ctx.stroke();
+    } else {
+      ctx.strokeStyle = '#fff9db';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.arc(6, 0, 8, -0.6, 0.6);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    if (starryFinalCompleted) {
+      ctx.save();
+      ctx.translate(1054, 52);
+      ctx.fillStyle = 'rgba(35, 58, 48, 0.45)';
+      ctx.strokeStyle = '#ffe066';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.arc(0, 0, 24, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.strokeStyle = '#ffe066';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(0, 0, 10, 0.4, Math.PI * 1.85);
+      ctx.stroke();
+      ctx.fillStyle = '#ffe066';
+      ctx.beginPath();
+      ctx.moveTo(7, -13);
+      ctx.lineTo(14, -5);
+      ctx.lineTo(4, -4);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  // Slim, Non-Intrusive Dynamic Lie Sign Collection Strip (NO Empty Slots! Expands only as collected!)
+  function drawDynamicLieCollectionStrip() {
+    const hasPendingFly = flyingItems.some(it => it.kind === 'lie_sign');
+    if (collectedLies.length === 0 && !hasPendingFly) {
+      // Zero empty boxes at game start -> Forest fills 100% of the screen cleanly!
+      return;
+    }
+
+    const displayCount = Math.max(1, collectedLies.length + (hasPendingFly ? 1 : 0));
+    const firstSlot = getCollectedCardLayout(0, displayCount);
+    const trayW = firstSlot.trayW;
+    const trayX = (STAGE_W - trayW) * 0.5;
+
+    ctx.save();
+    // Slim floating warm wooden ribbon at the very bottom edge (only 66px tall, centered & compact!)
+    ctx.fillStyle = 'rgba(94, 58, 32, 0.84)';
+    ctx.strokeStyle = 'rgba(232, 188, 130, 0.78)';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.roundRect(trayX, 748, trayW, 64, 18);
+    ctx.fill();
+    ctx.stroke();
+
+    // Tiny mischievous Sensei Robot emblem at the left tip of the growing ribbon
+    ctx.save();
+    ctx.translate(trayX + 28, 781);
+    ctx.fillStyle = '#e4ebf1';
+    ctx.beginPath();
+    ctx.roundRect(-15, -13, 30, 24, 7);
+    ctx.fill();
+    ctx.fillStyle = '#1f2933';
+    ctx.beginPath();
+    ctx.roundRect(-11, -9, 22, 15, 4);
+    ctx.fill();
+    ctx.strokeStyle = '#ffa94d';
+    ctx.lineWidth = 2;
+    [-5, 5].forEach(ex => {
+      ctx.beginPath();
+      ctx.arc(ex, -2, 2.8, Math.PI * 1.1, Math.PI * 1.9);
+      ctx.stroke();
+    });
+    ctx.restore();
+
+    // Render ONLY the actually collected Lie Signs (no empty frames!)
+    for (let i = 0; i < collectedLies.length; i++) {
+      const slot = getCollectedCardLayout(i, displayCount);
+      const item = collectedLies[i];
+      ctx.save();
+      ctx.translate(slot.x, slot.y);
+      const bScale = 1 + Math.sin(item.bounce * Math.PI) * 0.28;
+      ctx.scale(bScale, bScale);
+
+      ctx.fillStyle = '#fffdf5';
+      ctx.strokeStyle = (i === 4 || i === 9) ? '#fcc419' : '#9c6b43';
+      ctx.lineWidth = (i === 4 || i === 9) ? 3 : 2;
+      ctx.beginPath();
+      ctx.roundRect(-slot.cardW * 0.5, -24, slot.cardW, 48, 8);
+      ctx.fill();
+      ctx.stroke();
+
+      drawDestinationPicture(item.type, 0, 0, Math.min(0.56, slot.cardW / 108));
+      ctx.restore();
+    }
+
+    ctx.restore();
+  }
+
+  function drawFlyingCollectiblesUI() {
+    flyingItems.forEach(it => {
+      if (it.t < 0) return;
+      const u = clamp(it.t, 0, 1);
+      const ease = easeOutBack(Math.min(1, u));
+      const x = lerp(it.startX, it.targetX, u);
+      const y = lerp(it.startY, it.targetY, u) - Math.sin(u * Math.PI) * 130;
+
+      ctx.save();
+      ctx.translate(x, y);
+      if (it.kind === 'nut') {
+        drawSmallNutToken(it.subType, 0, 0, 0.92 * ease);
+      } else {
+        ctx.rotate((1 - u) * 0.45);
+        ctx.fillStyle = '#fffdf5';
+        ctx.strokeStyle = '#fcc419';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.roundRect(-32, -26, 64, 52, 9);
+        ctx.fill();
+        ctx.stroke();
+        drawDestinationPicture(it.subType, 0, 0, 0.58);
+      }
+      ctx.restore();
+    });
+  }
+
+  function drawMinimalTitlePlaque() {
+    if (welcomeBannerAlpha <= 0.01) return;
+    ctx.save();
+    ctx.globalAlpha = welcomeBannerAlpha;
+    ctx.translate(STAGE_W * 0.5, 92 - (1 - welcomeBannerAlpha) * 30);
+    ctx.fillStyle = 'rgba(110, 71, 43, 0.88)';
+    ctx.strokeStyle = '#ffd43b';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.roundRect(-168, -26, 336, 52, 16);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#fff9db';
+    ctx.font = 'bold 24px "Hiragino Maru Gothic ProN", "Rounded Mplus 1c", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('うそを おしえる せんせい', 0, 1);
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // Master Render Loop
+  // =========================================================================
+  function render() {
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, viewW, viewH);
+
+    ctx.save();
+    ctx.translate(stageOffsetX, stageOffsetY);
+    ctx.scale(stageScale, stageScale);
+
+    // --- World Space (Zooms & Pans smoothly into chosen Destination Scene!) ---
+    ctx.save();
+    ctx.translate(STAGE_W * 0.5, STAGE_H * 0.5);
+    ctx.scale(cam.zoom, cam.zoom);
+    ctx.translate(-cam.x, -cam.y);
+
+    drawSkyAndGround();
+    drawTreesByLayer(0);
+    drawTreesByLayer(1);
+
+    drawOutcomeSceneBack();
+
+    drawSignpost(-1);
+    drawSignpost(1);
+    drawSenseiRobot();
+
+    drawDancingAnimals();
+
+    drawProtagonist();
+    drawOutcomeSceneFront();
+
+    drawCreatures();
+    drawTreesByLayer(2);
+    drawWorldParticles();
+
+    ctx.restore();
+
+    // --- Screen Space HUD & Slim Dynamic Bottom Collection Ribbon ---
+    drawDynamicLieCollectionStrip();
+    drawNutBasketUI();
+    drawJourneyVineAndButtons();
+    drawFlyingCollectiblesUI();
+    drawMinimalTitlePlaque();
+
+    if (forkFadeAlpha > 0.01) {
+      ctx.fillStyle = `rgba(255, 253, 240, ${forkFadeAlpha})`;
+      ctx.fillRect(-300, -300, STAGE_W + 600, STAGE_H + 600);
+    }
+
+    ctx.restore();
+  }
+
+  let lastTimestamp = performance.now();
+  function frame(now) {
+    const dt = Math.max(0, Math.min(0.05, (now - lastTimestamp) / 1000));
+    lastTimestamp = now;
+    update(dt);
+    render();
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
