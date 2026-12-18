@@ -1,0 +1,2917 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>&#8203;</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #5a341e;
+    touch-action: none;
+  }
+  canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    touch-action: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+
+  // iPad横画面 (16:10〜4:3、特に1180x820付近) に見やすくフィットする基準解像度
+  const W = 1280;
+  const H = 820;
+  let viewScale = 1;
+  let viewOffsetX = 0;
+  let viewOffsetY = 0;
+  let dpr = 1;
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const sw = window.innerWidth;
+    const sh = window.innerHeight;
+    canvas.width = Math.floor(sw * dpr);
+    canvas.height = Math.floor(sh * dpr);
+    viewScale = Math.min(sw / W, sh / H);
+    viewOffsetX = (sw - W * viewScale) * 0.5;
+    viewOffsetY = (sh - H * viewScale) * 0.5;
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  function toWorld(clientX, clientY) {
+    return {
+      x: (clientX - viewOffsetX) / viewScale,
+      y: (clientY - viewOffsetY) / viewScale
+    };
+  }
+
+  // =========================================================
+  // WebAudio 手続きサウンドエンジン (外部ファイルなし)
+  // =========================================================
+  const Sound = {
+    ctx: null,
+    sizzleGain: null,
+    started: false,
+
+    init() {
+      if (this.started) {
+        if (this.ctx && this.ctx.state === 'suspended') {
+          this.ctx.resume();
+        }
+        return;
+      }
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      this.ctx = new AC();
+      if (this.ctx.state === 'suspended') {
+        this.ctx.resume();
+      }
+      this.started = true;
+      this.setupGentleSizzle();
+      this.playChime([523.25, 659.25], 0.07);
+    },
+
+    setupGentleSizzle() {
+      const c = this.ctx;
+      const len = c.sampleRate * 3;
+      const buf = c.createBuffer(1, len, c.sampleRate);
+      const data = buf.getChannelData(0);
+      let b0 = 0, b1 = 0, b2 = 0;
+      for (let i = 0; i < len; i++) {
+        const white = Math.random() * 2 - 1;
+        b0 = 0.997 * b0 + white * 0.028;
+        b1 = 0.985 * b1 + white * 0.031;
+        b2 = 0.950 * b2 + white * 0.045;
+        const crackle = Math.random() < 0.0035 ? (Math.random() * 0.3) : 0;
+        data[i] = (b0 + b1 + b2 + white * 0.07 + crackle) * 0.45;
+      }
+      const src = c.createBufferSource();
+      src.buffer = buf;
+      src.loop = true;
+
+      const bp = c.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.value = 1700;
+      bp.Q.value = 0.7;
+
+      const lp = c.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.value = 2600;
+
+      const lfo = c.createOscillator();
+      lfo.frequency.value = 1.5;
+      const lfoGain = c.createGain();
+      lfoGain.gain.value = 220;
+      lfo.connect(lfoGain);
+      lfoGain.connect(bp.frequency);
+
+      this.sizzleGain = c.createGain();
+      this.sizzleGain.gain.value = 0.003;
+
+      src.connect(bp);
+      bp.connect(lp);
+      lp.connect(this.sizzleGain);
+      this.sizzleGain.connect(c.destination);
+
+      src.start();
+      lfo.start();
+    },
+
+    updateSizzle(meatCount, heatIntensity) {
+      if (!this.started || !this.sizzleGain) return;
+      const now = this.ctx.currentTime;
+      const target = meatCount > 0
+        ? Math.min(0.022, 0.006 + meatCount * 0.003 + heatIntensity * 0.004)
+        : 0.0012;
+      this.sizzleGain.gain.setTargetAtTime(target, now, 0.25);
+    },
+
+    playPlace() {
+      if (!this.started) return;
+      const c = this.ctx;
+      const t = c.currentTime;
+      const osc = c.createOscillator();
+      const g = c.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(240, t);
+      osc.frequency.exponentialRampToValueAtTime(440, t + 0.09);
+      g.gain.setValueAtTime(0.075, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.11);
+      osc.connect(g);
+      g.connect(c.destination);
+      osc.start(t);
+      osc.stop(t + 0.12);
+      this.playSoftBurst(0.02, 0.11);
+    },
+
+    playFlip(flipCount) {
+      if (!this.started) return;
+      const c = this.ctx;
+      const t = c.currentTime;
+      const base = Math.min(540, 320 + flipCount * 38);
+      const osc = c.createOscillator();
+      const g = c.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(base, t);
+      osc.frequency.exponentialRampToValueAtTime(base * 1.65, t + 0.11);
+      g.gain.setValueAtTime(0.09, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.13);
+      osc.connect(g);
+      g.connect(c.destination);
+      osc.start(t);
+      osc.stop(t + 0.14);
+      this.playSoftBurst(0.026, 0.13);
+    },
+
+    playDip() {
+      if (!this.started) return;
+      const c = this.ctx;
+      const t = c.currentTime;
+      const osc = c.createOscillator();
+      const g = c.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(390, t);
+      osc.frequency.exponentialRampToValueAtTime(790, t + 0.14);
+      g.gain.setValueAtTime(0.085, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.16);
+      osc.connect(g);
+      g.connect(c.destination);
+      osc.start(t);
+      osc.stop(t + 0.17);
+    },
+
+    playSoftBurst(vol, dur) {
+      if (!this.started) return;
+      const c = this.ctx;
+      const t = c.currentTime;
+      const len = Math.floor(c.sampleRate * dur);
+      const buf = c.createBuffer(1, len, c.sampleRate);
+      const d = buf.getChannelData(0);
+      for (let i = 0; i < len; i++) {
+        d[i] = (Math.random() * 2 - 1) * (1 - i / len);
+      }
+      const src = c.createBufferSource();
+      src.buffer = buf;
+      const lp = c.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.value = 2100;
+      const g = c.createGain();
+      g.gain.setValueAtTime(vol, t);
+      g.gain.exponentialRampToValueAtTime(0.0008, t + dur);
+      src.connect(lp);
+      lp.connect(g);
+      g.connect(c.destination);
+      src.start(t);
+    },
+
+    playEvolve(stage) {
+      if (!this.started) return;
+      if (stage === 1) {
+        this.playChime([440, 554.37], 0.07);
+      } else if (stage === 2) {
+        this.playChime([523.25, 659.25, 783.99], 0.085);
+      } else if (stage >= 3) {
+        this.playChime([523.25, 659.25, 783.99, 1046.5], 0.1);
+      }
+    },
+
+    playEat(stage) {
+      if (!this.started) return;
+      const c = this.ctx;
+      const t = c.currentTime;
+      for (let i = 0; i < 2; i++) {
+        const osc = c.createOscillator();
+        const g = c.createGain();
+        osc.type = 'sine';
+        const st = t + i * 0.085;
+        osc.frequency.setValueAtTime(290 + i * 75, st);
+        osc.frequency.exponentialRampToValueAtTime(520 + i * 95, st + 0.07);
+        g.gain.setValueAtTime(0.1, st);
+        g.gain.exponentialRampToValueAtTime(0.001, st + 0.08);
+        osc.connect(g);
+        g.connect(c.destination);
+        osc.start(st);
+        osc.stop(st + 0.085);
+      }
+      if (stage >= 3) {
+        setTimeout(() => this.playChime([587.33, 739.99, 880, 1174.66, 1396.91], 0.11), 100);
+      } else if (stage === 2) {
+        setTimeout(() => this.playChime([523.25, 659.25, 880], 0.09), 100);
+      } else {
+        setTimeout(() => this.playChime([523.25, 659.25], 0.075), 95);
+      }
+    },
+
+    playChopstickWarn() {
+      if (!this.started) return;
+      const c = this.ctx;
+      const t = c.currentTime;
+      const osc = c.createOscillator();
+      const g = c.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(700, t);
+      osc.frequency.exponentialRampToValueAtTime(540, t + 0.08);
+      g.gain.setValueAtTime(0.042, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.09);
+      osc.connect(g);
+      g.connect(c.destination);
+      osc.start(t);
+      osc.stop(t + 0.095);
+    },
+
+    playStolen() {
+      if (!this.started) return;
+      const c = this.ctx;
+      const t = c.currentTime;
+      const notes = [410, 320];
+      notes.forEach((freq, idx) => {
+        const osc = c.createOscillator();
+        const g = c.createGain();
+        osc.type = 'triangle';
+        const st = t + idx * 0.085;
+        osc.frequency.setValueAtTime(freq, st);
+        g.gain.setValueAtTime(0.055, st);
+        g.gain.exponentialRampToValueAtTime(0.001, st + 0.11);
+        osc.connect(g);
+        g.connect(c.destination);
+        osc.start(st);
+        osc.stop(st + 0.12);
+      });
+    },
+
+    playBubble() {
+      if (!this.started) return;
+      const c = this.ctx;
+      const t = c.currentTime;
+      const osc = c.createOscillator();
+      const g = c.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(520, t);
+      osc.frequency.exponentialRampToValueAtTime(980, t + 0.07);
+      g.gain.setValueAtTime(0.048, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.08);
+      osc.connect(g);
+      g.connect(c.destination);
+      osc.start(t);
+      osc.stop(t + 0.085);
+    },
+
+    playChime(freqs, vol) {
+      if (!this.started) return;
+      const c = this.ctx;
+      const t = c.currentTime;
+      freqs.forEach((f, i) => {
+        const osc = c.createOscillator();
+        const g = c.createGain();
+        osc.type = 'triangle';
+        const st = t + i * 0.052;
+        osc.frequency.setValueAtTime(f, st);
+        g.gain.setValueAtTime(vol, st);
+        g.gain.exponentialRampToValueAtTime(0.001, st + 0.27);
+        osc.connect(g);
+        g.connect(c.destination);
+        osc.start(st);
+        osc.stop(st + 0.29);
+      });
+    }
+  };
+
+  // =========================================================
+  // レイアウト定数（網と肉を大きく見やすく・帯を明るくスリム化）
+  // =========================================================
+  // 網を大きく広げ、4個の大きな肉が重ならずくっきり見える配置
+  const GRILL = {
+    x: 640,
+    y: 446,
+    rx: 238,
+    ry: 166,
+    slots: [
+      { x: 534, y: 382 },
+      { x: 746, y: 382 },
+      { x: 534, y: 508 },
+      { x: 746, y: 508 }
+    ]
+  };
+
+  const RAW_PLATE = { x: 188, y: 716, rx: 112, ry: 72 };
+  const MY_PLATE = { x: 575, y: 724, rx: 168, ry: 84 };
+
+  // 欠陥3解消: 右下の星の帯を細くスリムにし、食べるたびに星と大きな肉の絵がぎっしり溜まるごちそうリボン帯に！
+  const REWARD_STRIP = { x: 1020, y: 736, w: 430, h: 66 };
+
+  // タレ・薬味の小鉢 6個（大きな網の左右を囲む配置）
+  const SAUCE_BOWLS = [
+    { id: 0, x: 332, y: 344, r: 41, color: '#843616', rim: '#fff2e2', accent: '#ffe5a8', kind: 'tare', wave: 0 },
+    { id: 1, x: 304, y: 446, r: 41, color: '#f6d645', rim: '#eef8fc', accent: '#fffac2', kind: 'lemon', wave: 0 },
+    { id: 2, x: 334, y: 548, r: 41, color: '#82c962', rim: '#f7f3ea', accent: '#3d8c24', kind: 'negi', wave: 0 },
+    { id: 3, x: 948, y: 344, r: 41, color: '#ffbe36', rim: '#fff3de', accent: '#fff3ad', kind: 'cheese', wave: 0 },
+    { id: 4, x: 976, y: 446, r: 41, color: '#e84d6e', rim: '#fdebf1', accent: '#ffbad0', kind: 'berry', wave: 0 },
+    { id: 5, x: 946, y: 548, r: 41, color: '#52b565', rim: '#edf7ef', accent: '#bdf2b3', kind: 'herb', wave: 0 }
+  ];
+
+  // 同席者 5人 + それぞれの取り皿 5枚
+  const DINERS = [
+    {
+      id: 0, species: 'bear', bodyColor: '#ad7046', earColor: '#7d4c2a', cheek: '#ff9494',
+      x: 130, y: 175, plateX: 205, plateY: 238, homeHandX: 162, homeHandY: 215,
+      stolenPile: [], mood: 'idle', moodTimer: 0, swayOffset: 0.2, lookX: 640, lookY: 446
+    },
+    {
+      id: 1, species: 'rabbit', bodyColor: '#fff6f8', earColor: '#ffb5c8', cheek: '#ff8aa3',
+      x: 365, y: 156, plateX: 418, plateY: 224, homeHandX: 350, homeHandY: 204,
+      stolenPile: [], mood: 'idle', moodTimer: 0, swayOffset: 1.4, lookX: 640, lookY: 446
+    },
+    {
+      id: 2, species: 'panda', bodyColor: '#ffffff', earColor: '#2c2c34', cheek: '#ff96a8',
+      x: 640, y: 150, plateX: 640, plateY: 222, homeHandX: 686, homeHandY: 198,
+      stolenPile: [], mood: 'idle', moodTimer: 0, swayOffset: 2.7, lookX: 640, lookY: 446
+    },
+    {
+      id: 3, species: 'cat', bodyColor: '#f8ba62', earColor: '#db8a34', cheek: '#ff8a80',
+      x: 915, y: 156, plateX: 862, plateY: 224, homeHandX: 930, homeHandY: 204,
+      stolenPile: [], mood: 'idle', moodTimer: 0, swayOffset: 4.0, lookX: 640, lookY: 446
+    },
+    {
+      id: 4, species: 'dog', bodyColor: '#db9c52', earColor: '#8e5928', cheek: '#ff9494',
+      x: 1150, y: 175, plateX: 1075, plateY: 238, homeHandX: 1118, homeHandY: 215,
+      stolenPile: [], mood: 'idle', moodTimer: 0, swayOffset: 5.2, lookX: 640, lookY: 446
+    }
+  ];
+
+  // テーブルの飲み物 4個
+  const DRINKS = [
+    { x: 76, y: 318, r: 33, color: '#38d979', topColor: '#92f7b8', type: 'melon', bubbles: [], foamPulse: 0 },
+    { x: 1204, y: 318, r: 33, color: '#ff9e2c', topColor: '#ffd288', type: 'orange', bubbles: [], foamPulse: 0 },
+    { x: 88, y: 535, r: 31, color: '#a86028', topColor: '#d99658', type: 'tea', bubbles: [], foamPulse: 0 },
+    { x: 1192, y: 535, r: 32, color: '#8f4be8', topColor: '#cfa6ff', type: 'grape', bubbles: [], foamPulse: 0 }
+  ];
+  DRINKS.forEach((d, idx) => {
+    for (let i = 0; i < 8; i++) {
+      d.bubbles.push({
+        ox: (Math.random() - 0.5) * 30,
+        oy: (Math.random() - 0.5) * 26,
+        r: 2 + Math.random() * 3,
+        phase: Math.random() * Math.PI * 2 + idx
+      });
+    }
+  });
+
+  // テーブルの野菜皿・ごはん・薬味皿 5皿 (飲み物4 + 同席者皿5 + 生肉皿1 + 自分の皿1 + 5皿 = 計16個)
+  const TABLE_DISHES = [
+    { type: 'veggieA', x: 204, y: 356, rx: 54, ry: 38 },
+    { type: 'veggieB', x: 1076, y: 356, rx: 54, ry: 38 },
+    { type: 'lettuce', x: 194, y: 514, rx: 52, ry: 40 },
+    { type: 'rice', x: 1086, y: 532, r: 42 },
+    { type: 'lemonPlate', x: 368, y: 658, r: 33 }
+  ];
+
+  // 欠陥1解消: 明るく見やすい上部図鑑コレクション帯（8枠すべて大きめ間隔・最初からカラー見本が淡く見え、食べると大きく鮮やかに点灯）
+  const COLLECTION_SLOTS = Array.from({ length: 8 }, (_, i) => ({
+    index: i,
+    x: 234 + i * 116,
+    y: 52,
+    count: 0,
+    popAnim: 0
+  }));
+
+  // =========================================================
+  // ゲーム状態管理
+  // =========================================================
+  let globalTime = 0;
+  let meatIdSeq = 1;
+  const meats = [];               // 網の上の肉（最大4個・常時4個まで活発に並ぶ）
+  const chopsticks = [];          // アクティブな箸（最大4組）
+  const smokeParticles = [];      // 薄い香ばしい煙の粒（常時15粒以上・肉の絵を隠さないよう薄く外周へ昇る）
+  const fxParticles = [];         // キラキラ・ハート・星・焼き目火花エフェクト
+  const umamiMotes = [];          // 網に残る旨みの黄金粒
+  const myEatenPile = [];         // 自分の皿に溜まる大きな食べた肉の山
+  const rewardTokens = [];        // 右下の細い帯に食べるたび溜まっていく「大きな肉＋星」トークン
+
+  let umamiLevel = 0;
+  let rawStockVisuals = [
+    { ox: -36, oy: -10, scale: 1 },
+    { ox: 26, oy: -14, scale: 1 },
+    { ox: -8, oy: 18, scale: 1 },
+    { ox: 42, oy: 16, scale: 1 }
+  ];
+  let autoReplenishTimer = 0;
+  let chopstickSpawnCooldown = 1.0;
+
+  const drag = {
+    active: false,
+    pointerId: null,
+    meat: null,
+    fromRawStock: false,
+    startX: 0,
+    startY: 0,
+    x: 0,
+    y: 0,
+    movedDist: 0,
+    startTime: 0
+  };
+
+  // =========================================================
+  // 肉の生成・進化計算
+  // =========================================================
+  function createMeat(slotIndex, x, y, initialProgress = 0) {
+    const st = getStageFromProgress(initialProgress);
+    return {
+      id: meatIdSeq++,
+      slotIndex,
+      x,
+      y,
+      homeX: GRILL.slots[slotIndex].x,
+      homeY: GRILL.slots[slotIndex].y,
+      progress: initialProgress, // 0..0.85: 生, 0.85..1.85: 焼け, 1.85..2.85: きらめく進化, >=2.85: 伝説の虹色進化
+      stage: st,
+      flips: 0,
+      flipAnim: 0,
+      flipBoostTimer: 0,
+      searFlash: 0,
+      sauces: [],
+      primarySauce: -1,
+      bounce: 1.32,
+      sparkleTimer: 0,
+      smokeTimer: Math.random() * 0.4,
+      beingDragged: false,
+      capturedByChopstick: null
+    };
+  }
+
+  function getFreeGrillSlot(preferX, preferY) {
+    const used = new Set();
+    for (const m of meats) {
+      if (m.slotIndex >= 0) used.add(m.slotIndex);
+    }
+    let bestSlot = -1;
+    let bestDist = Infinity;
+    for (let i = 0; i < 4; i++) {
+      if (!used.has(i)) {
+        const dx = GRILL.slots[i].x - preferX;
+        const dy = GRILL.slots[i].y - preferY;
+        const d = dx * dx + dy * dy;
+        if (d < bestDist) {
+          bestDist = d;
+          bestSlot = i;
+        }
+      }
+    }
+    return bestSlot;
+  }
+
+  function getStageFromProgress(p) {
+    if (p >= 2.85) return 3;
+    if (p >= 1.85) return 2;
+    if (p >= 0.85) return 1;
+    return 0;
+  }
+
+  function getCollectionType(meat) {
+    const st = meat.stage;
+    const s = meat.primarySauce;
+    const multiSauce = new Set(meat.sauces).size >= 2;
+    if (st === 0) return 0;
+    if (st === 1) return s >= 0 ? 2 : 1;
+    if (st === 2) {
+      return (s === 1 || s === 2 || s === 3) ? 4 : 3;
+    }
+    if (multiSauce || s === 2 || s === 5) return 7;
+    if (s === 1 || s === 3) return 6;
+    return 5;
+  }
+
+  // 欠陥2解消: 開始時から網の上に4個すべて異なる育ち具合で並べ、進化の違いと4個同時育成がすぐ体験できるようにする
+  function initStartingMeats() {
+    const initProg = [0.05, 0.52, 0.98, 1.55];
+    for (let i = 0; i < 4; i++) {
+      const m = createMeat(i, GRILL.slots[i].x, GRILL.slots[i].y, initProg[i]);
+      if (i >= 2) m.flips = i - 1;
+      if (i === 3) {
+        m.sauces.push(0);
+        m.primarySauce = 0;
+      }
+      meats.push(m);
+    }
+
+    // 初期の薄い煙粒を22粒生成（常時15粒以上を満たしつつ肉を隠さない）
+    for (let i = 0; i < 22; i++) {
+      const ang = Math.random() * Math.PI * 2;
+      spawnSmoke(
+        GRILL.x + Math.cos(ang) * GRILL.rx * 0.82,
+        GRILL.y + Math.sin(ang) * GRILL.ry * 0.72,
+        0,
+        Math.random()
+      );
+    }
+  }
+
+  // =========================================================
+  // パーティクル・エフェクト生成
+  // =========================================================
+  function spawnSmoke(x, y, intensity = 0, initialProgress = 0) {
+    const life = 1.9 + Math.random() * 1.2;
+    // 肉の真上を覆わず、少し外側・上側からふんわり薄く立ち昇らせる
+    const sideOffset = (Math.random() < 0.5 ? -1 : 1) * (16 + Math.random() * 24);
+    smokeParticles.push({
+      x: x + sideOffset,
+      y: y - 16 + (Math.random() - 0.5) * 12,
+      vx: sideOffset * 0.45 + (Math.random() - 0.5) * 12,
+      vy: -28 - Math.random() * 22 - intensity * 7,
+      r: 8 + Math.random() * 9 + intensity * 2.5,
+      age: initialProgress * life,
+      life,
+      tint: intensity >= 2 ? 'gold' : (intensity === 1 ? 'roast' : 'soft')
+    });
+  }
+
+  function spawnBurst(x, y, count, kind, colorOverride) {
+    for (let i = 0; i < count; i++) {
+      const ang = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.4;
+      const spd = 50 + Math.random() * 120;
+      fxParticles.push({
+        kind,
+        x,
+        y,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 26,
+        r: 5 + Math.random() * 6,
+        color: colorOverride || `hsl(${Math.floor(Math.random() * 360)}, 92%, 65%)`,
+        age: 0,
+        life: 0.52 + Math.random() * 0.34
+      });
+    }
+  }
+
+  // 欠陥3解消: 食べるたびに右下の細い帯へ「大きな肉の絵＋星」が飛んで大きく溜まる！
+  function spawnRewardToken(fromX, fromY, cType, stage, flips) {
+    const idx = rewardTokens.length;
+    const maxVisible = 9;
+    const slotPos = idx < maxVisible ? idx : (idx % maxVisible);
+    const leftStart = REWARD_STRIP.x - REWARD_STRIP.w * 0.5 + 34;
+    const stepX = 45;
+    const targetX = leftStart + slotPos * stepX;
+    const targetY = REWARD_STRIP.y + (idx >= maxVisible ? -3 : 1);
+
+    // 伝説（段階3）は特大キラ星3個分、きらめき（段階2）は星2個、焼け（段階1）は星1個が肉と一緒に付く
+    const starCount = stage >= 3 ? 3 : (stage === 2 ? 2 : (stage === 1 ? 1 : 0));
+
+    const token = {
+      x: fromX,
+      y: fromY,
+      tx: targetX,
+      ty: targetY,
+      t: 0,
+      cType,
+      stage,
+      flips,
+      starCount,
+      hueOffset: idx * 42
+    };
+
+    if (idx < maxVisible * 2) {
+      rewardTokens.push(token);
+    } else {
+      // 18個を超えたら古い枠を上書きして常に新しい大きな絵と星が並ぶ
+      rewardTokens[maxVisible + (idx % maxVisible)] = token;
+    }
+  }
+
+  function addUmamiMote(fromX, fromY) {
+    if (umamiMotes.length < 28) {
+      const ang = Math.random() * Math.PI * 2;
+      const rad = 0.22 + Math.random() * 0.68;
+      umamiMotes.push({
+        x: fromX,
+        y: fromY,
+        tx: GRILL.x + Math.cos(ang) * GRILL.rx * rad,
+        ty: GRILL.y + Math.sin(ang) * GRILL.ry * rad,
+        phase: Math.random() * Math.PI * 2
+      });
+    }
+  }
+
+  // =========================================================
+  // 肉のアクション（ひっくり返すほど焼き目が増えて成長加速！）
+  // =========================================================
+  function flipMeat(meat) {
+    meat.flips++;
+    meat.flipAnim = 1.0;
+    meat.searFlash = 1.0;
+    // ひっくり返すほどブースト時間が伸び、恒久的な焼き目加速も積み重なる！
+    meat.flipBoostTimer = Math.min(5.0, 2.8 + meat.flips * 0.45);
+    const flipGain = 0.21 + Math.min(0.16, meat.flips * 0.035) + Math.min(0.10, umamiLevel * 0.008);
+    meat.progress += flipGain;
+    meat.bounce = 1.32;
+
+    Sound.playFlip(meat.flips);
+
+    // 焼き目が付いた瞬間のジュワッ！という黄金スパークとハート
+    spawnBurst(meat.x, meat.y - 6, 5 + Math.min(6, meat.flips * 2), 'searSpark', '#ffb833');
+    spawnBurst(meat.x, meat.y - 16, 4, 'heart', '#ff7597');
+    spawnSmoke(meat.x, meat.y, Math.max(1, meat.stage));
+
+    checkStageUp(meat);
+  }
+
+  function dipMeatInBowl(meat, bowl) {
+    if (meat.sauces[meat.sauces.length - 1] === bowl.id && bowl.wave > 0.4) return;
+    meat.sauces.push(bowl.id);
+    meat.primarySauce = bowl.id;
+    meat.flipBoostTimer = Math.max(meat.flipBoostTimer, 3.6);
+    meat.progress += 0.18;
+    meat.bounce = 1.34;
+    bowl.wave = 1.0;
+    Sound.playDip();
+    spawnBurst(bowl.x, bowl.y, 8, 'drop', bowl.accent);
+    checkStageUp(meat);
+  }
+
+  function checkStageUp(meat) {
+    const nextStage = getStageFromProgress(meat.progress);
+    if (nextStage > meat.stage) {
+      meat.stage = nextStage;
+      meat.bounce = 1.45;
+      Sound.playEvolve(nextStage);
+      if (nextStage === 1) {
+        spawnBurst(meat.x, meat.y, 8, 'sparkle', '#ffb347');
+      } else if (nextStage === 2) {
+        spawnBurst(meat.x, meat.y, 14, 'sparkle', '#ffe066');
+      } else if (nextStage === 3) {
+        spawnBurst(meat.x, meat.y, 24, 'rainbow');
+      }
+    }
+  }
+
+  function eatMeatByPlayer(meat) {
+    // 狙っていた箸は悔しがりながら引っ込む
+    for (let i = chopsticks.length - 1; i >= 0; i--) {
+      if (chopsticks[i].targetMeat === meat || chopsticks[i].carryingMeat === meat) {
+        const d = chopsticks[i].diner;
+        d.mood = 'shock';
+        d.moodTimer = 1.3;
+        chopsticks[i].carryingMeat = null;
+        chopsticks[i].targetMeat = null;
+        chopsticks[i].state = 'retract';
+      }
+    }
+
+    const cType = getCollectionType(meat);
+    const stage = meat.stage;
+    const sauce = meat.primarySauce;
+
+    // 1) 上部の明るい図鑑コレクション帯にカウント追加＆ポップ演出
+    const slot = COLLECTION_SLOTS[cType];
+    slot.count++;
+    slot.popAnim = 1.0;
+
+    // 2) 自分の皿のごちそう山に大きな肉の絵が積み上がる
+    const idx = myEatenPile.length;
+    const spreadX = ((idx * 43) % 176) - 88 + (Math.random() - 0.5) * 14;
+    const layerY = -8 - Math.min(46, Math.floor(idx / 5) * 9) + ((idx % 3) - 1) * 6;
+    myEatenPile.push({
+      ox: spreadX,
+      oy: layerY,
+      stage,
+      cType,
+      sauce,
+      flips: meat.flips,
+      rot: (Math.random() - 0.5) * 0.36,
+      pop: 1.0
+    });
+
+    // 3) 右下の細い帯にも、食べるたび大きな肉の絵と星が飛んで溜まる！
+    spawnRewardToken(MY_PLATE.x, MY_PLATE.y - 18, cType, stage, meat.flips);
+
+    if (stage >= 3) {
+      spawnBurst(MY_PLATE.x, MY_PLATE.y - 24, 24, 'rainbow');
+    } else {
+      spawnBurst(MY_PLATE.x, MY_PLATE.y - 18, 10 + stage * 4, 'heart', '#ff7597');
+    }
+
+    // 4) 網に旨みが残り、次の肉の育ちが速くなる
+    umamiLevel += 1 + stage * 0.65;
+    addUmamiMote(MY_PLATE.x, MY_PLATE.y - 24);
+    if (stage >= 2) addUmamiMote(MY_PLATE.x + 24, MY_PLATE.y - 24);
+
+    Sound.playEat(stage);
+
+    const mIdx = meats.indexOf(meat);
+    if (mIdx >= 0) meats.splice(mIdx, 1);
+  }
+
+  // =========================================================
+  // 同席者の箸ロジック（育つほど実際に網へじわじわ伸びて迫る脅威！）
+  // =========================================================
+  function trySpawnChopsticks(dt) {
+    chopstickSpawnCooldown -= dt;
+    if (chopstickSpawnCooldown > 0) return;
+    if (chopsticks.length >= 4) return;
+    if (meats.length === 0) {
+      chopstickSpawnCooldown = 0.5;
+      return;
+    }
+
+    const candidates = meats.filter(m => !m.beingDragged && !m.capturedByChopstick);
+    if (candidates.length === 0) {
+      chopstickSpawnCooldown = 0.35;
+      return;
+    }
+
+    // 育っている肉ほど強烈に狙われる重み付け
+    let totalWeight = 0;
+    const weights = candidates.map(m => {
+      const progressFactor = Math.max(0.15, m.progress);
+      const stageWeight = m.stage === 0 ? 0.35 : (m.stage === 1 ? 2.2 : (m.stage === 2 ? 5.5 : 11.0));
+      const w = stageWeight * (0.8 + progressFactor * 0.5);
+      totalWeight += w;
+      return w;
+    });
+
+    const maxStage = Math.max(...candidates.map(m => m.stage));
+    // まだ全部生肉の序盤でもときどき様子見で箸が伸びてくる
+    if (maxStage === 0 && Math.random() < 0.45) {
+      chopstickSpawnCooldown = 0.85;
+      return;
+    }
+
+    let pick = Math.random() * totalWeight;
+    let targetMeat = candidates[0];
+    for (let i = 0; i < candidates.length; i++) {
+      pick -= weights[i];
+      if (pick <= 0) {
+        targetMeat = candidates[i];
+        break;
+      }
+    }
+
+    const busyDiners = new Set(chopsticks.map(c => c.diner.id));
+    const freeDiners = DINERS.filter(d => !busyDiners.has(d.id));
+    if (freeDiners.length === 0) return;
+
+    freeDiners.sort((a, b) => {
+      const da = Math.hypot(a.x - targetMeat.x, a.y - targetMeat.y) + Math.random() * 230;
+      const db = Math.hypot(b.x - targetMeat.x, b.y - targetMeat.y) + Math.random() * 230;
+      return da - db;
+    });
+    const diner = freeDiners[0];
+
+    const st = targetMeat.stage;
+    // 段階が上がるほどにじり寄りが速く、網の肉のすぐ近くまで箸先が伸びてくる！
+    const stalkDuration = [1.35, 0.98, 0.68, 0.42][st];
+    const reachSpeed = [220, 330, 470, 640][st];
+
+    diner.mood = 'aim';
+    diner.moodTimer = 3.0;
+
+    chopsticks.push({
+      diner,
+      targetMeat,
+      x: diner.homeHandX,
+      y: diner.homeHandY,
+      state: 'stalk',        // 'stalk'(網の上へ実際に伸びて迫る) -> 'reach'(一気に掴みに行く) -> 'carry' -> 'retract'
+      timer: stalkDuration,
+      maxTimer: stalkDuration,
+      reachSpeed,
+      pinch: 1.0,
+      carryingMeat: null
+    });
+
+    Sound.playChopstickWarn();
+
+    // 肉が育つほど次々と複数の箸（最大4組同時）が網へ伸びてくる！
+    chopstickSpawnCooldown = [1.85, 1.15, 0.68, 0.38][maxStage] * (0.78 + Math.random() * 0.38);
+  }
+
+  function updateChopsticks(dt) {
+    for (let i = chopsticks.length - 1; i >= 0; i--) {
+      const ch = chopsticks[i];
+      const d = ch.diner;
+
+      if (ch.state === 'stalk') {
+        if (!ch.targetMeat || !meats.includes(ch.targetMeat) || ch.targetMeat.beingDragged || ch.targetMeat.capturedByChopstick) {
+          ch.state = 'retract';
+          d.mood = 'shock';
+          d.moodTimer = 0.9;
+          continue;
+        }
+        // ターゲット肉が途中で進化したらにじり寄りも加速
+        const st = ch.targetMeat.stage;
+        ch.timer -= dt * (1 + st * 0.18);
+
+        // 足りない層の追加: 手元で待つのではなく、実際に網の上・肉のすぐ手前(距離40〜75px)までグングン箸が伸びて迫る！
+        const progress = Math.min(1, 1 - Math.max(0, ch.timer) / ch.maxTimer);
+        const dirX = ch.targetMeat.x - d.homeHandX;
+        const dirY = ch.targetMeat.y - d.homeHandY;
+        const fullDist = Math.hypot(dirX, dirY) || 1;
+        // 段階が高いほど肉の真上近く(78%地点)までにじり寄りながらカチカチ箸を開閉する
+        const creepRatio = 0.35 + progress * (0.32 + st * 0.05);
+        const wobble = Math.sin(globalTime * (18 + st * 6) + d.id) * 7;
+        const perpX = -dirY / fullDist;
+        const perpY = dirX / fullDist;
+
+        ch.x = d.homeHandX + dirX * creepRatio + perpX * wobble;
+        ch.y = d.homeHandY + dirY * creepRatio + perpY * wobble;
+        // カチカチと箸先を開閉して狙う動き
+        ch.pinch = 0.35 + 0.65 * Math.abs(Math.sin(globalTime * (10 + st * 4)));
+
+        if (ch.timer <= 0) {
+          ch.state = 'reach';
+        }
+      } else if (ch.state === 'reach') {
+        if (!ch.targetMeat || !meats.includes(ch.targetMeat) || ch.targetMeat.beingDragged || ch.targetMeat.capturedByChopstick) {
+          ch.state = 'retract';
+          d.mood = 'shock';
+          d.moodTimer = 1.0;
+          continue;
+        }
+        const tx = ch.targetMeat.x;
+        const ty = ch.targetMeat.y;
+        const dx = tx - ch.x;
+        const dy = ty - ch.y;
+        const dist = Math.hypot(dx, dy);
+        const spd = Math.max(ch.reachSpeed, [220, 330, 470, 640][ch.targetMeat.stage]);
+
+        if (dist <= spd * dt + 14) {
+          ch.x = tx;
+          ch.y = ty;
+          ch.pinch = 0.06;
+          ch.carryingMeat = ch.targetMeat;
+          ch.targetMeat.capturedByChopstick = ch;
+          ch.state = 'carry';
+          Sound.playChopstickWarn();
+        } else {
+          ch.x += (dx / dist) * spd * dt;
+          ch.y += (dy / dist) * spd * dt;
+          ch.pinch = Math.min(1, dist / 95);
+        }
+      } else if (ch.state === 'carry') {
+        const m = ch.carryingMeat;
+        if (!m || m.beingDragged || !meats.includes(m)) {
+          ch.carryingMeat = null;
+          ch.state = 'retract';
+          d.mood = 'shock';
+          d.moodTimer = 1.1;
+          continue;
+        }
+        const tx = d.plateX;
+        const ty = d.plateY - 8;
+        const dx = tx - ch.x;
+        const dy = ty - ch.y;
+        const dist = Math.hypot(dx, dy);
+        const carrySpd = 285 + m.stage * 55;
+
+        if (dist <= carrySpd * dt + 10) {
+          const pIdx = d.stolenPile.length;
+          d.stolenPile.push({
+            ox: ((pIdx * 25) % 48) - 24,
+            oy: -4 - Math.min(30, Math.floor(pIdx / 3) * 7),
+            stage: m.stage,
+            cType: getCollectionType(m),
+            flips: m.flips
+          });
+          const mIdx = meats.indexOf(m);
+          if (mIdx >= 0) meats.splice(mIdx, 1);
+
+          d.mood = 'happy';
+          d.moodTimer = 1.8;
+          Sound.playStolen();
+          spawnBurst(d.plateX, d.plateY - 12, 6, 'sparkle', '#ffd27d');
+
+          ch.carryingMeat = null;
+          ch.state = 'retract';
+        } else {
+          ch.x += (dx / dist) * carrySpd * dt;
+          ch.y += (dy / dist) * carrySpd * dt;
+          m.x = ch.x;
+          m.y = ch.y + 6;
+        }
+      } else if (ch.state === 'retract') {
+        const dx = d.homeHandX - ch.x;
+        const dy = d.homeHandY - ch.y;
+        const dist = Math.hypot(dx, dy);
+        const spd = 480;
+        ch.pinch = 0.65;
+        if (dist <= spd * dt + 8) {
+          chopsticks.splice(i, 1);
+        } else {
+          ch.x += (dx / dist) * spd * dt;
+          ch.y += (dy / dist) * spd * dt;
+        }
+      }
+    }
+  }
+
+  // =========================================================
+  // タッチ＆ポインター入力（タップとドラッグだけ）
+  // =========================================================
+  function isInsideEllipse(px, py, cx, cy, rx, ry, pad = 0) {
+    const nx = (px - cx) / (rx + pad);
+    const ny = (py - cy) / (ry + pad);
+    return nx * nx + ny * ny <= 1;
+  }
+
+  function onPointerDown(e) {
+    e.preventDefault();
+    Sound.init();
+    if (drag.active) return;
+
+    const pt = toWorld(e.clientX, e.clientY);
+
+    // 1) 網の上（または箸に運ばれ中の）大きな肉をタッチ判定
+    let pickedMeat = null;
+    let bestDist = 78;
+    for (let i = meats.length - 1; i >= 0; i--) {
+      const m = meats[i];
+      const hitR = 66 + m.stage * 10;
+      const d = Math.hypot(pt.x - m.x, pt.y - m.y);
+      if (d < Math.min(bestDist, hitR)) {
+        bestDist = d;
+        pickedMeat = m;
+      }
+    }
+
+    if (pickedMeat) {
+      if (pickedMeat.capturedByChopstick) {
+        const ch = pickedMeat.capturedByChopstick;
+        ch.carryingMeat = null;
+        ch.state = 'retract';
+        ch.diner.mood = 'shock';
+        ch.diner.moodTimer = 1.2;
+        pickedMeat.capturedByChopstick = null;
+      }
+      drag.active = true;
+      drag.pointerId = e.pointerId;
+      drag.meat = pickedMeat;
+      drag.fromRawStock = false;
+      drag.startX = pt.x;
+      drag.startY = pt.y;
+      drag.x = pt.x;
+      drag.y = pt.y;
+      drag.movedDist = 0;
+      drag.startTime = performance.now();
+      pickedMeat.beingDragged = true;
+      pickedMeat.bounce = 1.22;
+      return;
+    }
+
+    // 2) 伸びてきている箸そのものをタップしても撃退できる気持ちいい防衛反応！
+    for (const ch of chopsticks) {
+      if (ch.state !== 'retract' && Math.hypot(pt.x - ch.x, pt.y - ch.y) < 52) {
+        if (ch.carryingMeat) {
+          ch.carryingMeat.capturedByChopstick = null;
+          ch.carryingMeat = null;
+        }
+        ch.targetMeat = null;
+        ch.state = 'retract';
+        ch.diner.mood = 'shock';
+        ch.diner.moodTimer = 1.1;
+        Sound.playFlip(2);
+        spawnBurst(ch.x, ch.y, 6, 'sparkle', '#ffe066');
+        return;
+      }
+    }
+
+    // 3) 生肉ストック大皿をタッチ（最大4個まで置ける）
+    if (isInsideEllipse(pt.x, pt.y, RAW_PLATE.x, RAW_PLATE.y, RAW_PLATE.rx, RAW_PLATE.ry, 22)) {
+      if (meats.length < 4) {
+        const slotIdx = getFreeGrillSlot(GRILL.x, GRILL.y);
+        if (slotIdx >= 0) {
+          const newMeat = createMeat(slotIdx, pt.x, pt.y, 0);
+          newMeat.beingDragged = true;
+          meats.push(newMeat);
+
+          rawStockVisuals.forEach(v => { v.scale = 1.24; });
+          Sound.playPlace();
+
+          drag.active = true;
+          drag.pointerId = e.pointerId;
+          drag.meat = newMeat;
+          drag.fromRawStock = true;
+          drag.startX = pt.x;
+          drag.startY = pt.y;
+          drag.x = pt.x;
+          drag.y = pt.y;
+          drag.movedDist = 0;
+          drag.startTime = performance.now();
+          return;
+        }
+      } else {
+        meats.forEach(m => { m.bounce = 1.2; });
+      }
+    }
+
+    // 4) 網の空いているスロットを直接タップしても生肉をすぐ置ける快適操作！
+    if (meats.length < 4 && isInsideEllipse(pt.x, pt.y, GRILL.x, GRILL.y, GRILL.rx, GRILL.ry, 10)) {
+      const slotIdx = getFreeGrillSlot(pt.x, pt.y);
+      if (slotIdx >= 0) {
+        const nm = createMeat(slotIdx, GRILL.slots[slotIdx].x, GRILL.slots[slotIdx].y, 0);
+        meats.push(nm);
+        rawStockVisuals.forEach(v => { v.scale = 1.2; });
+        Sound.playPlace();
+        spawnSmoke(nm.x, nm.y, 0);
+        return;
+      }
+    }
+
+    // 5) 飲み物タップで泡シュワシュワ
+    for (const d of DRINKS) {
+      if (Math.hypot(pt.x - d.x, pt.y - d.y) < d.r + 14) {
+        d.foamPulse = 1.0;
+        Sound.playBubble();
+        spawnBurst(d.x, d.y - 10, 6, 'drop', d.topColor);
+        return;
+      }
+    }
+
+    // 6) タレ小鉢タップで波紋
+    for (const b of SAUCE_BOWLS) {
+      if (Math.hypot(pt.x - b.x, pt.y - b.y) < b.r + 10) {
+        b.wave = 1.0;
+        Sound.playDip();
+        return;
+      }
+    }
+  }
+
+  function onPointerMove(e) {
+    if (!drag.active || e.pointerId !== drag.pointerId) return;
+    e.preventDefault();
+    const pt = toWorld(e.clientX, e.clientY);
+    const step = Math.hypot(pt.x - drag.x, pt.y - drag.y);
+    drag.movedDist += step;
+    drag.x = pt.x;
+    drag.y = pt.y;
+
+    const m = drag.meat;
+    if (!m) return;
+    m.x = pt.x;
+    m.y = pt.y;
+
+    for (const bowl of SAUCE_BOWLS) {
+      if (Math.hypot(m.x - bowl.x, m.y - bowl.y) < bowl.r + 20) {
+        dipMeatInBowl(m, bowl);
+      }
+    }
+  }
+
+  function onPointerUp(e) {
+    if (!drag.active || e.pointerId !== drag.pointerId) return;
+    e.preventDefault();
+
+    const m = drag.meat;
+    drag.active = false;
+    drag.pointerId = null;
+    drag.meat = null;
+    if (!m) return;
+
+    m.beingDragged = false;
+    const elapsed = performance.now() - drag.startTime;
+
+    if (drag.fromRawStock && drag.movedDist < 30 && elapsed < 450) {
+      m.x = m.homeX;
+      m.y = m.homeY;
+      m.bounce = 1.38;
+      Sound.playPlace();
+      spawnSmoke(m.x, m.y, 0);
+      return;
+    }
+
+    // 自分の皿の上（または右下の報酬帯の上）で離したら食べる！
+    const overMyPlate = isInsideEllipse(m.x, m.y, MY_PLATE.x, MY_PLATE.y, MY_PLATE.rx, MY_PLATE.ry, 36);
+    const overRewardStrip = Math.abs(m.x - REWARD_STRIP.x) < REWARD_STRIP.w * 0.5 + 20 && Math.abs(m.y - REWARD_STRIP.y) < REWARD_STRIP.h * 0.5 + 28;
+    if (!drag.fromRawStock && (overMyPlate || overRewardStrip)) {
+      eatMeatByPlayer(m);
+      return;
+    }
+
+    if (drag.fromRawStock && (overMyPlate || overRewardStrip)) {
+      m.x = m.homeX;
+      m.y = m.homeY;
+      m.bounce = 1.3;
+      return;
+    }
+
+    // タレ小鉢の上で離したらタレを付けて網へ戻る
+    for (const bowl of SAUCE_BOWLS) {
+      if (Math.hypot(m.x - bowl.x, m.y - bowl.y) < bowl.r + 22) {
+        dipMeatInBowl(m, bowl);
+        m.x = m.homeX;
+        m.y = m.homeY;
+        return;
+      }
+    }
+
+    // 網の上でタップ → ひっくり返して焼き目を付ける！
+    if (!drag.fromRawStock && drag.movedDist < 34) {
+      m.x = m.homeX;
+      m.y = m.homeY;
+      flipMeat(m);
+      return;
+    }
+
+    // 網の上でドラッグして場所を動かしたときもひっくり返る！
+    if (isInsideEllipse(m.x, m.y, GRILL.x, GRILL.y, GRILL.rx, GRILL.ry, 48)) {
+      const freeSlot = getFreeGrillSlot(m.x, m.y);
+      if (freeSlot >= 0 && Math.hypot(GRILL.slots[freeSlot].x - m.x, GRILL.slots[freeSlot].y - m.y) < 110) {
+        m.slotIndex = freeSlot;
+        m.homeX = GRILL.slots[freeSlot].x;
+        m.homeY = GRILL.slots[freeSlot].y;
+      }
+      const dx = m.x - GRILL.x;
+      const dy = m.y - GRILL.y;
+      const norm = Math.hypot(dx / (GRILL.rx - 56), dy / (GRILL.ry - 42));
+      if (norm > 1) {
+        m.homeX = GRILL.x + dx / norm;
+        m.homeY = GRILL.y + dy / norm;
+      } else {
+        m.homeX = m.x;
+        m.homeY = m.y;
+      }
+      m.x = m.homeX;
+      m.y = m.homeY;
+
+      if (!drag.fromRawStock) {
+        flipMeat(m);
+      } else {
+        m.bounce = 1.32;
+        Sound.playPlace();
+        spawnSmoke(m.x, m.y, 0);
+      }
+    } else {
+      m.x = m.homeX;
+      m.y = m.homeY;
+      m.bounce = 1.25;
+    }
+  }
+
+  canvas.addEventListener('pointerdown', onPointerDown, { passive: false });
+  canvas.addEventListener('pointermove', onPointerMove, { passive: false });
+  canvas.addEventListener('pointerup', onPointerUp, { passive: false });
+  canvas.addEventListener('pointercancel', onPointerUp, { passive: false });
+
+  window.addEventListener('gesturestart', e => e.preventDefault(), { passive: false });
+  window.addEventListener('touchmove', e => e.preventDefault(), { passive: false });
+
+  // =========================================================
+  // メイン更新ループ（放置でも網に最大4個まで肉が補充され賑やかに動く）
+  // =========================================================
+  function update(dt) {
+    globalTime += dt;
+
+    // 網の上の肉が減ったら順番に補充し、最大4個の賑やかな焼肉網を維持できる（自分で先に置くこともいつでも可能）
+    if (meats.length < 4 && !drag.active) {
+      autoReplenishTimer += dt;
+      const delay = meats.length === 0 ? 1.3 : (meats.length === 1 ? 2.4 : 4.2);
+      if (autoReplenishTimer >= delay) {
+        autoReplenishTimer = 0;
+        const slotIdx = getFreeGrillSlot(GRILL.x, GRILL.y);
+        if (slotIdx >= 0) {
+          const nm = createMeat(slotIdx, GRILL.slots[slotIdx].x, GRILL.slots[slotIdx].y, 0);
+          meats.push(nm);
+          Sound.playPlace();
+          spawnSmoke(nm.x, nm.y, 0);
+        }
+      }
+    } else {
+      autoReplenishTimer = 0;
+    }
+
+    const umamiBonus = 1 + Math.min(1.2, umamiLevel * 0.065);
+
+    let totalHeat = 0;
+    for (const m of meats) {
+      if (m.bounce > 1) m.bounce = Math.max(1, m.bounce - dt * 2.4);
+      if (m.flipAnim > 0) m.flipAnim = Math.max(0, m.flipAnim - dt * 3.4);
+      if (m.searFlash > 0) m.searFlash = Math.max(0, m.searFlash - dt * 2.4);
+      if (m.flipBoostTimer > 0) m.flipBoostTimer = Math.max(0, m.flipBoostTimer - dt);
+
+      if (!m.beingDragged && !m.capturedByChopstick) {
+        // 足りない層の追加: ひっくり返して付けた焼き目の数(m.flips)そのものが恒久的な成長速度アップになり、直後のジュワッ加速も重なる！
+        const searPermanentMult = 1 + Math.min(1.25, m.flips * 0.25);
+        const activeFlipMult = m.flipBoostTimer > 0 ? 1.65 : 1.0;
+        const sauceMult = 1 + Math.min(0.65, m.sauces.length * 0.24);
+        const baseRate = 0.14;
+        m.progress += dt * baseRate * searPermanentMult * activeFlipMult * sauceMult * umamiBonus;
+        checkStageUp(m);
+
+        m.x += (m.homeX - m.x) * Math.min(1, dt * 12);
+        m.y += (m.homeY - m.y) * Math.min(1, dt * 12);
+      }
+
+      totalHeat += (m.stage + 1) * 0.35;
+
+      // 肉から出る煙（控えめ間隔で肉の周辺から昇る）
+      m.smokeTimer -= dt;
+      const smokeInterval = m.stage === 0 ? 0.65 : (m.stage === 1 ? 0.36 : 0.28);
+      if (m.smokeTimer <= 0) {
+        m.smokeTimer = smokeInterval;
+        spawnSmoke(m.x, m.y, m.stage);
+      }
+
+      // 焼き目加速中（ジュワジュワ中）は黄金の小さな火の粉粒がぷちぷち弾けて「今育ちが速い！」と目で分かる
+      if (m.flipBoostTimer > 0 && Math.random() < dt * (5 + m.flips * 1.5)) {
+        fxParticles.push({
+          kind: 'searSpark',
+          x: m.x + (Math.random() - 0.5) * 64,
+          y: m.y + (Math.random() - 0.5) * 34,
+          vx: (Math.random() - 0.5) * 28,
+          vy: -32 - Math.random() * 28,
+          r: 3 + Math.random() * 2.5,
+          color: '#ffcc33',
+          age: 0,
+          life: 0.42
+        });
+      }
+
+      if (m.stage >= 2) {
+        m.sparkleTimer -= dt;
+        if (m.sparkleTimer <= 0) {
+          m.sparkleTimer = m.stage >= 3 ? 0.09 : 0.18;
+          fxParticles.push({
+            kind: m.stage >= 3 ? 'rainbowDot' : 'goldDot',
+            x: m.x + (Math.random() - 0.5) * 86,
+            y: m.y + (Math.random() - 0.5) * 58,
+            vx: (Math.random() - 0.5) * 22,
+            vy: -26 - Math.random() * 26,
+            r: 4.5 + Math.random() * 4,
+            color: m.stage >= 3 ? `hsl(${(globalTime * 190 + Math.random() * 140) % 360}, 96%, 66%)` : '#ffe042',
+            age: 0,
+            life: 0.65 + Math.random() * 0.35
+          });
+        }
+      }
+    }
+
+    Sound.updateSizzle(meats.length, totalHeat);
+
+    // 煙の粒更新（常時20粒前後・必ず15粒以上を維持しつつ網の外周から薄く昇る）
+    for (let i = smokeParticles.length - 1; i >= 0; i--) {
+      const p = smokeParticles[i];
+      p.age += dt;
+      p.x += p.vx * dt + Math.sin(globalTime * 2.4 + i) * 9 * dt;
+      p.y += p.vy * dt;
+      p.r += dt * 7;
+      if (p.age >= p.life) {
+        smokeParticles.splice(i, 1);
+      }
+    }
+    while (smokeParticles.length < 20) {
+      const ang = Math.random() * Math.PI * 2;
+      const edgeR = 0.65 + Math.random() * 0.35;
+      spawnSmoke(
+        GRILL.x + Math.cos(ang) * GRILL.rx * edgeR,
+        GRILL.y + Math.sin(ang) * GRILL.ry * edgeR,
+        0,
+        0
+      );
+    }
+
+    for (let i = fxParticles.length - 1; i >= 0; i--) {
+      const p = fxParticles[i];
+      p.age += dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      if (p.kind === 'drop') p.vy += 180 * dt;
+      if (p.age >= p.life) fxParticles.splice(i, 1);
+    }
+
+    for (const u of umamiMotes) {
+      u.x += (u.tx - u.x) * Math.min(1, dt * 4.5);
+      u.y += (u.ty - u.y) * Math.min(1, dt * 4.5);
+    }
+
+    for (const tk of rewardTokens) {
+      if (tk && tk.t < 1) {
+        tk.t = Math.min(1, tk.t + dt * 2.1);
+      }
+    }
+
+    for (const item of myEatenPile) {
+      if (item.pop > 0) item.pop = Math.max(0, item.pop - dt * 3);
+    }
+
+    for (const b of SAUCE_BOWLS) {
+      if (b.wave > 0) b.wave = Math.max(0, b.wave - dt * 1.8);
+    }
+    for (const v of rawStockVisuals) {
+      if (v.scale > 1) v.scale = Math.max(1, v.scale - dt * 2.5);
+    }
+    for (const slot of COLLECTION_SLOTS) {
+      if (slot.popAnim > 0) slot.popAnim = Math.max(0, slot.popAnim - dt * 2.2);
+    }
+    for (const d of DRINKS) {
+      if (d.foamPulse > 0) d.foamPulse = Math.max(0, d.foamPulse - dt * 1.8);
+      for (const b of d.bubbles) {
+        b.oy -= dt * (12 + d.foamPulse * 26);
+        if (b.oy < -18) {
+          b.oy = 16;
+          b.ox = (Math.random() - 0.5) * (d.r * 1.1);
+        }
+      }
+    }
+
+    let juiciest = null;
+    for (const m of meats) {
+      if (!juiciest || m.progress > juiciest.progress) juiciest = m;
+    }
+    for (const d of DINERS) {
+      if (d.moodTimer > 0) {
+        d.moodTimer -= dt;
+        if (d.moodTimer <= 0) d.mood = 'idle';
+      }
+      const tx = juiciest ? juiciest.x : GRILL.x;
+      const ty = juiciest ? juiciest.y : GRILL.y;
+      d.lookX += (tx - d.lookX) * Math.min(1, dt * 5);
+      d.lookY += (ty - d.lookY) * Math.min(1, dt * 5);
+    }
+
+    trySpawnChopsticks(dt);
+    updateChopsticks(dt);
+  }
+
+  // =========================================================
+  // 描画ヘルパー（文字一切なし・明るく楽しいイラスト表現）
+  // =========================================================
+  function drawStarShape(cx, cy, spikes, outerR, innerR, rot = -Math.PI / 2) {
+    ctx.beginPath();
+    for (let i = 0; i < spikes * 2; i++) {
+      const r = i % 2 === 0 ? outerR : innerR;
+      const a = rot + (i * Math.PI) / spikes;
+      const px = cx + Math.cos(a) * r;
+      const py = cy + Math.sin(a) * r;
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+  }
+
+  function drawHeartShape(cx, cy, size) {
+    ctx.beginPath();
+    ctx.moveTo(cx, cy + size * 0.65);
+    ctx.bezierCurveTo(cx - size * 1.1, cy - size * 0.1, cx - size * 0.65, cy - size * 0.95, cx, cy - size * 0.35);
+    ctx.bezierCurveTo(cx + size * 0.65, cy - size * 0.95, cx + size * 1.1, cy - size * 0.1, cx, cy + size * 0.65);
+    ctx.closePath();
+  }
+
+  function drawRoundRect(x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+
+  function drawBackground(sw, sh) {
+    ctx.save();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const bgGrad = ctx.createRadialGradient(sw * 0.5, sh * 0.52, 60, sw * 0.5, sh * 0.5, Math.max(sw, sh) * 0.78);
+    bgGrad.addColorStop(0, '#ce8e52');
+    bgGrad.addColorStop(0.65, '#a36534');
+    bgGrad.addColorStop(1, '#6f3f1d');
+    ctx.fillStyle = bgGrad;
+    ctx.fillRect(0, 0, sw, sh);
+    ctx.restore();
+
+    ctx.fillStyle = '#57331c';
+    ctx.fillRect(-300, -200, W + 600, 410);
+
+    for (let i = 0; i < 6; i++) {
+      const lx = 130 + i * 204;
+      const ly = 112 + Math.sin(globalTime * 1.4 + i) * 4;
+      const g = ctx.createRadialGradient(lx, ly, 4, lx, ly, 72);
+      g.addColorStop(0, 'rgba(255, 228, 158, 0.28)');
+      g.addColorStop(1, 'rgba(255, 185, 95, 0)');
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(lx, ly, 72, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    const tableGrad = ctx.createLinearGradient(0, 206, 0, H + 100);
+    tableGrad.addColorStop(0, '#bc7a40');
+    tableGrad.addColorStop(0.14, '#d69558');
+    tableGrad.addColorStop(0.85, '#bc793f');
+    tableGrad.addColorStop(1, '#985c29');
+    ctx.fillStyle = tableGrad;
+    drawRoundRect(-120, 206, W + 240, H + 100, 36);
+    ctx.fill();
+
+    ctx.strokeStyle = 'rgba(255, 234, 194, 0.38)';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(-100, 210);
+    ctx.lineTo(W + 100, 210);
+    ctx.stroke();
+
+    ctx.strokeStyle = 'rgba(110, 58, 22, 0.15)';
+    ctx.lineWidth = 3;
+    for (let y = 272; y < H; y += 68) {
+      ctx.beginPath();
+      ctx.moveTo(-80, y);
+      ctx.bezierCurveTo(380, y + 8, 900, y - 8, W + 80, y + 3);
+      ctx.stroke();
+    }
+  }
+
+  function drawDiners() {
+    // 最も育っている肉の段階に応じて同席者全体のそわそわ度もアップ！
+    let maxMeatStage = 0;
+    for (const m of meats) {
+      if (m.stage > maxMeatStage) maxMeatStage = m.stage;
+    }
+
+    for (const d of DINERS) {
+      const excite = 1 + maxMeatStage * 0.35;
+      const bobY = Math.sin(globalTime * 3.6 * excite + d.swayOffset) * (4 + maxMeatStage * 1.2);
+      const swayX = Math.cos(globalTime * 2.5 * excite + d.swayOffset) * (3.5 + maxMeatStage);
+      const cx = d.x + swayX;
+      const cy = d.y + bobY;
+
+      ctx.save();
+
+      ctx.fillStyle = d.bodyColor;
+      ctx.strokeStyle = '#4a2e1b';
+      ctx.lineWidth = 3.5;
+      ctx.beginPath();
+      ctx.ellipse(cx, cy + 44, 44, 32, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = '#fff6e8';
+      ctx.beginPath();
+      ctx.arc(cx, cy + 32, 25, 0, Math.PI);
+      ctx.closePath();
+      ctx.fill();
+      ctx.strokeStyle = '#ff8a80';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      ctx.lineWidth = 3.5;
+      ctx.strokeStyle = '#4a2e1b';
+      if (d.species === 'bear' || d.species === 'panda') {
+        for (const side of [-1, 1]) {
+          ctx.fillStyle = d.earColor;
+          ctx.beginPath();
+          ctx.arc(cx + side * 33, cy - 29, 15, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
+      } else if (d.species === 'rabbit') {
+        for (const side of [-1, 1]) {
+          ctx.fillStyle = d.bodyColor;
+          ctx.beginPath();
+          ctx.ellipse(cx + side * 19, cy - 48, 10.5, 25, side * 0.12, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = d.earColor;
+          ctx.beginPath();
+          ctx.ellipse(cx + side * 19, cy - 48, 5.2, 17, side * 0.12, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      } else if (d.species === 'cat') {
+        for (const side of [-1, 1]) {
+          ctx.fillStyle = d.bodyColor;
+          ctx.beginPath();
+          ctx.moveTo(cx + side * 14, cy - 32);
+          ctx.lineTo(cx + side * 37, cy - 50);
+          ctx.lineTo(cx + side * 39, cy - 17);
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = '#ffb2b2';
+          ctx.beginPath();
+          ctx.moveTo(cx + side * 19, cy - 31);
+          ctx.lineTo(cx + side * 33, cy - 43);
+          ctx.lineTo(cx + side * 34, cy - 22);
+          ctx.closePath();
+          ctx.fill();
+        }
+      } else if (d.species === 'dog') {
+        for (const side of [-1, 1]) {
+          ctx.fillStyle = d.earColor;
+          ctx.beginPath();
+          ctx.ellipse(cx + side * 39, cy - 8, 12.5, 23, side * 0.35, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
+      }
+
+      ctx.fillStyle = d.bodyColor;
+      ctx.strokeStyle = '#4a2e1b';
+      ctx.lineWidth = 3.5;
+      ctx.beginPath();
+      ctx.ellipse(cx, cy, 42, 36, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      if (d.species === 'panda') {
+        for (const side of [-1, 1]) {
+          ctx.fillStyle = '#2d2d34';
+          ctx.beginPath();
+          ctx.ellipse(cx + side * 15, cy - 3, 10.5, 8.5, side * -0.25, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
+      ctx.fillStyle = d.cheek;
+      ctx.globalAlpha = d.mood === 'happy' ? 0.8 : 0.48;
+      ctx.beginPath();
+      ctx.arc(cx - 24, cy + 8, 7.5, 0, Math.PI * 2);
+      ctx.arc(cx + 24, cy + 8, 7.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = 1;
+
+      const lookAng = Math.atan2(d.lookY - cy, d.lookX - cx);
+      const px = Math.cos(lookAng) * 2.5;
+      const py = Math.sin(lookAng) * 2.5;
+      for (const side of [-1, 1]) {
+        const ex = cx + side * 15;
+        const ey = cy - 4;
+        if (d.mood === 'happy') {
+          ctx.strokeStyle = d.species === 'panda' ? '#ffffff' : '#3a2214';
+          ctx.lineWidth = 3.2;
+          ctx.beginPath();
+          ctx.arc(ex, ey + 2, 6, Math.PI * 1.1, Math.PI * 1.9);
+          ctx.stroke();
+        } else if (d.mood === 'shock') {
+          ctx.fillStyle = '#ffffff';
+          ctx.beginPath();
+          ctx.arc(ex, ey, 6.5, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = '#22140c';
+          ctx.beginPath();
+          ctx.arc(ex, ey, 2.5, 0, Math.PI * 2);
+          ctx.fill();
+        } else {
+          ctx.fillStyle = d.species === 'panda' ? '#ffffff' : '#2d1a0e';
+          ctx.beginPath();
+          ctx.arc(ex + px, ey + py, 5.0, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = d.species === 'panda' ? '#1c1c22' : '#ffffff';
+          ctx.beginPath();
+          ctx.arc(ex + px - 1.5, ey + py - 1.8, 1.9, 0, Math.PI * 2);
+          ctx.fill();
+          if (d.mood === 'aim' || maxMeatStage >= 2) {
+            ctx.fillStyle = '#ffe55c';
+            drawStarShape(ex + px + 1.5, ey + py + 1, 4, 3.8, 1.4);
+            ctx.fill();
+          }
+        }
+      }
+
+      ctx.fillStyle = '#52301c';
+      ctx.beginPath();
+      ctx.ellipse(cx, cy + 5, 4.2, 3.0, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = '#52301c';
+      ctx.lineWidth = 2.6;
+      if (d.mood === 'happy') {
+        const chew = Math.abs(Math.sin(globalTime * 14)) * 4;
+        ctx.fillStyle = '#ff7b89';
+        ctx.beginPath();
+        ctx.ellipse(cx, cy + 14, 7, 4 + chew, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      } else if (d.mood === 'shock') {
+        ctx.beginPath();
+        ctx.arc(cx, cy + 14, 5, 0, Math.PI * 2);
+        ctx.stroke();
+      } else if (d.mood === 'aim' || maxMeatStage >= 2) {
+        ctx.fillStyle = '#ff8a98';
+        ctx.beginPath();
+        ctx.arc(cx, cy + 12, 6, 0, Math.PI);
+        ctx.fill();
+        ctx.stroke();
+      } else {
+        ctx.beginPath();
+        ctx.arc(cx - 4, cy + 11, 4, 0, Math.PI * 0.9);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(cx + 4, cy + 11, 4, Math.PI * 0.1, Math.PI);
+        ctx.stroke();
+      }
+
+      // 待機中の同席者も肉が育つほど箸先を網の方向へグッと乗り出して構える！
+      const hasActiveChopstick = chopsticks.some(c => c.diner.id === d.id);
+      if (!hasActiveChopstick) {
+        const ang = Math.atan2(GRILL.y - d.homeHandY, GRILL.x - d.homeHandX);
+        const lean = maxMeatStage * 12 + Math.sin(globalTime * (4.5 + maxMeatStage * 2) + d.swayOffset) * (5 + maxMeatStage * 3);
+        const hx = d.homeHandX + Math.cos(ang) * lean;
+        const hy = d.homeHandY + Math.sin(ang) * lean;
+
+        ctx.save();
+        ctx.translate(hx, hy);
+        ctx.rotate(ang);
+        ctx.strokeStyle = '#6e3f1d';
+        ctx.lineWidth = 4.2;
+        ctx.lineCap = 'round';
+        const open = 2 + Math.abs(Math.sin(globalTime * (5 + maxMeatStage * 3) + d.id)) * (2 + maxMeatStage * 2.5);
+        ctx.beginPath();
+        ctx.moveTo(-24, -5);
+        ctx.lineTo(32, -open);
+        ctx.moveTo(-24, 5);
+        ctx.lineTo(32, open);
+        ctx.stroke();
+
+        ctx.fillStyle = d.bodyColor;
+        ctx.strokeStyle = '#4a2e1b';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.arc(-6, 0, 11, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      ctx.restore();
+      drawDinerPlate(d);
+    }
+  }
+
+  function drawDinerPlate(d) {
+    ctx.save();
+    ctx.fillStyle = 'rgba(65, 32, 12, 0.25)';
+    ctx.beginPath();
+    ctx.ellipse(d.plateX, d.plateY + 6, 48, 26, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#fff9f0';
+    ctx.strokeStyle = '#d9c4a9';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.ellipse(d.plateX, d.plateY, 46, 24, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.strokeStyle = '#e89d6b';
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    ctx.ellipse(d.plateX, d.plateY, 35, 17, 0, 0, Math.PI * 2);
+    ctx.stroke();
+
+    for (const item of d.stolenPile) {
+      drawMiniMeatIcon(d.plateX + item.ox, d.plateY + item.oy, item.cType, 0.44, item.flips);
+    }
+    ctx.restore();
+  }
+
+  function drawTableItems() {
+    for (const dish of TABLE_DISHES) {
+      ctx.save();
+      if (dish.type === 'veggieA') {
+        ctx.fillStyle = 'rgba(60,30,10,0.24)';
+        ctx.beginPath();
+        ctx.ellipse(dish.x, dish.y + 6, dish.rx, dish.ry, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#f8f3e6';
+        ctx.strokeStyle = '#cbb99d';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.ellipse(dish.x, dish.y, dish.rx, dish.ry, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.fillStyle = '#2f7d32';
+        ctx.beginPath();
+        ctx.arc(dish.x - 19, dish.y - 4, 17, Math.PI, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#ffa726';
+        ctx.beginPath();
+        ctx.arc(dish.x - 19, dish.y - 4, 13, Math.PI, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = '#ffd54f';
+        ctx.strokeStyle = '#e09f1f';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(dish.x + 17, dish.y - 5, 13, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#fff59d';
+        ctx.beginPath();
+        ctx.arc(dish.x + 17, dish.y - 5, 4.5, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.strokeStyle = '#43a047';
+        ctx.lineWidth = 4.8;
+        ctx.beginPath();
+        ctx.arc(dish.x + 2, dish.y + 11, 10, 0, Math.PI * 2);
+        ctx.stroke();
+      } else if (dish.type === 'veggieB') {
+        ctx.fillStyle = 'rgba(60,30,10,0.24)';
+        ctx.beginPath();
+        ctx.ellipse(dish.x, dish.y + 6, dish.rx, dish.ry, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#f8f3e6';
+        ctx.strokeStyle = '#cbb99d';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.ellipse(dish.x, dish.y, dish.rx, dish.ry, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.strokeStyle = '#e1bee7';
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.arc(dish.x - 17, dish.y + 4, 12.5, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.strokeStyle = '#fff8e1';
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.arc(dish.x - 17, dish.y + 4, 7.5, 0, Math.PI * 2);
+        ctx.stroke();
+
+        ctx.fillStyle = '#795548';
+        ctx.beginPath();
+        ctx.arc(dish.x + 16, dish.y - 4, 14, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#efebe9';
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.moveTo(dish.x + 9, dish.y - 4);
+        ctx.lineTo(dish.x + 23, dish.y - 4);
+        ctx.moveTo(dish.x + 16, dish.y - 11);
+        ctx.lineTo(dish.x + 16, dish.y + 3);
+        ctx.stroke();
+
+        ctx.fillStyle = '#ff7043';
+        drawStarShape(dish.x + 4, dish.y + 12, 5, 12.5, 6);
+        ctx.fill();
+      } else if (dish.type === 'lettuce') {
+        ctx.fillStyle = 'rgba(60,30,10,0.24)';
+        ctx.beginPath();
+        ctx.ellipse(dish.x, dish.y + 6, dish.rx, dish.ry, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#d7a86e';
+        ctx.strokeStyle = '#9c6b36';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.ellipse(dish.x, dish.y, dish.rx, dish.ry, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        const greens = ['#4caf50', '#66bb6a', '#81c784'];
+        for (let i = 0; i < 3; i++) {
+          ctx.fillStyle = greens[i];
+          ctx.beginPath();
+          ctx.ellipse(dish.x - 11 + i * 11, dish.y - 3 + (i % 2) * 6, 21, 15, -0.3 + i * 0.3, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      } else if (dish.type === 'rice') {
+        ctx.fillStyle = 'rgba(60,30,10,0.26)';
+        ctx.beginPath();
+        ctx.arc(dish.x, dish.y + 7, dish.r, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = '#3949ab';
+        ctx.strokeStyle = '#1a237e';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.arc(dish.x, dish.y, dish.r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(dish.x, dish.y - 3, dish.r - 7, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#f3f4f8';
+        ctx.beginPath();
+        ctx.arc(dish.x - 10, dish.y + 5, 10, 0, Math.PI * 2);
+        ctx.arc(dish.x + 11, dish.y + 3, 11, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.strokeStyle = 'rgba(255,255,255,0.48)';
+        ctx.lineWidth = 2.8;
+        ctx.lineCap = 'round';
+        for (let s = -1; s <= 1; s += 2) {
+          const sx = dish.x + s * 11;
+          const wave = Math.sin(globalTime * 3 + s) * 5;
+          ctx.beginPath();
+          ctx.moveTo(sx, dish.y - 12);
+          ctx.quadraticCurveTo(sx + wave, dish.y - 25, sx - wave * 0.6, dish.y - 38);
+          ctx.stroke();
+        }
+      } else if (dish.type === 'lemonPlate') {
+        ctx.fillStyle = 'rgba(60,30,10,0.22)';
+        ctx.beginPath();
+        ctx.arc(dish.x, dish.y + 4, dish.r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#eef8ff';
+        ctx.strokeStyle = '#b4d5eb';
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.arc(dish.x, dish.y, dish.r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        for (let i = 0; i < 2; i++) {
+          ctx.save();
+          ctx.translate(dish.x - 7 + i * 14, dish.y + (i === 0 ? -4 : 6));
+          ctx.rotate(-0.4 + i * 0.9);
+          ctx.fillStyle = '#fdd835';
+          ctx.beginPath();
+          ctx.arc(0, 0, 14, 0, Math.PI);
+          ctx.closePath();
+          ctx.fill();
+          ctx.fillStyle = '#fff9c4';
+          ctx.beginPath();
+          ctx.arc(0, 1, 10, 0, Math.PI);
+          ctx.closePath();
+          ctx.fill();
+          ctx.restore();
+        }
+      }
+      ctx.restore();
+    }
+
+    for (const d of DRINKS) {
+      ctx.save();
+      const pulse = 1 + d.foamPulse * 0.12;
+      ctx.translate(d.x, d.y);
+      ctx.scale(pulse, pulse);
+
+      ctx.fillStyle = 'rgba(55, 25, 8, 0.28)';
+      ctx.beginPath();
+      ctx.arc(2, 8, d.r + 3, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = 'rgba(240, 250, 255, 0.78)';
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 3.5;
+      ctx.beginPath();
+      ctx.arc(0, 0, d.r + 3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = d.color;
+      ctx.beginPath();
+      ctx.arc(0, 0, d.r - 2, 0, Math.PI * 2);
+      ctx.fill();
+
+      const iceShift = Math.sin(globalTime * 2.2 + d.x) * 3;
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
+      drawRoundRect(-12 + iceShift, -10, 11, 11, 3);
+      ctx.fill();
+      drawRoundRect(3 - iceShift, 1, 10, 10, 3);
+      ctx.fill();
+
+      ctx.fillStyle = d.topColor;
+      for (const b of d.bubbles) {
+        const bx = b.ox + Math.sin(globalTime * 4 + b.phase) * 2.5;
+        if (bx * bx + b.oy * b.oy < (d.r - 5) * (d.r - 5)) {
+          ctx.beginPath();
+          ctx.arc(bx, b.oy, b.r, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
+      if (d.type === 'melon') {
+        ctx.fillStyle = '#fffdf2';
+        ctx.beginPath();
+        ctx.arc(-4, -4, 10.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#e53935';
+        ctx.beginPath();
+        ctx.arc(4, -9, 5, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.strokeStyle = d.type === 'orange' ? '#ff5252' : '#fff59d';
+        ctx.lineWidth = 5;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(4, -2);
+        ctx.lineTo(19, -23);
+        ctx.stroke();
+      }
+
+      ctx.restore();
+    }
+  }
+
+  function drawSauceBowls() {
+    for (const b of SAUCE_BOWLS) {
+      ctx.save();
+      const scale = 1 + Math.sin(b.wave * Math.PI) * 0.14;
+      ctx.translate(b.x, b.y);
+      ctx.scale(scale, scale);
+
+      ctx.fillStyle = 'rgba(50, 24, 10, 0.28)';
+      ctx.beginPath();
+      ctx.arc(2, 6, b.r + 3, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = b.rim;
+      ctx.strokeStyle = '#7b583b';
+      ctx.lineWidth = 3.2;
+      ctx.beginPath();
+      ctx.arc(0, 0, b.r + 2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = b.color;
+      ctx.beginPath();
+      ctx.arc(0, 0, b.r - 6, 0, Math.PI * 2);
+      ctx.fill();
+
+      if (b.kind === 'tare') {
+        ctx.fillStyle = '#fff5d6';
+        for (let i = 0; i < 7; i++) {
+          const a = i * 0.95 + globalTime * 0.3;
+          ctx.beginPath();
+          ctx.ellipse(Math.cos(a) * 15, Math.sin(a) * 13, 3, 1.8, a, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      } else if (b.kind === 'lemon') {
+        ctx.fillStyle = '#fffde7';
+        ctx.beginPath();
+        ctx.arc(4, -2, 13, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#fdd835';
+        for (let i = 0; i < 6; i++) {
+          const a = (i * Math.PI) / 3;
+          ctx.beginPath();
+          ctx.arc(4 + Math.cos(a) * 6.5, -2 + Math.sin(a) * 6.5, 3, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      } else if (b.kind === 'negi') {
+        ctx.strokeStyle = '#2e7d32';
+        ctx.lineWidth = 2.6;
+        for (let i = 0; i < 6; i++) {
+          const a = i * 1.1;
+          ctx.beginPath();
+          ctx.arc(Math.cos(a) * 13, Math.sin(a) * 12, 4.3, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+      } else if (b.kind === 'cheese') {
+        ctx.fillStyle = '#fff3b0';
+        const r1 = 5 + Math.sin(globalTime * 4) * 1.5;
+        const r2 = 4 + Math.cos(globalTime * 3.5) * 1.5;
+        ctx.beginPath();
+        ctx.arc(-10, -6, r1, 0, Math.PI * 2);
+        ctx.arc(10, 7, r2, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (b.kind === 'berry') {
+        ctx.fillStyle = '#ffc1d3';
+        drawStarShape(-9, -7, 4, 7, 3);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(10, 8, 4.5, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (b.kind === 'herb') {
+        ctx.fillStyle = '#c8f7c5';
+        ctx.beginPath();
+        ctx.ellipse(-6, -2, 8.5, 4.8, -0.5, 0, Math.PI * 2);
+        ctx.ellipse(6, 3, 8.5, 4.8, 0.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      if (b.wave > 0.05) {
+        ctx.strokeStyle = `rgba(255,255,255,${b.wave * 0.85})`;
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.arc(0, 0, (1 - b.wave) * (b.r - 6), 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      ctx.restore();
+    }
+  }
+
+  function drawGrill() {
+    ctx.save();
+
+    ctx.fillStyle = 'rgba(35, 16, 5, 0.42)';
+    ctx.beginPath();
+    ctx.ellipse(GRILL.x, GRILL.y + 18, GRILL.rx + 28, GRILL.ry + 24, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    const rimGrad = ctx.createLinearGradient(GRILL.x, GRILL.y - GRILL.ry - 22, GRILL.x, GRILL.y + GRILL.ry + 22);
+    rimGrad.addColorStop(0, '#5d554f');
+    rimGrad.addColorStop(0.5, '#3d3733');
+    rimGrad.addColorStop(1, '#25211e');
+    ctx.fillStyle = rimGrad;
+    ctx.strokeStyle = '#82786e';
+    ctx.lineWidth = 5.5;
+    ctx.beginPath();
+    ctx.ellipse(GRILL.x, GRILL.y, GRILL.rx + 22, GRILL.ry + 20, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#29120a';
+    ctx.beginPath();
+    ctx.ellipse(GRILL.x, GRILL.y, GRILL.rx - 2, GRILL.ry - 2, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    const pulse = 0.84 + Math.sin(globalTime * 3.1) * 0.12;
+    const umamiGlow = Math.min(1, umamiLevel / 12);
+    const fireGrad = ctx.createRadialGradient(GRILL.x, GRILL.y, 20, GRILL.x, GRILL.y, GRILL.rx * 0.94);
+    fireGrad.addColorStop(0, `rgba(255, ${Math.floor(168 + umamiGlow * 75)}, ${Math.floor(58 + umamiGlow * 70)}, ${0.86 * pulse})`);
+    fireGrad.addColorStop(0.58, `rgba(235, 80, 24, ${0.65 * pulse})`);
+    fireGrad.addColorStop(1, 'rgba(70, 15, 5, 0.12)');
+    ctx.fillStyle = fireGrad;
+    ctx.beginPath();
+    ctx.ellipse(GRILL.x, GRILL.y, GRILL.rx - 6, GRILL.ry - 6, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    const coals = [
+      { ox: -115, oy: -52, r: 32 }, { ox: 0, oy: -68, r: 34 }, { ox: 118, oy: -48, r: 31 },
+      { ox: -135, oy: 28, r: 30 }, { ox: -32, oy: 14, r: 38 }, { ox: 64, oy: 20, r: 36 },
+      { ox: -58, oy: 78, r: 29 }, { ox: 62, oy: 80, r: 30 }, { ox: 142, oy: 26, r: 28 }
+    ];
+    coals.forEach((c, idx) => {
+      const glow = 0.55 + 0.45 * Math.sin(globalTime * 2.6 + idx * 1.1);
+      ctx.fillStyle = `rgba(${Math.floor(195 + 60 * glow)}, ${Math.floor(58 + 75 * glow)}, 22, 0.72)`;
+      ctx.beginPath();
+      ctx.ellipse(GRILL.x + c.ox, GRILL.y + c.oy, c.r, c.r * 0.7, idx * 0.4, 0, Math.PI * 2);
+      ctx.fill();
+    });
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.ellipse(GRILL.x, GRILL.y, GRILL.rx - 2, GRILL.ry - 2, 0, 0, Math.PI * 2);
+    ctx.clip();
+
+    const wireColor = umamiLevel > 0
+      ? `rgb(${Math.min(255, 192 + umamiLevel * 5)}, ${Math.min(236, 186 + umamiLevel * 4)}, 165)`
+      : '#c2bcb5';
+    ctx.strokeStyle = wireColor;
+    ctx.lineWidth = 3.4;
+
+    for (let x = GRILL.x - GRILL.rx; x <= GRILL.x + GRILL.rx; x += 28) {
+      ctx.beginPath();
+      ctx.moveTo(x, GRILL.y - GRILL.ry);
+      ctx.lineTo(x, GRILL.y + GRILL.ry);
+      ctx.stroke();
+    }
+    for (let y = GRILL.y - GRILL.ry; y <= GRILL.y + GRILL.ry; y += 26) {
+      ctx.beginPath();
+      ctx.moveTo(GRILL.x - GRILL.rx, y);
+      ctx.lineTo(GRILL.x + GRILL.rx, y);
+      ctx.stroke();
+    }
+
+    for (const u of umamiMotes) {
+      const tw = 0.55 + 0.45 * Math.sin(globalTime * 5 + u.phase);
+      ctx.fillStyle = `rgba(255, 228, 98, ${0.48 + tw * 0.5})`;
+      drawStarShape(u.x, u.y, 4, 5.5 + tw * 3, 2.3);
+      ctx.fill();
+    }
+
+    ctx.restore();
+
+    ctx.strokeStyle = '#dcd7d1';
+    ctx.lineWidth = 6.5;
+    ctx.beginPath();
+    ctx.ellipse(GRILL.x, GRILL.y, GRILL.rx, GRILL.ry, 0, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // 4つの大きな焼きスポットの優しいガイド輪
+    for (let i = 0; i < 4; i++) {
+      const s = GRILL.slots[i];
+      const occupied = meats.some(m => m.slotIndex === i && !m.beingDragged);
+      if (!occupied && meats.length < 4) {
+        ctx.strokeStyle = 'rgba(255, 240, 198, 0.35)';
+        ctx.lineWidth = 3;
+        ctx.setLineDash([7, 7]);
+        ctx.beginPath();
+        ctx.ellipse(s.x, s.y, 58, 40, 0, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+    }
+
+    ctx.restore();
+  }
+
+  // 生肉皿・自分の大きな皿・右下の細い星＆ごちそう帯
+  function drawPlayerPlates() {
+    // 1) 生肉ストック大皿（左下）
+    ctx.save();
+    ctx.fillStyle = 'rgba(45, 20, 6, 0.32)';
+    ctx.beginPath();
+    ctx.ellipse(RAW_PLATE.x, RAW_PLATE.y + 8, RAW_PLATE.rx + 4, RAW_PLATE.ry + 4, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#fff6ec';
+    ctx.strokeStyle = '#e09b6c';
+    ctx.lineWidth = 5;
+    ctx.beginPath();
+    ctx.ellipse(RAW_PLATE.x, RAW_PLATE.y, RAW_PLATE.rx, RAW_PLATE.ry, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#66bb6a';
+    ctx.beginPath();
+    ctx.ellipse(RAW_PLATE.x - 52, RAW_PLATE.y + 8, 34, 20, -0.3, 0, Math.PI * 2);
+    ctx.ellipse(RAW_PLATE.x + 48, RAW_PLATE.y + 10, 34, 20, 0.3, 0, Math.PI * 2);
+    ctx.fill();
+
+    rawStockVisuals.forEach((v, idx) => {
+      const pulse = meats.length < 4 ? (1 + Math.sin(globalTime * 4 + idx) * 0.05) * v.scale : 0.92;
+      drawMiniMeatIcon(RAW_PLATE.x + v.ox, RAW_PLATE.y + v.oy, 0, 0.78 * pulse, 0);
+    });
+    ctx.restore();
+
+    // 2) 自分の大きなごちそう皿（中央下）
+    ctx.save();
+    const highlightDrop = drag.active && !drag.fromRawStock;
+    if (highlightDrop) {
+      const glowR = 1 + Math.sin(globalTime * 10) * 0.04;
+      ctx.strokeStyle = 'rgba(255, 232, 105, 0.9)';
+      ctx.lineWidth = 9;
+      ctx.beginPath();
+      ctx.ellipse(MY_PLATE.x, MY_PLATE.y, (MY_PLATE.rx + 12) * glowR, (MY_PLATE.ry + 10) * glowR, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    ctx.fillStyle = 'rgba(45, 20, 6, 0.35)';
+    ctx.beginPath();
+    ctx.ellipse(MY_PLATE.x, MY_PLATE.y + 10, MY_PLATE.rx + 6, MY_PLATE.ry + 6, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#fffefa';
+    ctx.strokeStyle = '#f28b82';
+    ctx.lineWidth = 6;
+    ctx.beginPath();
+    ctx.ellipse(MY_PLATE.x, MY_PLATE.y, MY_PLATE.rx, MY_PLATE.ry, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.strokeStyle = '#f7cb6b';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.ellipse(MY_PLATE.x, MY_PLATE.y, MY_PLATE.rx - 20, MY_PLATE.ry - 14, 0, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.globalAlpha = myEatenPile.length > 0 ? 0.16 : 0.45;
+    ctx.fillStyle = '#f4a261';
+    drawHeartShape(MY_PLATE.x, MY_PLATE.y + 4, 22);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+
+    // 自分の皿にも食べた大きなお肉の山が盛り上がる！
+    for (const item of myEatenPile) {
+      const sc = 0.66 * (1 + item.pop * 0.35);
+      ctx.save();
+      ctx.translate(MY_PLATE.x + item.ox, MY_PLATE.y + item.oy);
+      ctx.rotate(item.rot);
+      drawMiniMeatIcon(0, 0, item.cType, sc, item.flips);
+      ctx.restore();
+    }
+    ctx.restore();
+
+    // 3) 欠陥3解消: 右下の細く明るいリボン帯（大きな空き帯をやめ、高さ66pxのスリム帯に食べるたび大きな肉の絵と星がぎっしり溜まる！）
+    ctx.save();
+    const bx = REWARD_STRIP.x - REWARD_STRIP.w * 0.5;
+    const by = REWARD_STRIP.y - REWARD_STRIP.h * 0.5;
+
+    ctx.fillStyle = 'rgba(55, 26, 10, 0.34)';
+    drawRoundRect(bx + 2, by + 5, REWARD_STRIP.w, REWARD_STRIP.h, 33);
+    ctx.fill();
+
+    const stripGrad = ctx.createLinearGradient(bx, by, bx, by + REWARD_STRIP.h);
+    stripGrad.addColorStop(0, '#fff7e2');
+    stripGrad.addColorStop(1, '#fde3a7');
+    ctx.fillStyle = stripGrad;
+    ctx.strokeStyle = '#f2a93b';
+    ctx.lineWidth = 4;
+    drawRoundRect(bx, by, REWARD_STRIP.w, REWARD_STRIP.h, 33);
+    ctx.fill();
+    ctx.stroke();
+
+    // うっすら可愛い丸ステップガイド（空でも間延びしない細い9連ドット）
+    const leftStart = bx + 34;
+    for (let i = 0; i < 9; i++) {
+      const gx = leftStart + i * 45;
+      ctx.fillStyle = 'rgba(230, 155, 50, 0.22)';
+      ctx.beginPath();
+      ctx.arc(gx, REWARD_STRIP.y, 14, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // 食べるたびに飛んできて大きく並ぶ「肉＋星」ごちそうトークン！
+    rewardTokens.forEach((tk, idx) => {
+      if (!tk) return;
+      const ease = 1 - Math.pow(1 - tk.t, 3);
+      const sx = tk.x + (tk.tx - tk.x) * ease;
+      const sy = tk.y + (tk.ty - tk.y) * ease - Math.sin(tk.t * Math.PI) * 85;
+      const pulse = 1 + Math.sin(globalTime * 4.5 + idx) * 0.06;
+      const hue = (globalTime * 100 + tk.hueOffset) % 360;
+
+      ctx.save();
+      ctx.translate(sx, sy);
+      ctx.scale(pulse, pulse);
+
+      // 伝説進化の時は背後に虹色キラ星オーラ
+      if (tk.stage >= 3) {
+        ctx.fillStyle = `hsla(${hue}, 95%, 68%, 0.45)`;
+        drawStarShape(0, 0, 5, 30, 14);
+        ctx.fill();
+      }
+
+      // 大きな肉の絵！
+      drawMiniMeatIcon(0, 3, tk.cType, 0.50, tk.flips);
+
+      // その上に輝く大きな星バッジ（食べるたび肉と星がセットでどんどん増える！）
+      const starsToDraw = Math.max(1, tk.starCount);
+      for (let s = 0; s < starsToDraw; s++) {
+        const ox = (s - (starsToDraw - 1) * 0.5) * 14;
+        const oy = -19 - (s === 1 && starsToDraw === 3 ? 4 : 0);
+        const starR = tk.stage >= 3 ? 12.5 : (tk.stage === 2 ? 10.5 : 9);
+        ctx.fillStyle = tk.stage >= 3 ? `hsl(${(hue + s * 60) % 360}, 95%, 62%)` : '#ffd93b';
+        ctx.strokeStyle = '#c97400';
+        ctx.lineWidth = 1.8;
+        drawStarShape(ox, oy, 5, starR, starR * 0.46);
+        ctx.fill();
+        ctx.stroke();
+      }
+
+      ctx.restore();
+    });
+
+    ctx.restore();
+  }
+
+  // 欠陥2＆連鎖の解消: 網の上の大きな肉と、ひっくり返すほど増える焼き目＆ジュワジュワ炎オーラの描画
+  function drawMeatEntity(m) {
+    ctx.save();
+    const flipScaleX = Math.cos(m.flipAnim * Math.PI);
+    const breath = 1 + Math.sin(globalTime * 5.5 + m.id) * 0.038;
+    // 肉全体を大きく表示し、育つにつれてさらに堂々と大きくなる！
+    const stageSizeScale = [1.14, 1.24, 1.32, 1.40][m.stage];
+    const baseScale = m.bounce * breath * stageSizeScale * (m.beingDragged ? 1.1 : 1.0);
+
+    ctx.translate(m.x, m.y - (m.beingDragged ? 16 : 0) - Math.sin(m.flipAnim * Math.PI) * 36);
+
+    // 影
+    ctx.fillStyle = 'rgba(30, 12, 4, 0.34)';
+    ctx.beginPath();
+    ctx.ellipse(0, m.beingDragged ? 26 : 12, 34 * baseScale, 21 * baseScale, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // ひっくり返して育ちが加速している間、肉の周りに暖かい黄金ジュワジュワ成長リングが見える！
+    if (m.flipBoostTimer > 0 && !m.beingDragged) {
+      const boostAlpha = Math.min(0.65, m.flipBoostTimer * 0.25) * (0.75 + 0.25 * Math.sin(globalTime * 14));
+      ctx.strokeStyle = `rgba(255, 208, 64, ${boostAlpha})`;
+      ctx.lineWidth = 4 + Math.min(4, m.flips);
+      ctx.beginPath();
+      ctx.ellipse(0, 2, 42 * baseScale, 29 * baseScale, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    ctx.scale(baseScale * (Math.abs(flipScaleX) < 0.18 ? 0.18 : flipScaleX), baseScale);
+
+    const cType = getCollectionType(m);
+    drawStyledMeatGraphic(cType, m.stage, m.flips, m.primarySauce, m.sauces.length, m.searFlash);
+
+    ctx.restore();
+  }
+
+  // 生→焼け→きらめく進化→虹色の4段階が形も色も一目でハッキリ違い、焼き目の本数も増えていく肉イラスト
+  function drawStyledMeatGraphic(cType, stage, flips, sauceId, sauceCount, searFlash = 0) {
+    const sauceColors = ['#8a3816', '#ffe052', '#7bc95a', '#ffc233', '#eb5475', '#52b868'];
+    const sauceColor = sauceId >= 0 ? sauceColors[sauceId] : null;
+
+    if (stage === 0) {
+      // 段階0：生の小さな肉（明るいコーラルピンクの丸っこい可愛い塊）
+      ctx.fillStyle = '#ff6678';
+      ctx.strokeStyle = '#c42b40';
+      ctx.lineWidth = 3.4;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, 31, 22, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // 白いサシ模様
+      ctx.strokeStyle = 'rgba(255, 238, 242, 0.85)';
+      ctx.lineWidth = 2.8;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(-13, -4);
+      ctx.quadraticCurveTo(-2, 2, 11, -5);
+      ctx.moveTo(-8, 7);
+      ctx.quadraticCurveTo(3, 10, 13, 5);
+      ctx.stroke();
+
+      // 生段階でもひっくり返すと最初の香ばしい焼き目が付き始める！
+      drawSearMarks(flips, 18, 11, searFlash);
+
+      ctx.fillStyle = 'rgba(255,255,255,0.7)';
+      ctx.beginPath();
+      ctx.ellipse(-12, -9, 6.5, 3.4, -0.3, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (stage === 1) {
+      // 段階1：焼けて育つ肉（香ばしいローストブラウンの波型厚切りステーキフォルム！）
+      ctx.fillStyle = '#b85d23';
+      ctx.strokeStyle = '#632908';
+      ctx.lineWidth = 3.8;
+      ctx.beginPath();
+      ctx.moveTo(-40, -3);
+      ctx.bezierCurveTo(-44, -27, -8, -30, 4, -25);
+      ctx.bezierCurveTo(22, -30, 43, -24, 42, 0);
+      ctx.bezierCurveTo(43, 25, 12, 29, -4, 25);
+      ctx.bezierCurveTo(-24, 29, -42, 22, -40, -3);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = '#d47434';
+      ctx.beginPath();
+      ctx.ellipse(0, -2, 33, 20, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      if (sauceColor || cType === 2) {
+        ctx.fillStyle = sauceColor || '#8a3816';
+        ctx.globalAlpha = 0.65;
+        ctx.beginPath();
+        ctx.ellipse(0, -3, 29, 16, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.globalAlpha = 1;
+      }
+
+      // ひっくり返すほど焼き目が増えてクロス網目に進化！
+      drawSearMarks(Math.max(1, flips), 26, 15, searFlash);
+
+      ctx.fillStyle = 'rgba(255,255,255,0.6)';
+      ctx.beginPath();
+      ctx.ellipse(-16, -12, 8.5, 4, -0.25, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (stage === 2) {
+      // 段階2：きらめく進化肉（鮮やかな黄金オーラ＋大きな白い骨付きマンガ肉 or 黄金ハートステーキ！）
+      const glow = 0.52 + 0.25 * Math.sin(globalTime * 7);
+      ctx.fillStyle = `rgba(255, 222, 65, ${glow})`;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, 60, 44, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      if (cType === 4) {
+        ctx.fillStyle = '#e07b24';
+        ctx.strokeStyle = '#6e280d';
+        ctx.lineWidth = 4;
+        drawHeartShape(0, 2, 44);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.fillStyle = sauceColor || '#ffbe3b';
+        ctx.globalAlpha = 0.65;
+        drawHeartShape(0, 0, 34);
+        ctx.fill();
+        ctx.globalAlpha = 1;
+
+        drawSearMarks(Math.max(2, flips), 22, 14, searFlash);
+
+        ctx.fillStyle = '#fff58c';
+        ctx.strokeStyle = '#d99b14';
+        ctx.lineWidth = 2.2;
+        drawStarShape(0, -2, 5, 14, 7);
+        ctx.fill();
+        ctx.stroke();
+      } else {
+        // 左右に大きな白い骨が飛び出した一目で分かるマンガ骨付き肉！
+        ctx.fillStyle = '#fffaf0';
+        ctx.strokeStyle = '#b59b78';
+        ctx.lineWidth = 3.4;
+        for (const side of [-1, 1]) {
+          ctx.beginPath();
+          ctx.moveTo(side * 28, -5);
+          ctx.lineTo(side * 54, -5);
+          ctx.lineTo(side * 54, 5);
+          ctx.lineTo(side * 28, 5);
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.arc(side * 56, -7, 8.5, 0, Math.PI * 2);
+          ctx.arc(side * 56, 7, 8.5, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
+
+        const goldMeatGrad = ctx.createLinearGradient(-38, -26, 38, 26);
+        goldMeatGrad.addColorStop(0, '#f0982b');
+        goldMeatGrad.addColorStop(0.5, '#d6741e');
+        goldMeatGrad.addColorStop(1, '#b85614');
+        ctx.fillStyle = goldMeatGrad;
+        ctx.strokeStyle = '#692c09';
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.ellipse(0, 0, 41, 29, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        if (sauceColor) {
+          ctx.fillStyle = sauceColor;
+          ctx.globalAlpha = 0.48;
+          ctx.beginPath();
+          ctx.ellipse(0, -4, 33, 18, 0, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.globalAlpha = 1;
+        }
+
+        drawSearMarks(Math.max(2, flips), 28, 17, searFlash);
+      }
+
+      ctx.fillStyle = '#fff580';
+      drawStarShape(-29, -19, 4, 10, 4);
+      ctx.fill();
+      drawStarShape(30, -15, 4, 9, 3.5);
+      ctx.fill();
+    } else {
+      // 段階3：伝説の虹色進化（鮮やかな7色レインボーボディ＋黄金の王冠＋羽やスター翼の特別フォルム！）
+      const hue1 = (globalTime * 125) % 360;
+      const hue2 = (hue1 + 110) % 360;
+      const hue3 = (hue1 + 220) % 360;
+
+      const aura = ctx.createRadialGradient(0, 0, 16, 0, 0, 72);
+      aura.addColorStop(0, `hsla(${hue1}, 96%, 78%, 0.92)`);
+      aura.addColorStop(0.55, `hsla(${hue2}, 96%, 68%, 0.6)`);
+      aura.addColorStop(1, `hsla(${hue3}, 96%, 65%, 0)`);
+      ctx.fillStyle = aura;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, 72, 54, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      if (cType === 6) {
+        ctx.fillStyle = '#ffffff';
+        ctx.strokeStyle = '#ffd54f';
+        ctx.lineWidth = 3.2;
+        for (const side of [-1, 1]) {
+          ctx.beginPath();
+          ctx.moveTo(side * 34, -4);
+          ctx.quadraticCurveTo(side * 72, -30, side * 60, 2);
+          ctx.quadraticCurveTo(side * 66, 20, side * 34, 13);
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+        }
+      } else if (cType === 7) {
+        for (const side of [-1, 1]) {
+          ctx.fillStyle = `hsl(${(hue2 + side * 45) % 360}, 96%, 68%)`;
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = 2.6;
+          drawStarShape(side * 49, -6, 5, 18, 8);
+          ctx.fill();
+          ctx.stroke();
+        }
+      }
+
+      const bodyGrad = ctx.createLinearGradient(-48, -30, 48, 30);
+      bodyGrad.addColorStop(0, '#ff6b9d');
+      bodyGrad.addColorStop(0.28, '#ffd93d');
+      bodyGrad.addColorStop(0.55, '#6bcb77');
+      bodyGrad.addColorStop(0.8, '#4d96ff');
+      bodyGrad.addColorStop(1, '#c77dff');
+
+      ctx.fillStyle = bodyGrad;
+      ctx.strokeStyle = '#8c4b00';
+      ctx.lineWidth = 4.4;
+      ctx.beginPath();
+      ctx.ellipse(0, 4, 48, 34, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // 伝説の黄金焼き目ライン
+      drawSearMarks(Math.max(3, flips), 30, 17, searFlash, true);
+
+      // 大きなゴールド王冠
+      ctx.fillStyle = '#ffd700';
+      ctx.strokeStyle = '#b87700';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(-20, -22);
+      ctx.lineTo(-25, -43);
+      ctx.lineTo(-9, -31);
+      ctx.lineTo(0, -48);
+      ctx.lineTo(9, -31);
+      ctx.lineTo(25, -43);
+      ctx.lineTo(20, -22);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = '#ff3d7f';
+      ctx.beginPath();
+      ctx.arc(0, -30, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = 'rgba(255,255,255,0.82)';
+      ctx.beginPath();
+      ctx.ellipse(-18, -8, 12, 5.5, -0.3, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#ffffff';
+      drawStarShape(23, -8, 4, 11, 4.2);
+      ctx.fill();
+      drawStarShape(-25, 12, 4, 8.5, 3.2);
+      ctx.fill();
+    }
+
+    if (sauceCount > 0 && stage >= 1) {
+      ctx.fillStyle = sauceId === 2 || sauceId === 5 ? '#7ef06e' : '#fff8d4';
+      for (let i = 0; i < Math.min(5, sauceCount + 2); i++) {
+        const px = -14 + i * 7;
+        const py = (i % 2 === 0 ? -5 : 5);
+        ctx.beginPath();
+        ctx.arc(px, py, 2.8, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+
+  // ひっくり返す回数(flips)に応じて1本→2本→3本→香ばしい網目クロスへと変化する焼き目描画
+  function drawSearMarks(flips, halfW, halfH, searFlash = 0, golden = false) {
+    if (flips <= 0) return;
+    ctx.save();
+    ctx.lineCap = 'round';
+    const baseColor = golden
+      ? 'rgba(255, 250, 200, 0.72)'
+      : (searFlash > 0.1 ? '#3b1503' : '#4f1e06');
+    ctx.strokeStyle = baseColor;
+    ctx.lineWidth = Math.min(4.8, 2.8 + flips * 0.45);
+
+    const lines = Math.min(4, flips);
+    const spacing = (halfW * 1.3) / Math.max(2, lines);
+    const startX = -((lines - 1) * spacing) * 0.5;
+
+    for (let i = 0; i < lines; i++) {
+      const cx = startX + i * spacing;
+      ctx.beginPath();
+      ctx.moveTo(cx - 6, -halfH * 0.78);
+      ctx.lineTo(cx + 6, halfH * 0.78);
+      ctx.stroke();
+    }
+
+    // 3回以上ひっくり返すと逆斜めのクロス網焼き目が追加され、香ばしさ満点に！
+    if (flips >= 3) {
+      const crossLines = Math.min(3, flips - 1);
+      const cSpace = (halfW * 1.2) / crossLines;
+      const cStart = -((crossLines - 1) * cSpace) * 0.5;
+      ctx.lineWidth = Math.min(4.2, 2.5 + flips * 0.35);
+      for (let j = 0; j < crossLines; j++) {
+        const cx = cStart + j * cSpace;
+        ctx.beginPath();
+        ctx.moveTo(cx + 7, -halfH * 0.72);
+        ctx.lineTo(cx - 7, halfH * 0.72);
+        ctx.stroke();
+      }
+    }
+
+    // ひっくり返した直後のジュワッ！と光る焼き目フラッシュ
+    if (searFlash > 0.05) {
+      ctx.strokeStyle = `rgba(255, 220, 90, ${searFlash * 0.85})`;
+      ctx.lineWidth = 2.4;
+      for (let i = 0; i < lines; i++) {
+        const cx = startX + i * spacing;
+        ctx.beginPath();
+        ctx.moveTo(cx - 6, -halfH * 0.78);
+        ctx.lineTo(cx + 6, halfH * 0.78);
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+  }
+
+  function drawMiniMeatIcon(x, y, cType, scale, flipsOverride) {
+    const stageMap = [0, 1, 1, 2, 2, 3, 3, 3];
+    const sauceMap = [-1, -1, 0, 0, 1, 0, 1, 2];
+    const st = stageMap[cType];
+    const fl = flipsOverride !== undefined ? flipsOverride : (st === 0 ? 0 : st + 1);
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(scale, scale);
+    drawStyledMeatGraphic(cType, st, fl, sauceMap[cType], cType === 2 || cType >= 4 ? 1 : 0, 0);
+    ctx.restore();
+  }
+
+  // 実際に網へグングン伸びて迫る箸（最大4組）の描画
+  function drawChopsticks() {
+    for (const ch of chopsticks) {
+      const d = ch.diner;
+      const startX = d.homeHandX;
+      const startY = d.homeHandY;
+      const tipX = ch.x;
+      const tipY = ch.y;
+      const ang = Math.atan2(tipY - startY, tipX - startX);
+
+      // 狙われている肉へのロックオン波紋＆点線レーザー（どの同席者の箸がどの肉に迫っているか一目瞭然！）
+      if ((ch.state === 'stalk' || ch.state === 'reach') && ch.targetMeat) {
+        const tm = ch.targetMeat;
+        const urgency = ch.state === 'reach' ? 1 : Math.min(1, 1 - ch.timer / ch.maxTimer);
+        ctx.save();
+        ctx.strokeStyle = `rgba(255, 75, 65, ${0.45 + urgency * 0.45})`;
+        ctx.lineWidth = 3 + urgency * 2.5;
+        ctx.setLineDash([8, 6]);
+        ctx.beginPath();
+        ctx.moveTo(tipX, tipY);
+        ctx.lineTo(tm.x, tm.y);
+        ctx.stroke();
+
+        const r = 50 + tm.stage * 8 - urgency * 8 + Math.sin(globalTime * 20) * 4;
+        ctx.beginPath();
+        ctx.arc(tm.x, tm.y, r, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      ctx.save();
+      // 伸びる腕（網の上までしっかり伸びる）
+      const handX = tipX - Math.cos(ang) * 74;
+      const handY = tipY - Math.sin(ang) * 74;
+
+      // 箸と腕の落とし影（網の上を伸びている立体感）
+      ctx.strokeStyle = 'rgba(30, 12, 4, 0.25)';
+      ctx.lineWidth = 18;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(startX, startY + 12);
+      ctx.lineTo(tipX, tipY + 14);
+      ctx.stroke();
+
+      ctx.strokeStyle = d.bodyColor;
+      ctx.lineWidth = 22;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(startX, startY);
+      ctx.lineTo(handX, handY);
+      ctx.stroke();
+
+      // 箸の2本棒（明るめの竹色で網の上でもはっきり見える！）
+      const spread = 3 + ch.pinch * 13;
+      const perpX = -Math.sin(ang);
+      const perpY = Math.cos(ang);
+      const backX = tipX - Math.cos(ang) * 112;
+      const backY = tipY - Math.sin(ang) * 112;
+
+      ctx.strokeStyle = '#4a2109';
+      ctx.lineWidth = 8;
+      ctx.beginPath();
+      ctx.moveTo(backX + perpX * 11, backY + perpY * 11);
+      ctx.lineTo(tipX + perpX * spread, tipY + perpY * spread);
+      ctx.moveTo(backX - perpX * 11, backY - perpY * 11);
+      ctx.lineTo(tipX - perpX * spread, tipY - perpY * spread);
+      ctx.stroke();
+
+      ctx.strokeStyle = '#e6b16a';
+      ctx.lineWidth = 4.6;
+      ctx.beginPath();
+      ctx.moveTo(backX + perpX * 11, backY + perpY * 11);
+      ctx.lineTo(tipX + perpX * spread, tipY + perpY * spread);
+      ctx.moveTo(backX - perpX * 11, backY - perpY * 11);
+      ctx.lineTo(tipX - perpX * spread, tipY - perpY * spread);
+      ctx.stroke();
+
+      // 丸いお手々
+      ctx.fillStyle = d.bodyColor;
+      ctx.strokeStyle = '#4a2e1b';
+      ctx.lineWidth = 3.4;
+      ctx.beginPath();
+      ctx.arc(handX, handY, 16, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.restore();
+    }
+  }
+
+  // 欠陥2解消: 煙を薄く透き通らせ（最大不透明度0.17）、網の肉の進化段階や焼き目が一切隠れないように描画
+  function drawSmokeAndFX() {
+    for (const p of smokeParticles) {
+      const t = p.age / p.life;
+      const alpha = Math.sin(t * Math.PI) * 0.16;
+      if (p.tint === 'gold') {
+        ctx.fillStyle = `rgba(255, 242, 190, ${alpha * 1.1})`;
+      } else if (p.tint === 'roast') {
+        ctx.fillStyle = `rgba(250, 240, 228, ${alpha})`;
+      } else {
+        ctx.fillStyle = `rgba(244, 244, 250, ${alpha * 0.85})`;
+      }
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    for (const p of fxParticles) {
+      const t = 1 - p.age / p.life;
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, t);
+      ctx.fillStyle = p.color;
+      if (p.kind === 'heart') {
+        drawHeartShape(p.x, p.y, p.r * 1.3);
+        ctx.fill();
+      } else if (p.kind === 'sparkle' || p.kind === 'rainbow' || p.kind === 'goldDot' || p.kind === 'rainbowDot' || p.kind === 'searSpark') {
+        drawStarShape(p.x, p.y, 4, p.r * 1.6, p.r * 0.65);
+        ctx.fill();
+      } else {
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+  }
+
+  // 欠陥1解消: 上部の図鑑コレクション帯を明るいクリーム＆ゴールド帯に刷新し、肉アイコンを大きく鮮やかにカラー表示！
+  function drawCollectionBand() {
+    ctx.save();
+    const bandX = 150;
+    const bandY = 6;
+    const bandW = 980;
+    const bandH = 92;
+
+    // 柔らかい影
+    ctx.fillStyle = 'rgba(45, 20, 8, 0.28)';
+    drawRoundRect(bandX + 2, bandY + 5, bandW, bandH, 28);
+    ctx.fill();
+
+    // 明るく清潔感のあるクリーム色プレート背景（肉の色と形がくっきり映える！）
+    const grad = ctx.createLinearGradient(bandX, bandY, bandX, bandY + bandH);
+    grad.addColorStop(0, '#fffbf0');
+    grad.addColorStop(1, '#fce7bd');
+    ctx.fillStyle = grad;
+    ctx.strokeStyle = '#f0a83a';
+    ctx.lineWidth = 4.5;
+    drawRoundRect(bandX, bandY, bandW, bandH, 28);
+    ctx.fill();
+    ctx.stroke();
+
+    const allCollected = COLLECTION_SLOTS.every(s => s.count > 0);
+    if (allCollected) {
+      ctx.strokeStyle = `hsl(${(globalTime * 110) % 360}, 95%, 62%)`;
+      ctx.lineWidth = 5;
+      drawRoundRect(bandX - 2, bandY - 2, bandW + 4, bandH + 4, 30);
+      ctx.stroke();
+    }
+
+    for (const slot of COLLECTION_SLOTS) {
+      const unlocked = slot.count > 0;
+      const pop = 1 + Math.sin(slot.popAnim * Math.PI) * 0.32;
+
+      ctx.save();
+      ctx.translate(slot.x, slot.y);
+      ctx.scale(pop, pop);
+
+      // 各スロットの明るい丸皿メダル枠（半径40pxの大きな枠）
+      ctx.fillStyle = unlocked ? '#ffffff' : '#f7ead2';
+      ctx.strokeStyle = unlocked
+        ? (slot.index >= 5 ? `hsl(${(globalTime * 120 + slot.index * 50) % 360}, 90%, 56%)` : '#ff9f1c')
+        : '#dec49b';
+      ctx.lineWidth = unlocked ? 4 : 2.5;
+      ctx.beginPath();
+      ctx.arc(0, 0, 39, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      if (unlocked) {
+        // 食べた肉は背後に明るい後光が差し、大きなフルカラー絵でくっきり表示！
+        ctx.fillStyle = slot.index >= 5 ? 'rgba(255, 230, 120, 0.38)' : 'rgba(255, 200, 95, 0.25)';
+        ctx.beginPath();
+        ctx.arc(0, 0, 33, 0, Math.PI * 2);
+        ctx.fill();
+
+        drawMiniMeatIcon(0, 1, slot.index, 0.62);
+
+        // 食べた数だけ増える鮮やかなオレンジ金星ドット
+        const dots = Math.min(5, slot.count);
+        for (let d = 0; d < dots; d++) {
+          const dx = -((dots - 1) * 4.5) + d * 9;
+          ctx.fillStyle = '#ff9800';
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = 1.2;
+          ctx.beginPath();
+          ctx.arc(dx, 31, 3.6, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
+      } else {
+        // 未獲得でも真っ黒シルエットにせず、淡いパステルカラー見本で「どんなお肉に進化するか」が判別できる！
+        ctx.save();
+        ctx.globalAlpha = 0.34;
+        drawMiniMeatIcon(0, 1, slot.index, 0.56);
+        ctx.restore();
+      }
+
+      ctx.restore();
+    }
+
+    ctx.restore();
+  }
+
+  // =========================================================
+  // メインレンダリング＆アニメーションループ
+  // =========================================================
+  function render() {
+    const sw = canvas.width / dpr;
+    const sh = canvas.height / dpr;
+
+    ctx.save();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, sw, sh);
+
+    ctx.translate(viewOffsetX, viewOffsetY);
+    ctx.scale(viewScale, viewScale);
+
+    drawBackground(sw, sh);
+    drawDiners();
+    drawCollectionBand();
+    drawTableItems();
+    drawSauceBowls();
+    drawGrill();
+    drawPlayerPlates();
+
+    // 煙を肉より少し奥〜周囲に薄く馴染ませつつ、肉の絵が最優先でくっきり見える描画順
+    drawSmokeAndFX();
+
+    for (const m of meats) {
+      if (!m.beingDragged) drawMeatEntity(m);
+    }
+
+    drawChopsticks();
+
+    for (const m of meats) {
+      if (m.beingDragged) drawMeatEntity(m);
+    }
+
+    ctx.restore();
+  }
+
+  let lastTime = performance.now();
+  function frame(now) {
+    const dt = Math.min(0.05, Math.max(0.0, (now - lastTime) / 1000));
+    lastTime = now;
+    update(dt);
+    render();
+    requestAnimationFrame(frame);
+  }
+
+  initStartingMeats();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
