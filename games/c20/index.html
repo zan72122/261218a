@@ -1,0 +1,2906 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<title>冷奴を掘ってしょうゆを溜める</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background-color: #d8a974;
+    touch-action: none;
+  }
+  #gameCanvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    touch-action: none;
+    cursor: pointer;
+  }
+</style>
+</head>
+<body>
+<canvas id="gameCanvas"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('gameCanvas');
+  const ctx = canvas.getContext('2d');
+
+  // iPad横画面に適した基準論理座標系
+  const LW = 1200;
+  const LH = 800;
+  let viewScale = 1;
+  let viewOffsetX = 0;
+  let viewOffsetY = 0;
+  let dpr = 1;
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.floor(window.innerWidth * dpr);
+    canvas.height = Math.floor(window.innerHeight * dpr);
+    const sx = window.innerWidth / LW;
+    const sy = window.innerHeight / LH;
+    viewScale = Math.min(sx, sy);
+    viewOffsetX = (window.innerWidth - LW * viewScale) * 0.5;
+    viewOffsetY = (window.innerHeight - LH * viewScale) * 0.5;
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  function clientToLogical(cx, cy) {
+    return {
+      x: (cx - viewOffsetX) / viewScale,
+      y: (cy - viewOffsetY) / viewScale
+    };
+  }
+
+  // ============================================================================
+  // WebAudio 手続き合成サウンド（優しい音のみ・大きな音や怖い音なし）
+  // ============================================================================
+  let audioCtx = null;
+  let masterGain = null;
+  let noiseBuffer = null;
+
+  function initAudio() {
+    if (audioCtx) {
+      if (audioCtx.state === 'suspended') audioCtx.resume();
+      return;
+    }
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    audioCtx = new AC();
+    masterGain = audioCtx.createGain();
+    masterGain.gain.value = 0.24;
+    masterGain.connect(audioCtx.destination);
+
+    const len = Math.floor(audioCtx.sampleRate * 1.5);
+    noiseBuffer = audioCtx.createBuffer(1, len, audioCtx.sampleRate);
+    const data = noiseBuffer.getChannelData(0);
+    for (let i = 0; i < len; i++) {
+      data[i] = Math.random() * 2 - 1;
+    }
+  }
+
+  let lastDigSoundTime = 0;
+  function playDigSound(depthVal) {
+    if (!audioCtx || audioCtx.state !== 'running') return;
+    const now = audioCtx.currentTime;
+    if (now - lastDigSoundTime < 0.06) return;
+    lastDigSoundTime = now;
+
+    const nSrc = audioCtx.createBufferSource();
+    nSrc.buffer = noiseBuffer;
+    nSrc.loop = true;
+    const filter = audioCtx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(940 - depthVal * 300, now);
+    const nGain = audioCtx.createGain();
+    nGain.gain.setValueAtTime(0.001, now);
+    nGain.gain.linearRampToValueAtTime(0.12, now + 0.014);
+    nGain.gain.exponentialRampToValueAtTime(0.001, now + 0.065);
+    nSrc.connect(filter);
+    filter.connect(nGain);
+    nGain.connect(masterGain);
+    nSrc.start(now, Math.random() * 0.5);
+    nSrc.stop(now + 0.07);
+
+    const osc = audioCtx.createOscillator();
+    osc.type = 'sine';
+    const baseFreq = 330 - depthVal * 85 + Math.random() * 30;
+    osc.frequency.setValueAtTime(baseFreq, now);
+    osc.frequency.exponentialRampToValueAtTime(baseFreq * 1.28, now + 0.055);
+    const oGain = audioCtx.createGain();
+    oGain.gain.setValueAtTime(0.001, now);
+    oGain.gain.linearRampToValueAtTime(0.095, now + 0.012);
+    oGain.gain.exponentialRampToValueAtTime(0.001, now + 0.06);
+    osc.connect(oGain);
+    oGain.connect(masterGain);
+    osc.start(now);
+    osc.stop(now + 0.065);
+  }
+
+  function playPourSound() {
+    if (!audioCtx || audioCtx.state !== 'running') return;
+    const now = audioCtx.currentTime;
+
+    const nSrc = audioCtx.createBufferSource();
+    nSrc.buffer = noiseBuffer;
+    const filter = audioCtx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(1020, now);
+    filter.Q.value = 1.8;
+    const nGain = audioCtx.createGain();
+    nGain.gain.setValueAtTime(0.001, now);
+    nGain.gain.linearRampToValueAtTime(0.13, now + 0.08);
+    nGain.gain.linearRampToValueAtTime(0.10, now + 0.36);
+    nGain.gain.exponentialRampToValueAtTime(0.001, now + 0.54);
+    nSrc.connect(filter);
+    filter.connect(nGain);
+    nGain.connect(masterGain);
+    nSrc.start(now, Math.random() * 0.4);
+    nSrc.stop(now + 0.56);
+
+    for (let i = 0; i < 4; i++) {
+      const t = now + 0.05 + i * 0.10;
+      const osc = audioCtx.createOscillator();
+      osc.type = 'sine';
+      const f = 470 + i * 55 + Math.random() * 50;
+      osc.frequency.setValueAtTime(f * 0.78, t);
+      osc.frequency.exponentialRampToValueAtTime(f * 1.35, t + 0.07);
+      const g = audioCtx.createGain();
+      g.gain.setValueAtTime(0.001, t);
+      g.gain.linearRampToValueAtTime(0.11, t + 0.015);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.08);
+      osc.connect(g);
+      g.connect(masterGain);
+      osc.start(t);
+      osc.stop(t + 0.085);
+    }
+  }
+
+  function playWarningPulseSound() {
+    if (!audioCtx || audioCtx.state !== 'running') return;
+    const now = audioCtx.currentTime;
+    const osc = audioCtx.createOscillator();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(245, now);
+    osc.frequency.linearRampToValueAtTime(280, now + 0.09);
+    const g = audioCtx.createGain();
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(0.06, now + 0.025);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.14);
+    osc.connect(g);
+    g.connect(masterGain);
+    osc.start(now);
+    osc.stop(now + 0.15);
+  }
+
+  function playBurstFlowSound() {
+    if (!audioCtx || audioCtx.state !== 'running') return;
+    const now = audioCtx.currentTime;
+
+    const osc = audioCtx.createOscillator();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(330, now);
+    osc.frequency.exponentialRampToValueAtTime(155, now + 0.65);
+    const og = audioCtx.createGain();
+    og.gain.setValueAtTime(0.001, now);
+    og.gain.linearRampToValueAtTime(0.16, now + 0.05);
+    og.gain.exponentialRampToValueAtTime(0.001, now + 0.7);
+    osc.connect(og);
+    og.connect(masterGain);
+    osc.start(now);
+    osc.stop(now + 0.72);
+
+    const nSrc = audioCtx.createBufferSource();
+    nSrc.buffer = noiseBuffer;
+    const filter = audioCtx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(920, now);
+    filter.frequency.exponentialRampToValueAtTime(240, now + 1.25);
+    const ng = audioCtx.createGain();
+    ng.gain.setValueAtTime(0.001, now);
+    ng.gain.linearRampToValueAtTime(0.15, now + 0.12);
+    ng.gain.exponentialRampToValueAtTime(0.001, now + 1.3);
+    nSrc.connect(filter);
+    filter.connect(ng);
+    ng.connect(masterGain);
+    nSrc.start(now);
+    nSrc.stop(now + 1.35);
+  }
+
+  function playCompleteSound(starCount) {
+    if (!audioCtx || audioCtx.state !== 'running') return;
+    const now = audioCtx.currentTime;
+    const notes = [523.25, 587.33, 659.25, 783.99, 880.0, 1046.5];
+    const count = Math.min(notes.length, 3 + starCount);
+    for (let i = 0; i < count; i++) {
+      const t = now + i * 0.095;
+      const osc = audioCtx.createOscillator();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(notes[i], t);
+      const g = audioCtx.createGain();
+      g.gain.setValueAtTime(0.001, t);
+      g.gain.linearRampToValueAtTime(0.18, t + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.45);
+      osc.connect(g);
+      g.connect(masterGain);
+      osc.start(t);
+      osc.stop(t + 0.48);
+    }
+  }
+
+  function playSoftPop(pitch = 520) {
+    if (!audioCtx || audioCtx.state !== 'running') return;
+    const now = audioCtx.currentTime;
+    const osc = audioCtx.createOscillator();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(pitch, now);
+    osc.frequency.exponentialRampToValueAtTime(pitch * 1.35, now + 0.08);
+    const g = audioCtx.createGain();
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(0.11, now + 0.015);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
+    osc.connect(g);
+    g.connect(masterGain);
+    osc.start(now);
+    osc.stop(now + 0.11);
+  }
+
+  // ============================================================================
+  // 冷奴の5つの形状（四角 → 丸 → 花形 → 星形 → ハート形）＆ 徐々に大きくなる仕様
+  // ============================================================================
+  const TOFU_STAGE_DEFS = [
+    { id: 0, baseRadius: 114 }, // 1丁目: 四角
+    { id: 1, baseRadius: 128 }, // 2丁目: 丸
+    { id: 2, baseRadius: 142 }, // 3丁目: 花形
+    { id: 3, baseRadius: 156 }, // 4丁目: 星形
+    { id: 4, baseRadius: 170 }  // 5丁目: 特大ハート形
+  ];
+
+  function getTofuEdgeDist(shapeId, u, v) {
+    if (shapeId === 0) {
+      const ax = Math.abs(u);
+      const ay = Math.abs(v);
+      const half = 0.62;
+      const rad = 0.18;
+      const qx = Math.max(ax - half, 0);
+      const qy = Math.max(ay - half, 0);
+      const outD = Math.hypot(qx, qy);
+      const inD = Math.min(Math.max(ax - half, ay - half), 0);
+      const sdf = outD + inD - rad;
+      return -sdf / 0.80;
+    } else if (shapeId === 1) {
+      const r = Math.hypot(u, v);
+      return (0.82 - r) / 0.82;
+    } else if (shapeId === 2) {
+      const r = Math.hypot(u, v);
+      const t = Math.atan2(u, -v);
+      const R = 0.72 + 0.13 * Math.cos(5 * t);
+      return (R - r) / 0.85;
+    } else if (shapeId === 3) {
+      const r = Math.hypot(u, v);
+      const t = Math.atan2(u, -v);
+      const R = 0.65 + 0.19 * Math.cos(5 * t);
+      return (R - r) / 0.84;
+    } else {
+      const vy = v - 0.05;
+      const r = Math.hypot(u, vy);
+      const t = Math.atan2(u, -vy);
+      const cosT = Math.cos(t);
+      const sinT = Math.sin(t);
+      const topDip = 0.22 * Math.pow(Math.max(0, cosT), 4);
+      const upperLobes = 0.19 * (sinT * sinT) * Math.max(0, Math.cos(t * 0.5));
+      const bottomTip = 0.16 * Math.pow(Math.max(0, -cosT), 3);
+      const R = 0.67 - topDip + upperLobes + bottomTip;
+      return (R - r) / 0.82;
+    }
+  }
+
+  function computeContourPoints(shapeId, segments = 180) {
+    const pts = [];
+    const cy = shapeId === 4 ? 0.05 : 0;
+    for (let i = 0; i < segments; i++) {
+      const ang = (i / segments) * Math.PI * 2;
+      const dx = Math.sin(ang);
+      const dy = -Math.cos(ang);
+      let lo = 0;
+      let hi = 1.25;
+      for (let iter = 0; iter < 18; iter++) {
+        const mid = (lo + hi) * 0.5;
+        if (getTofuEdgeDist(shapeId, dx * mid, cy + dy * mid) > 0) {
+          lo = mid;
+        } else {
+          hi = mid;
+        }
+      }
+      const r = (lo + hi) * 0.5;
+      pts.push({ u: dx * r, v: cy + dy * r });
+    }
+    return pts;
+  }
+
+  const SHAPE_CONTOURS = [0, 1, 2, 3, 4].map(id => computeContourPoints(id, 180));
+
+  // ============================================================================
+  // 掘削グリッド（44 x 44マス）＆ 段差・陰影がくっきり見える表面テクスチャ
+  // ============================================================================
+  const GRID = 44;
+  const TEX_SIZE = 220;
+  const surfCanvas = document.createElement('canvas');
+  surfCanvas.width = TEX_SIZE;
+  surfCanvas.height = TEX_SIZE;
+  const surfCtx = surfCanvas.getContext('2d');
+  const surfImgData = surfCtx.createImageData(TEX_SIZE, TEX_SIZE);
+
+  const PLATE_CX = 535;
+  const PLATE_CY = 378;
+
+  let completedCount = 0;
+  let burstCount = 0;
+  let currentStageIndex = 0;
+  const completedCollection = [];
+  const burstCollection = [];
+
+  let tofu = {
+    shapeId: 0,
+    radius: 114,
+    depth: new Float32Array(GRID * GRID),
+    seep: new Float32Array(GRID * GRID),
+    edgeMap: new Float32Array(GRID * GRID),
+    insideMap: new Uint8Array(GRID * GRID),
+    insideCount: 1,
+    totalCapacity: 0,
+    maxDepth: 0,
+    soyAmount: 0,
+    soySurfaceH: 1.0,
+    pourCount: 0,
+    branches: [],
+    minBranchEdge: 1.0,
+    dangerRatio: 0,        // 0..1 外縁に近づくほど上がり、震えとしみの濃さを強める
+    stagePhase: 1,         // 1:まっさら, 2:掘り進め＆しみ, 3:決壊間近, 4:決壊または完成
+    state: 'INTRO',        // INTRO, PLAYING, GARNISHING, BURST
+    stateTimer: 0,
+    dropY: -240,
+    wobbleX: 0,
+    wobbleY: 0,
+    wobbleVX: 0,
+    wobbleVY: 0,
+    burstPoint: null,
+    burstSpillRadius: 0,
+    burstDroplets: [],
+    garnishItems: [],
+    hasEverDug: false,
+    textureDirty: true
+  };
+
+  // [改修2] 右下に大きく分かりやすく配置したスプーン
+  const spoon = {
+    homeX: 985,
+    homeY: 585,
+    x: 985,
+    y: 585,
+    targetX: 985,
+    targetY: 585,
+    isDragging: false,
+    tilt: -0.42
+  };
+
+  // [改修2] 大きく光るしょうゆ差し
+  const soyBottle = {
+    homeX: 960,
+    homeY: 255,
+    x: 960,
+    y: 255,
+    tilt: 0,
+    pourAnim: 0,
+    pourTargetX: PLATE_CX,
+    pourTargetY: PLATE_CY - 30,
+    bounce: 0,
+    tapRipple: 0
+  };
+
+  const garnishBowl = {
+    x: 185,
+    y: 242,
+    bounce: 0
+  };
+
+  const scrapBowl = {
+    x: 1118,
+    y: 405,
+    pieces: []
+  };
+
+  const tablePropsReaction = {
+    gingerBounce: 0,
+    tomatoBounce: 0,
+    teaBounce: 0,
+    chopstickBounce: 0,
+    flowerSwayBoost: 0
+  };
+
+  // パーティクル（スプーン先端から飛び散るかけら、小椀へ飛ぶかけら、湯気、キラキラ、花吹雪）
+  const localSplashCrumbs = [];
+  const flyingCrumbs = [];
+  const steamParticles = [];
+  const sparkles = [];
+  const confetti = [];
+
+  let globalTime = 0;
+  let idleTime = 0;
+  let warningSoundTimer = 0;
+  let handGuideAlpha = 1.0;
+
+  // ============================================================================
+  // 冷奴のセットアップ
+  // ============================================================================
+  function setupTofu(stageIdx) {
+    const def = TOFU_STAGE_DEFS[stageIdx % TOFU_STAGE_DEFS.length];
+    const growthBonus = Math.min(completedCount * 5, 34);
+    tofu.shapeId = def.id;
+    tofu.radius = Math.min(def.baseRadius + growthBonus, 192);
+    tofu.depth.fill(0);
+    tofu.seep.fill(0);
+    tofu.edgeMap.fill(-1);
+    tofu.insideMap.fill(0);
+
+    let count = 0;
+    for (let gy = 0; gy < GRID; gy++) {
+      const v = ((gy + 0.5) / GRID) * 2 - 1;
+      for (let gx = 0; gx < GRID; gx++) {
+        const u = ((gx + 0.5) / GRID) * 2 - 1;
+        const idx = gy * GRID + gx;
+        const ed = getTofuEdgeDist(tofu.shapeId, u, v);
+        tofu.edgeMap[idx] = ed;
+        if (ed > 0) {
+          tofu.insideMap[idx] = 1;
+          count++;
+        }
+      }
+    }
+    tofu.insideCount = Math.max(1, count);
+    tofu.totalCapacity = 0;
+    tofu.maxDepth = 0;
+    tofu.soyAmount = 0;
+    tofu.soySurfaceH = 1.0;
+    tofu.pourCount = 0;
+    tofu.branches = [];
+    tofu.minBranchEdge = 1.0;
+    tofu.dangerRatio = 0;
+    tofu.stagePhase = 1;
+    tofu.state = 'INTRO';
+    tofu.stateTimer = 0;
+    tofu.dropY = -260;
+    tofu.wobbleX = 0;
+    tofu.wobbleY = 0;
+    tofu.wobbleVX = 0;
+    tofu.wobbleVY = 0;
+    tofu.burstPoint = null;
+    tofu.burstSpillRadius = 0;
+    tofu.burstDroplets = [];
+    tofu.garnishItems = [];
+    tofu.hasEverDug = false;
+    tofu.textureDirty = true;
+    handGuideAlpha = 1.0;
+  }
+
+  setupTofu(0);
+
+  // ============================================================================
+  // 掘削・水位計算・2〜3回の注ぎで確実に段階が見えるしみの連鎖ロジック
+  // ============================================================================
+  function recalcTofuMetrics() {
+    let cap = 0;
+    let maxD = 0;
+    for (let i = 0; i < GRID * GRID; i++) {
+      if (tofu.insideMap[i]) {
+        const d = tofu.depth[i];
+        cap += d;
+        if (d > maxD) maxD = d;
+      }
+    }
+    tofu.totalCapacity = cap;
+    tofu.maxDepth = maxD;
+
+    if (tofu.soyAmount <= 0.001 || maxD <= 0.005) {
+      tofu.soySurfaceH = 1.05;
+    } else {
+      let lo = 0.0;
+      let hi = maxD;
+      for (let iter = 0; iter < 14; iter++) {
+        const mid = (lo + hi) * 0.5;
+        let vol = 0;
+        for (let i = 0; i < GRID * GRID; i++) {
+          if (tofu.insideMap[i]) {
+            const diff = tofu.depth[i] - mid;
+            if (diff > 0) vol += diff;
+          }
+        }
+        if (vol > tofu.soyAmount) {
+          lo = mid;
+        } else {
+          hi = mid;
+        }
+      }
+      tofu.soySurfaceH = (lo + hi) * 0.5;
+    }
+  }
+
+  function getOutwardDirection(u, v) {
+    const eps = 0.03;
+    const dx = getTofuEdgeDist(tofu.shapeId, u + eps, v) - getTofuEdgeDist(tofu.shapeId, u - eps, v);
+    const dy = getTofuEdgeDist(tofu.shapeId, u, v + eps) - getTofuEdgeDist(tofu.shapeId, u, v - eps);
+    let ox = -dx;
+    let oy = -dy;
+    const len = Math.hypot(ox, oy);
+    if (len < 1e-4) {
+      const r = Math.hypot(u, v) || 1;
+      return { x: u / r, y: v / r };
+    }
+    return { x: ox / len, y: oy / len };
+  }
+
+  function paintSeepAt(u, v, radiusU, strength) {
+    const cgx = ((u + 1) * 0.5) * GRID;
+    const cgy = ((v + 1) * 0.5) * GRID;
+    const rGrid = radiusU * GRID * 0.5;
+    const minX = Math.max(0, Math.floor(cgx - rGrid - 1));
+    const maxX = Math.min(GRID - 1, Math.ceil(cgx + rGrid + 1));
+    const minY = Math.max(0, Math.floor(cgy - rGrid - 1));
+    const maxY = Math.min(GRID - 1, Math.ceil(cgy + rGrid + 1));
+
+    for (let gy = minY; gy <= maxY; gy++) {
+      for (let gx = minX; gx <= maxX; gx++) {
+        const idx = gy * GRID + gx;
+        if (!tofu.insideMap[idx]) continue;
+        const dist = Math.hypot(gx + 0.5 - cgx, gy + 0.5 - cgy);
+        if (dist < rGrid) {
+          const falloff = 1 - dist / rGrid;
+          const nextVal = Math.min(1, tofu.seep[idx] + falloff * strength);
+          if (nextVal > tofu.seep[idx]) {
+            tofu.seep[idx] = nextVal;
+          }
+        }
+      }
+    }
+    tofu.textureDirty = true;
+  }
+
+  // くぼみの周囲から14本の親枝を放射状に生成
+  function spawnInitialBranchesAroundCavity() {
+    const wetCells = [];
+    for (let gy = 0; gy < GRID; gy++) {
+      for (let gx = 0; gx < GRID; gx++) {
+        const idx = gy * GRID + gx;
+        if (tofu.insideMap[idx] && tofu.depth[idx] > Math.max(0.05, tofu.maxDepth * 0.25)) {
+          wetCells.push({
+            u: ((gx + 0.5) / GRID) * 2 - 1,
+            v: ((gy + 0.5) / GRID) * 2 - 1
+          });
+        }
+      }
+    }
+    if (wetCells.length === 0) return;
+
+    const numDirections = 14;
+    for (let k = 0; k < numDirections; k++) {
+      const targetAngle = (k / numDirections) * Math.PI * 2 + (Math.random() - 0.5) * 0.18;
+      const dirX = Math.cos(targetAngle);
+      const dirY = Math.sin(targetAngle);
+
+      let bestCell = wetCells[0];
+      let bestProj = -999;
+      for (let i = 0; i < wetCells.length; i++) {
+        const proj = wetCells[i].u * dirX + wetCells[i].v * dirY;
+        if (proj > bestProj) {
+          bestProj = proj;
+          bestCell = wetCells[i];
+        }
+      }
+
+      const outDir = getOutwardDirection(bestCell.u, bestCell.v);
+      const baseAng = Math.atan2(outDir.y, outDir.x) + (Math.random() - 0.5) * 0.42;
+
+      tofu.branches.push({
+        pts: [{ u: bestCell.u, v: bestCell.v }],
+        angle: baseAng,
+        gen: 0,
+        thickness: 3.6 + Math.random() * 1.1,
+        isLeader: k % 2 === 0, // 外縁へ確実に段階進行させる主幹枝
+        active: true
+      });
+    }
+  }
+
+  // [追加層] 掘って2〜3回注ぐ通常の遊びで、1回目:枝分かれ浸透 → 2回目:外縁近くで濃色＆震え → 3回目:決壊 が必ず見える連鎖設計
+  function advanceBranchesOnPour(overflowRatio) {
+    tofu.pourCount++;
+
+    if (tofu.branches.length === 0) {
+      spawnInitialBranchesAroundCavity();
+    } else {
+      // 新しく掘り広げた場所からも追加の枝を補う
+      const wetCells = [];
+      for (let gy = 0; gy < GRID; gy++) {
+        for (let gx = 0; gx < GRID; gx++) {
+          const idx = gy * GRID + gx;
+          if (tofu.insideMap[idx] && tofu.depth[idx] > tofu.soySurfaceH) {
+            wetCells.push({
+              u: ((gx + 0.5) / GRID) * 2 - 1,
+              v: ((gy + 0.5) / GRID) * 2 - 1
+            });
+          }
+        }
+      }
+      for (let n = 0; n < 3 && wetCells.length > 0 && tofu.branches.length < 90; n++) {
+        const c = wetCells[Math.floor(Math.random() * wetCells.length)];
+        const outDir = getOutwardDirection(c.u, c.v);
+        const ang = Math.atan2(outDir.y, outDir.x) + (Math.random() - 0.5) * 0.5;
+        tofu.branches.push({
+          pts: [{ u: c.u, v: c.v }],
+          angle: ang,
+          gen: 0,
+          thickness: 3.0,
+          isLeader: false,
+          active: true
+        });
+      }
+    }
+
+    // 蓄積効果：深く掘るほど1回で溜まる量が増えると同時に、しみの進行圧も上がる
+    const depthBoost = 1.0 + tofu.maxDepth * 0.38 + overflowRatio * 0.25;
+    const currentLen = tofu.branches.length;
+    const newSubBranches = [];
+
+    for (let i = 0; i < currentLen; i++) {
+      const br = tofu.branches[i];
+      if (!br.active) continue;
+
+      const startTip = br.pts[br.pts.length - 1];
+      const currentEd = Math.max(0.01, getTofuEdgeDist(tofu.shapeId, startTip.u, startTip.v));
+
+      // 注ぐ回数に応じた壁残り距離に対する進行割合
+      // 1回目: 壁の途中(約48%)までくっきり枝分かれして広がる
+      // 2回目: 外縁のすぐ手前(残り距離 0.08〜0.14)まで迫り、色が濃くなって震える（段階3確定）
+      // 3回目以降（または極端に壁を薄く掘った2回目）: 外縁を突破して決壊！
+      let targetTravel;
+      if (tofu.pourCount === 1) {
+        targetTravel = Math.max(0.16 * depthBoost, currentEd * (0.45 + Math.random() * 0.12));
+        // 1回目でいきなり決壊しないよう、極端に外壁を削っていない限り手前で止める
+        if (currentEd > 0.14) {
+          targetTravel = Math.min(targetTravel, currentEd - 0.22);
+        }
+      } else if (tofu.pourCount === 2) {
+        if (br.isLeader) {
+          const remainTarget = currentEd < 0.14 ? -0.02 : (0.075 + Math.random() * 0.055);
+          targetTravel = Math.max(0.10, currentEd - remainTarget);
+        } else {
+          targetTravel = currentEd * (0.58 + Math.random() * 0.18);
+        }
+      } else {
+        targetTravel = br.isLeader
+          ? currentEd + 0.06 + Math.random() * 0.05
+          : currentEd * (0.75 + Math.random() * 0.35);
+      }
+
+      // 2セグメントに分けて自然な折れ曲がり枝にする
+      const segs = 2;
+      let curU = startTip.u;
+      let curV = startTip.v;
+      for (let s = 0; s < segs; s++) {
+        const outDir = getOutwardDirection(curU, curV);
+        const outAng = Math.atan2(outDir.y, outDir.x);
+        let diff = outAng - br.angle;
+        while (diff > Math.PI) diff -= Math.PI * 2;
+        while (diff < -Math.PI) diff += Math.PI * 2;
+        br.angle += diff * 0.65 + (Math.random() - 0.5) * 0.36;
+
+        const stepLen = targetTravel / segs;
+        curU += Math.cos(br.angle) * stepLen;
+        curV += Math.sin(br.angle) * stepLen;
+        br.pts.push({ u: curU, v: curV });
+        paintSeepAt(curU, curV, 0.08, 0.34);
+
+        // 既存のしみの先から子枝が二股に分かれる連鎖
+        if (s === 0 && br.gen < 3 && tofu.branches.length + newSubBranches.length < 96) {
+          const side = (i + s) % 2 === 0 ? 1 : -1;
+          const splitAng = br.angle + side * (0.44 + Math.random() * 0.28);
+          const subStep = stepLen * (0.82 + Math.random() * 0.25);
+          const midU = curU + Math.cos(splitAng) * subStep * 0.55;
+          const midV = curV + Math.sin(splitAng) * subStep * 0.55;
+          const endU = midU + Math.cos(splitAng + side * 0.18) * subStep * 0.55;
+          const endV = midV + Math.sin(splitAng + side * 0.18) * subStep * 0.55;
+          newSubBranches.push({
+            pts: [{ u: curU, v: curV }, { u: midU, v: midV }, { u: endU, v: endV }],
+            angle: splitAng,
+            gen: br.gen + 1,
+            thickness: Math.max(1.4, br.thickness * 0.68),
+            isLeader: false,
+            active: true
+          });
+          paintSeepAt(midU, midV, 0.065, 0.25);
+          paintSeepAt(endU, endV, 0.06, 0.22);
+        }
+      }
+    }
+
+    for (let i = 0; i < newSubBranches.length; i++) {
+      tofu.branches.push(newSubBranches[i]);
+    }
+
+    checkSeepPhaseAndBurst(true);
+  }
+
+  // 放置中もゆっくりしみが呼吸するように伸びる（ただし外縁手前 0.18 で必ず止まり、放置決壊しない）
+  function updatePassiveSeep(dt) {
+    if (tofu.state !== 'PLAYING' || tofu.soyAmount <= 0.05 || tofu.branches.length === 0) return;
+
+    const speed = (0.007 + tofu.maxDepth * 0.009) * dt;
+    let moved = false;
+
+    for (let i = 0; i < tofu.branches.length; i++) {
+      const br = tofu.branches[i];
+      if (!br.active) continue;
+      const tip = br.pts[br.pts.length - 1];
+      const ed = getTofuEdgeDist(tofu.shapeId, tip.u, tip.v);
+      if (ed <= 0.18) continue;
+
+      const outDir = getOutwardDirection(tip.u, tip.v);
+      const outAng = Math.atan2(outDir.y, outDir.x);
+      let diff = outAng - br.angle;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      br.angle += diff * 0.05;
+
+      const nu = tip.u + Math.cos(br.angle) * speed;
+      const nv = tip.v + Math.sin(br.angle) * speed;
+      if (getTofuEdgeDist(tofu.shapeId, nu, nv) > 0.175) {
+        tip.u = nu;
+        tip.v = nv;
+        moved = true;
+        if (Math.random() < 0.10) {
+          paintSeepAt(nu, nv, 0.06, 0.02);
+        }
+      }
+    }
+
+    if (moved) {
+      checkSeepPhaseAndBurst(false);
+    }
+  }
+
+  function checkSeepPhaseAndBurst(allowBurst) {
+    let minEd = 1.0;
+    let closestPt = null;
+
+    for (let i = 0; i < tofu.branches.length; i++) {
+      const pts = tofu.branches[i].pts;
+      const tip = pts[pts.length - 1];
+      const ed = getTofuEdgeDist(tofu.shapeId, tip.u, tip.v);
+      if (ed < minEd) {
+        minEd = ed;
+        closestPt = tip;
+      }
+    }
+
+    // しょうゆが入った状態で外側の壁をスプーンで直接薄く掘り抜いた場合も決壊判定
+    if (tofu.soyAmount > 0.25) {
+      for (let gy = 0; gy < GRID; gy++) {
+        for (let gx = 0; gx < GRID; gx++) {
+          const idx = gy * GRID + gx;
+          if (!tofu.insideMap[idx]) continue;
+          const d = tofu.depth[idx];
+          if (d > tofu.soySurfaceH && d > 0.26) {
+            const ed = tofu.edgeMap[idx] - d * 0.09;
+            if (ed < minEd) {
+              minEd = ed;
+              closestPt = {
+                u: ((gx + 0.5) / GRID) * 2 - 1,
+                v: ((gy + 0.5) / GRID) * 2 - 1
+              };
+            }
+          }
+        }
+      }
+    }
+
+    tofu.minBranchEdge = minEd;
+    // 外側に近づくほど 0 → 1 へ上昇する危険度（しみの濃化と震えの強さに直結）
+    if (tofu.soyAmount > 0.05 && tofu.branches.length > 0) {
+      tofu.dangerRatio = Math.max(0, Math.min(1, 1 - (minEd - 0.03) / 0.45));
+      tofu.textureDirty = true;
+    } else {
+      tofu.dangerRatio = 0;
+    }
+
+    if (allowBurst && minEd <= 0.03 && closestPt) {
+      triggerBurst(closestPt.u, closestPt.v);
+      return;
+    }
+
+    if (tofu.totalCapacity < 0.15 && tofu.soyAmount <= 0.001) {
+      tofu.stagePhase = 1;
+    } else if (minEd < 0.26 && tofu.soyAmount > 0.05) {
+      tofu.stagePhase = 3;
+    } else {
+      tofu.stagePhase = 2;
+    }
+  }
+
+  // [改修1] なぞった場所が一段ずつ深くへこみ、スプーンの動きに合わせてかけらが飛ぶ掘削処理
+  let crumbSpawnAccum = 0;
+  let splashAccum = 0;
+  function digTofuAtLogical(lx, ly, moveVX = 0, moveVY = 0) {
+    if (tofu.state !== 'PLAYING') return;
+    const dx = lx - (PLATE_CX + tofu.wobbleX);
+    const dy = ly - (PLATE_CY + tofu.dropY + tofu.wobbleY);
+    const u = dx / tofu.radius;
+    const v = dy / tofu.radius;
+
+    const centerEd = getTofuEdgeDist(tofu.shapeId, u, v);
+    if (centerEd <= -0.06) return;
+
+    const brushRadiusU = 0.22;
+    const cgx = ((u + 1) * 0.5) * GRID;
+    const cgy = ((v + 1) * 0.5) * GRID;
+    const rGrid = brushRadiusU * GRID * 0.5;
+
+    const minX = Math.max(0, Math.floor(cgx - rGrid - 1));
+    const maxX = Math.min(GRID - 1, Math.ceil(cgx + rGrid + 1));
+    const minY = Math.max(0, Math.floor(cgy - rGrid - 1));
+    const maxY = Math.min(GRID - 1, Math.ceil(cgy + rGrid + 1));
+
+    let dugAmount = 0;
+    let touchedInside = false;
+    let localMaxD = 0;
+
+    for (let gy = minY; gy <= maxY; gy++) {
+      for (let gx = minX; gx <= maxX; gx++) {
+        const idx = gy * GRID + gx;
+        if (!tofu.insideMap[idx]) continue;
+
+        const dist = Math.hypot(gx + 0.5 - cgx, gy + 0.5 - cgy);
+        if (dist >= rGrid) continue;
+        touchedInside = true;
+
+        const ed = tofu.edgeMap[idx];
+        const edgeFactor = Math.min(1.0, Math.max(0.18, ed / 0.15));
+        // スプーンの皿の形に沿ったしっかりした掘り応え（1なぞりで明確な1段が掘れる）
+        const falloff = Math.pow(1 - dist / rGrid, 1.15);
+        const delta = 0.115 * falloff * edgeFactor;
+
+        const prev = tofu.depth[idx];
+        const maxAllowed = Math.min(1.0, 0.36 + ed * 1.18);
+        const next = Math.min(maxAllowed, prev + delta);
+        if (next > prev) {
+          tofu.depth[idx] = next;
+          dugAmount += next - prev;
+          if (next > localMaxD) localMaxD = next;
+        }
+      }
+    }
+
+    // スプーンで表面をなぞる動きに合わせて白い豆腐のかけらがぷるっと飛び散る演出
+    const dragSpeed = Math.hypot(moveVX, moveVY);
+    if (dugAmount > 0.008 || (touchedInside && dragSpeed > 2.5 && Math.random() < 0.35)) {
+      splashAccum += dugAmount + 0.08;
+      if (splashAccum > 0.16 && localSplashCrumbs.length < 45) {
+        splashAccum = 0;
+        const count = dugAmount > 0.12 ? 2 : 1;
+        for (let k = 0; k < count; k++) {
+          const baseAng = dragSpeed > 1
+            ? Math.atan2(-moveVY, -moveVX) + (Math.random() - 0.5) * 1.5
+            : Math.random() * Math.PI * 2;
+          const spd = 45 + Math.random() * 85;
+          localSplashCrumbs.push({
+            x: lx + (Math.random() - 0.5) * 16,
+            y: ly + (Math.random() - 0.5) * 16,
+            vx: Math.cos(baseAng) * spd,
+            vy: Math.sin(baseAng) * spd - (55 + Math.random() * 45),
+            r: 3.5 + Math.random() * 4.5,
+            rot: Math.random() * Math.PI,
+            life: 0,
+            maxLife: 0.42 + Math.random() * 0.22
+          });
+        }
+      }
+    }
+
+    if (dugAmount > 0.008) {
+      idleTime = 0;
+      tofu.hasEverDug = true;
+      tofu.textureDirty = true;
+      recalcTofuMetrics();
+      playDigSound(localMaxD);
+
+      tofu.wobbleVX += (Math.random() - 0.5) * 20;
+      tofu.wobbleVY += (Math.random() - 0.5) * 20;
+
+      // 朱塗りの小椀へも大きめのかけらが飛んで溜まる
+      crumbSpawnAccum += dugAmount;
+      if (crumbSpawnAccum > 0.65) {
+        crumbSpawnAccum = 0;
+        flyingCrumbs.push({
+          sx: lx,
+          sy: ly,
+          tx: scrapBowl.x + (Math.random() - 0.5) * 30,
+          ty: scrapBowl.y + (Math.random() - 0.5) * 18,
+          t: 0,
+          size: 5.5 + Math.random() * 4.5
+        });
+      }
+
+      checkSeepPhaseAndBurst(tofu.soyAmount > 0.25);
+    }
+  }
+
+  function pourSoySauce() {
+    if (tofu.state !== 'PLAYING') return;
+    idleTime = 0;
+    soyBottle.tapRipple = 1.0;
+
+    // まだ掘っていない場合は少し掘って手がかりを見せる
+    if (tofu.totalCapacity < 1.0) {
+      soyBottle.bounce = 1.0;
+      playSoftPop(430);
+      digTofuAtLogical(PLATE_CX, PLATE_CY, 4, 0);
+      return;
+    }
+
+    let sumU = 0;
+    let sumV = 0;
+    let sumW = 0;
+    for (let gy = 0; gy < GRID; gy++) {
+      const v = ((gy + 0.5) / GRID) * 2 - 1;
+      for (let gx = 0; gx < GRID; gx++) {
+        const idx = gy * GRID + gx;
+        if (tofu.insideMap[idx] && tofu.depth[idx] > 0.05) {
+          const u = ((gx + 0.5) / GRID) * 2 - 1;
+          const w = tofu.depth[idx];
+          sumU += u * w;
+          sumV += v * w;
+          sumW += w;
+        }
+      }
+    }
+    const targetU = sumW > 0 ? sumU / sumW : 0;
+    const targetV = sumW > 0 ? sumV / sumW : 0;
+    soyBottle.pourTargetX = PLATE_CX + targetU * tofu.radius * 0.68;
+    soyBottle.pourTargetY = PLATE_CY + targetV * tofu.radius * 0.68;
+    soyBottle.pourAnim = 0.62;
+
+    playPourSound();
+
+    // 深く広く掘るほど1回でたっぷり溜まる蓄積設計
+    const baseGain = 6.5 + tofu.maxDepth * 16.5 + tofu.totalCapacity * 0.14;
+    const maxHoldable = tofu.totalCapacity * 0.95;
+    const nextAmount = tofu.soyAmount + baseGain;
+
+    let overflowRatio = 0;
+    if (nextAmount > maxHoldable) {
+      overflowRatio = Math.min(2.0, (nextAmount - maxHoldable) / Math.max(8, maxHoldable));
+      tofu.soyAmount = maxHoldable;
+    } else {
+      tofu.soyAmount = nextAmount;
+    }
+
+    tofu.wobbleVY += 28;
+    recalcTofuMetrics();
+    tofu.textureDirty = true;
+
+    advanceBranchesOnPour(overflowRatio);
+  }
+
+  // [追加層] 決壊発生：壁の裂け目から皿へしょうゆが勢いよく流れ出して広がる演出
+  function triggerBurst(bu, bv) {
+    if (tofu.state !== 'PLAYING') return;
+    tofu.state = 'BURST';
+    tofu.stagePhase = 4;
+    tofu.dangerRatio = 1.0;
+    tofu.stateTimer = 0;
+    const ang = Math.atan2(bv, bu);
+    let lo = 0;
+    let hi = 1.3;
+    const dx = Math.cos(ang);
+    const dy = Math.sin(ang);
+    for (let i = 0; i < 14; i++) {
+      const mid = (lo + hi) * 0.5;
+      if (getTofuEdgeDist(tofu.shapeId, dx * mid, dy * mid) > 0) lo = mid;
+      else hi = mid;
+    }
+    const r = (lo + hi) * 0.5;
+    tofu.burstPoint = { u: dx * r, v: dy * r, angle: ang };
+    tofu.burstSpillRadius = 12;
+
+    // 流れ出すしょうゆのしぶき玉を生成
+    tofu.burstDroplets = [];
+    for (let i = 0; i < 16; i++) {
+      const spreadAng = ang + (Math.random() - 0.5) * 0.95;
+      const dist = 24 + Math.random() * 115;
+      tofu.burstDroplets.push({
+        ang: spreadAng,
+        maxDist: dist,
+        r: 5 + Math.random() * 11,
+        delay: i * 0.04
+      });
+    }
+
+    tofu.wobbleVX = dx * 60;
+    tofu.wobbleVY = dy * 60;
+    tofu.textureDirty = true;
+    playBurstFlowSound();
+  }
+
+  function triggerGarnishComplete() {
+    if (tofu.state !== 'PLAYING' || tofu.soyAmount <= 0.4) {
+      garnishBowl.bounce = 1.0;
+      playSoftPop(480);
+      return;
+    }
+    idleTime = 0;
+    tofu.state = 'GARNISHING';
+    tofu.stagePhase = 4;
+    tofu.stateTimer = 0;
+    garnishBowl.bounce = 1.0;
+
+    tofu.garnishItems = [];
+    for (let i = 0; i < 14; i++) {
+      const ang = Math.random() * Math.PI * 2;
+      const rad = Math.random() * tofu.radius * 0.42;
+      tofu.garnishItems.push({
+        type: 'katsuobushi',
+        x: Math.cos(ang) * rad,
+        y: Math.sin(ang) * rad - 8,
+        rot: Math.random() * Math.PI * 2,
+        w: 18 + Math.random() * 14,
+        h: 7 + Math.random() * 6,
+        delay: i * 0.025,
+        phase: Math.random() * Math.PI * 2
+      });
+    }
+    for (let i = 0; i < 16; i++) {
+      const ang = Math.random() * Math.PI * 2;
+      const rad = Math.random() * tofu.radius * 0.36;
+      tofu.garnishItems.push({
+        type: 'negi',
+        x: Math.cos(ang) * rad,
+        y: Math.sin(ang) * rad - 4,
+        r: 5.5 + Math.random() * 3.5,
+        delay: 0.15 + i * 0.022
+      });
+    }
+
+    const stars = getSoyStarLevel();
+    playCompleteSound(stars);
+
+    const sparkCount = 18 + stars * 10;
+    for (let i = 0; i < sparkCount; i++) {
+      const ang = (i / sparkCount) * Math.PI * 2 + Math.random() * 0.3;
+      const spd = 70 + Math.random() * 130;
+      sparkles.push({
+        x: PLATE_CX + (Math.random() - 0.5) * 60,
+        y: PLATE_CY + (Math.random() - 0.5) * 60,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 30,
+        life: 1.2 + Math.random() * 0.5,
+        maxLife: 1.7,
+        color: i % 2 === 0 ? '#ffd84d' : '#fff3b0',
+        size: 6 + Math.random() * 6
+      });
+    }
+  }
+
+  function getSoyStarLevel() {
+    const norm = tofu.soyAmount / (tofu.insideCount * 0.15);
+    if (norm >= 0.80) return 3;
+    if (norm >= 0.38) return 2;
+    if (tofu.soyAmount > 0.4) return 1;
+    return 0;
+  }
+
+  function getSoyGaugeRatio() {
+    return Math.min(1.0, tofu.soyAmount / (tofu.insideCount * 0.19));
+  }
+
+  // [改修3] 下の薄いコレクション帯に大きくはっきり並ぶミニチュア絵（72x72の高解像度）
+  function createMiniSnapshot(isBurst) {
+    renderTofuSurfaceTexture();
+    const mini = document.createElement('canvas');
+    mini.width = 72;
+    mini.height = 72;
+    const mctx = mini.getContext('2d');
+
+    const cx = 36;
+    const cy = 36;
+    const r = 24;
+
+    // ミニチュアの和皿
+    mctx.fillStyle = '#e4eff7';
+    mctx.strokeStyle = '#355f8a';
+    mctx.lineWidth = 2.8;
+    mctx.beginPath();
+    mctx.arc(cx, cy + 2, 31, 0, Math.PI * 2);
+    mctx.fill();
+    mctx.stroke();
+
+    // 決壊の場合は皿に大きく広がった濃口しょうゆの池をはっきり描く
+    if (isBurst && tofu.burstPoint) {
+      const bx = cx + Math.cos(tofu.burstPoint.angle) * (r * 0.85);
+      const by = cy + Math.sin(tofu.burstPoint.angle) * (r * 0.85);
+      mctx.fillStyle = 'rgba(104, 38, 10, 0.92)';
+      mctx.beginPath();
+      mctx.arc(bx, by + 2, 14, 0, Math.PI * 2);
+      mctx.fill();
+    }
+
+    const contour = SHAPE_CONTOURS[tofu.shapeId];
+    mctx.fillStyle = '#ded7c8';
+    mctx.beginPath();
+    for (let i = 0; i < contour.length; i++) {
+      const px = cx + contour[i].u * r;
+      const py = cy + 4 + contour[i].v * r;
+      if (i === 0) mctx.moveTo(px, py);
+      else mctx.lineTo(px, py);
+    }
+    mctx.closePath();
+    mctx.fill();
+
+    mctx.save();
+    mctx.beginPath();
+    for (let i = 0; i < contour.length; i++) {
+      const px = cx + contour[i].u * r;
+      const py = cy + contour[i].v * r;
+      if (i === 0) mctx.moveTo(px, py);
+      else mctx.lineTo(px, py);
+    }
+    mctx.closePath();
+    mctx.clip();
+    mctx.drawImage(surfCanvas, cx - r, cy - r, r * 2, r * 2);
+    mctx.restore();
+
+    if (!isBurst) {
+      mctx.fillStyle = '#c9935b';
+      for (let i = 0; i < 6; i++) {
+        const a = (i / 6) * Math.PI * 2;
+        mctx.beginPath();
+        mctx.ellipse(cx + Math.cos(a) * 5.5, cy + Math.sin(a) * 5.5, 5, 2.2, a, 0, Math.PI * 2);
+        mctx.fill();
+      }
+      mctx.fillStyle = '#47a82e';
+      for (let i = 0; i < 7; i++) {
+        const a = (i / 7) * Math.PI * 2 + 0.4;
+        mctx.beginPath();
+        mctx.arc(cx + Math.cos(a) * 4.5, cy + Math.sin(a) * 4.5, 2.4, 0, Math.PI * 2);
+        mctx.fill();
+      }
+    }
+
+    return {
+      canvas: mini,
+      stars: isBurst ? 0 : getSoyStarLevel(),
+      popAnim: 1.0
+    };
+  }
+
+  // ============================================================================
+  // [改修1] 段差・へこみの影・断面の白さの違いが一目で分かる表面シェーディング
+  // ============================================================================
+  function sampleBilinear(arr, gx, gy) {
+    const x0 = Math.max(0, Math.min(GRID - 1, Math.floor(gx)));
+    const y0 = Math.max(0, Math.min(GRID - 1, Math.floor(gy)));
+    const x1 = Math.min(GRID - 1, x0 + 1);
+    const y1 = Math.min(GRID - 1, y0 + 1);
+    const fx = Math.max(0, Math.min(1, gx - x0));
+    const fy = Math.max(0, Math.min(1, gy - y0));
+
+    const v00 = arr[y0 * GRID + x0];
+    const v10 = arr[y0 * GRID + x1];
+    const v01 = arr[y1 * GRID + x0];
+    const v11 = arr[y1 * GRID + x1];
+
+    const top = v00 + (v10 - v00) * fx;
+    const bot = v01 + (v11 - v01) * fx;
+    return top + (bot - top) * fy;
+  }
+
+  // 滑らかな深さから「スプーンで一段ずつすくった段差」を作る階段関数
+  function steppedDepth(d) {
+    if (d <= 0.03) return 0;
+    const steps = 4.5;
+    const scaled = d * steps;
+    const fl = Math.floor(scaled);
+    const fr = scaled - fl;
+    // 段の境目をキュッと引き締めて段差の輪郭を出す
+    const crisp = fr < 0.28 ? (fr / 0.28) * 0.25 : 0.25 + ((fr - 0.28) / 0.72) * 0.75;
+    return (fl + crisp) / steps;
+  }
+
+  function renderTofuSurfaceTexture() {
+    const data = surfImgData.data;
+    const scale = GRID / TEX_SIZE;
+    const soyH = tofu.soySurfaceH;
+    const danger = tofu.dangerRatio;
+
+    for (let py = 0; py < TEX_SIZE; py++) {
+      const gy = (py + 0.5) * scale - 0.5;
+      for (let px = 0; px < TEX_SIZE; px++) {
+        const gx = (px + 0.5) * scale - 0.5;
+
+        const rawD = sampleBilinear(tofu.depth, gx, gy);
+        const rawUL = sampleBilinear(tofu.depth, gx - 1.15, gy - 1.15);
+        const rawBR = sampleBilinear(tofu.depth, gx + 1.15, gy + 1.15);
+        const seep = sampleBilinear(tofu.seep, gx, gy);
+
+        const sd = steppedDepth(rawD);
+        const sdUL = steppedDepth(rawUL);
+        const sdBR = steppedDepth(rawBR);
+
+        // 表面（つるつるの純白クリーム色）と、掘った断面の白さ（一段ごとにしっとり落ち着いた象牙色へ変化）
+        let r, g, b;
+        if (rawD <= 0.032) {
+          r = 254;
+          g = 252;
+          b = 247;
+        } else {
+          // 掘った内部の断面色：深さの段ごとに明確にトーンが下がり、表面との白さの違いが一目で分かる
+          const tier = Math.floor(sd * 4.5);
+          const tierDrop = tier * 11 + sd * 34;
+          r = 242 - tierDrop * 1.05;
+          g = 237 - tierDrop * 1.12;
+          b = 226 - tierDrop * 1.25;
+
+          // 段差の等高線エッジ（スプーンのすくい跡の輪郭線）
+          const stepFrac = (rawD * 4.5) % 1;
+          if (stepFrac < 0.14) {
+            r -= 13;
+            g -= 14;
+            b -= 16;
+          }
+        }
+
+        // 左上からの強い立体光による「へこみの崖の影」と「右下断面のリムハイライト」
+        const cliffShadow = Math.max(0, sd - sdUL);
+        const rimLight = Math.max(0, sd - sdBR);
+
+        if (cliffShadow > 0.005) {
+          const sh = Math.min(68, cliffShadow * 195);
+          r -= sh * 1.05;
+          g -= sh * 1.08;
+          b -= sh * 0.96; // わずかに涼しげな影色で立体感を強調
+        }
+        if (rimLight > 0.005 && rawD > 0.04) {
+          const hl = Math.min(26, rimLight * 95);
+          r += hl;
+          g += hl * 0.98;
+          b += hl * 0.92;
+        }
+
+        // 掘った穴のフチ（未掘削→掘削の境界）をくっきり際立たせる縁取り影
+        if (rawD > 0.035 && rawUL <= 0.035) {
+          r -= 24;
+          g -= 25;
+          b -= 24;
+        }
+
+        // 壁の中に広がるおしょうゆのしみ（外側に近づくほど濃い焦げ茶色に変化）
+        if (seep > 0.004) {
+          const s = Math.min(1, seep * (0.85 + danger * 0.35));
+          const stainR = 175 * (1 - danger) + 92 * danger;
+          const stainG = 98 * (1 - danger) + 36 * danger;
+          const stainB = 36 * (1 - danger) + 10 * danger;
+          r = r * (1 - s) + stainR * s;
+          g = g * (1 - s) + stainG * s;
+          b = b * (1 - s) + stainB * s;
+        }
+
+        // くぼみに溜まっているしょうゆ液面
+        const soyThick = rawD - soyH;
+        if (soyThick > 0.002 && tofu.soyAmount > 0.01) {
+          const alpha = Math.min(0.97, 0.42 + soyThick * 2.3);
+          const deepFactor = Math.min(1, soyThick * 1.8);
+          const sr = 188 * (1 - deepFactor) + 74 * deepFactor;
+          const sg = 102 * (1 - deepFactor) + 26 * deepFactor;
+          const sb = 32 * (1 - deepFactor) + 8 * deepFactor;
+
+          r = r * (1 - alpha) + sr * alpha;
+          g = g * (1 - alpha) + sg * alpha;
+          b = b * (1 - alpha) + sb * alpha;
+        }
+
+        const pIdx = (py * TEX_SIZE + px) * 4;
+        data[pIdx] = Math.max(0, Math.min(255, r));
+        data[pIdx + 1] = Math.max(0, Math.min(255, g));
+        data[pIdx + 2] = Math.max(0, Math.min(255, b));
+        data[pIdx + 3] = 255;
+      }
+    }
+    surfCtx.putImageData(surfImgData, 0, 0);
+    tofu.textureDirty = false;
+  }
+
+  // ============================================================================
+  // タッチ＆マウス入力処理
+  // ============================================================================
+  let activePointerId = null;
+
+  function onPointerDown(e) {
+    e.preventDefault();
+    initAudio();
+    if (activePointerId !== null) return;
+
+    const pt = clientToLogical(e.clientX, e.clientY);
+    idleTime = 0;
+
+    // 1. 大きなしょうゆ差しのタップ判定
+    if (Math.hypot(pt.x - soyBottle.homeX, pt.y - soyBottle.homeY) < 112) {
+      pourSoySauce();
+      return;
+    }
+
+    // 2. 薬味の小鉢（盛り付け完成）のタップ判定
+    if (Math.hypot(pt.x - garnishBowl.x, pt.y - garnishBowl.y) < 92) {
+      triggerGarnishComplete();
+      return;
+    }
+
+    // 3. 右下の大きなスプーン または 冷奴の上をタッチしてドラッグ掘削開始
+    const distToSpoon = Math.hypot(pt.x - spoon.x, pt.y - spoon.y);
+    const distToSpoonHandle = Math.hypot(pt.x - (spoon.x + 65), pt.y - (spoon.y - 35));
+    const distToTofu = Math.hypot(pt.x - PLATE_CX, pt.y - PLATE_CY);
+    if (distToSpoon < 115 || distToSpoonHandle < 95 || distToTofu < tofu.radius + 50) {
+      activePointerId = e.pointerId;
+      spoon.isDragging = true;
+      spoon.targetX = pt.x;
+      spoon.targetY = pt.y;
+      spoon.x = pt.x;
+      spoon.y = pt.y;
+      digTofuAtLogical(pt.x, pt.y, 0, 0);
+      return;
+    }
+
+    // 4. 食卓小物のタップリアクション
+    if (Math.hypot(pt.x - 158, pt.y - 432) < 55) {
+      tablePropsReaction.gingerBounce = 1;
+      playSoftPop(580);
+    } else if (Math.hypot(pt.x - 195, pt.y - 578) < 62) {
+      tablePropsReaction.tomatoBounce = 1;
+      playSoftPop(640);
+    } else if (Math.hypot(pt.x - 1105, pt.y - 135) < 62) {
+      tablePropsReaction.teaBounce = 1;
+      playSoftPop(390);
+    } else if (Math.abs(pt.x - 535) < 165 && Math.abs(pt.y - 658) < 35) {
+      tablePropsReaction.chopstickBounce = 1;
+      playSoftPop(700);
+    } else if (Math.hypot(pt.x - 95, pt.y - 130) < 62) {
+      tablePropsReaction.flowerSwayBoost = 1;
+      playSoftPop(760);
+    }
+  }
+
+  function onPointerMove(e) {
+    if (e.pointerId !== activePointerId || !spoon.isDragging) return;
+    e.preventDefault();
+    const pt = clientToLogical(e.clientX, e.clientY);
+    const vx = pt.x - spoon.targetX;
+    const vy = pt.y - spoon.targetY;
+    const dist = Math.hypot(vx, vy);
+    const steps = Math.max(1, Math.ceil(dist / 9));
+    for (let s = 1; s <= steps; s++) {
+      const ix = spoon.targetX + vx * (s / steps);
+      const iy = spoon.targetY + vy * (s / steps);
+      digTofuAtLogical(ix, iy, vx / steps, vy / steps);
+    }
+    spoon.targetX = pt.x;
+    spoon.targetY = pt.y;
+  }
+
+  function onPointerUp(e) {
+    if (e.pointerId !== activePointerId) return;
+    activePointerId = null;
+    spoon.isDragging = false;
+    spoon.targetX = spoon.homeX;
+    spoon.targetY = spoon.homeY;
+  }
+
+  canvas.addEventListener('pointerdown', onPointerDown, { passive: false });
+  window.addEventListener('pointermove', onPointerMove, { passive: false });
+  window.addEventListener('pointerup', onPointerUp);
+  window.addEventListener('pointercancel', onPointerUp);
+
+  // ============================================================================
+  // 毎フレーム更新処理
+  // ============================================================================
+  let lastTime = performance.now();
+
+  function update(dt) {
+    globalTime += dt;
+    idleTime += dt;
+
+    // 手形ガイドアイコンの表示制御（未掘削時、または未注ぎで少し放置した時に優しく案内）
+    const shouldShowHand =
+      tofu.state === 'PLAYING' &&
+      !spoon.isDragging &&
+      (!tofu.hasEverDug || (tofu.totalCapacity < 1.5 && idleTime > 3.0));
+    const handTarget = shouldShowHand ? 1.0 : 0.0;
+    handGuideAlpha += (handTarget - handGuideAlpha) * Math.min(1, 7 * dt);
+
+    // 湯呑みの湯気
+    if (Math.random() < dt * 4.5) {
+      steamParticles.push({
+        x: 1105 + (Math.random() - 0.5) * 24,
+        y: 112,
+        vy: -22 - Math.random() * 14,
+        phase: Math.random() * Math.PI * 2,
+        life: 0,
+        maxLife: 2.2 + Math.random() * 0.8,
+        r: 7 + Math.random() * 8
+      });
+    }
+    for (let i = steamParticles.length - 1; i >= 0; i--) {
+      const p = steamParticles[i];
+      p.life += dt;
+      p.y += p.vy * dt;
+      p.x += Math.sin(globalTime * 2.2 + p.phase) * 14 * dt;
+      if (p.life >= p.maxLife) steamParticles.splice(i, 1);
+    }
+
+    // スプーン補間
+    const lerpSpd = spoon.isDragging ? 28 : 10;
+    spoon.x += (spoon.targetX - spoon.x) * Math.min(1, lerpSpd * dt);
+    spoon.y += (spoon.targetY - spoon.y) * Math.min(1, lerpSpd * dt);
+    const targetTilt = spoon.isDragging ? -0.60 : -0.38;
+    spoon.tilt += (targetTilt - spoon.tilt) * Math.min(1, 12 * dt);
+
+    // しょうゆ差し補間
+    if (soyBottle.pourAnim > 0) {
+      soyBottle.pourAnim = Math.max(0, soyBottle.pourAnim - dt);
+      const tx = soyBottle.pourTargetX + 125;
+      const ty = soyBottle.pourTargetY - 78;
+      soyBottle.x += (tx - soyBottle.x) * Math.min(1, 16 * dt);
+      soyBottle.y += (ty - soyBottle.y) * Math.min(1, 16 * dt);
+      soyBottle.tilt += (-0.96 - soyBottle.tilt) * Math.min(1, 16 * dt);
+    } else {
+      soyBottle.x += (soyBottle.homeX - soyBottle.x) * Math.min(1, 10 * dt);
+      soyBottle.y += (soyBottle.homeY - soyBottle.y) * Math.min(1, 10 * dt);
+      soyBottle.tilt += (0 - soyBottle.tilt) * Math.min(1, 12 * dt);
+    }
+    soyBottle.bounce = Math.max(0, soyBottle.bounce - dt * 3);
+    soyBottle.tapRipple = Math.max(0, soyBottle.tapRipple - dt * 2.2);
+    garnishBowl.bounce = Math.max(0, garnishBowl.bounce - dt * 3);
+
+    tablePropsReaction.gingerBounce = Math.max(0, tablePropsReaction.gingerBounce - dt * 3);
+    tablePropsReaction.tomatoBounce = Math.max(0, tablePropsReaction.tomatoBounce - dt * 3);
+    tablePropsReaction.teaBounce = Math.max(0, tablePropsReaction.teaBounce - dt * 3);
+    tablePropsReaction.chopstickBounce = Math.max(0, tablePropsReaction.chopstickBounce - dt * 3);
+    tablePropsReaction.flowerSwayBoost = Math.max(0, tablePropsReaction.flowerSwayBoost - dt * 1.2);
+
+    // スプーンの周りから飛び散る豆腐かけらの物理更新
+    for (let i = localSplashCrumbs.length - 1; i >= 0; i--) {
+      const sc = localSplashCrumbs[i];
+      sc.life += dt;
+      sc.x += sc.vx * dt;
+      sc.y += sc.vy * dt;
+      sc.vy += 260 * dt;
+      if (sc.life >= sc.maxLife) localSplashCrumbs.splice(i, 1);
+    }
+
+    // 小椀へ飛ぶ豆腐かけら
+    for (let i = flyingCrumbs.length - 1; i >= 0; i--) {
+      const c = flyingCrumbs[i];
+      c.t += dt * 2.4;
+      if (c.t >= 1) {
+        if (scrapBowl.pieces.length < 36) {
+          scrapBowl.pieces.push({
+            ox: (Math.random() - 0.5) * 36,
+            oy: (Math.random() - 0.5) * 18,
+            r: c.size * 0.95
+          });
+        }
+        flyingCrumbs.splice(i, 1);
+      }
+    }
+
+    // キラキラ＆花吹雪
+    for (let i = sparkles.length - 1; i >= 0; i--) {
+      const s = sparkles[i];
+      s.life -= dt;
+      s.x += s.vx * dt;
+      s.y += s.vy * dt;
+      s.vy += 90 * dt;
+      if (s.life <= 0) sparkles.splice(i, 1);
+    }
+    for (let i = confetti.length - 1; i >= 0; i--) {
+      const cf = confetti[i];
+      cf.life -= dt;
+      cf.x += cf.vx * dt + Math.sin(globalTime * 4 + cf.phase) * 25 * dt;
+      cf.y += cf.vy * dt;
+      cf.rot += cf.vrot * dt;
+      if (cf.life <= 0) confetti.splice(i, 1);
+    }
+
+    for (let i = 0; i < completedCollection.length; i++) {
+      if (completedCollection[i].popAnim > 0) {
+        completedCollection[i].popAnim = Math.max(0, completedCollection[i].popAnim - dt * 2.5);
+      }
+    }
+    for (let i = 0; i < burstCollection.length; i++) {
+      if (burstCollection[i].popAnim > 0) {
+        burstCollection[i].popAnim = Math.max(0, burstCollection[i].popAnim - dt * 2.5);
+      }
+    }
+
+    // 冷奴のぷるぷるバネ物理
+    const springK = 150;
+    const damp = 10.5;
+    tofu.wobbleVX += (-tofu.wobbleX * springK - tofu.wobbleVX * damp) * dt;
+    tofu.wobbleVY += (-tofu.wobbleY * springK - tofu.wobbleVY * damp) * dt;
+    tofu.wobbleX += tofu.wobbleVX * dt;
+    tofu.wobbleY += tofu.wobbleVY * dt;
+
+    // 決壊に近づくほど鳴る優しい警告パルス音
+    if (tofu.state === 'PLAYING' && tofu.dangerRatio > 0.45) {
+      warningSoundTimer += dt;
+      const interval = Math.max(0.55, 1.25 - tofu.dangerRatio * 0.65);
+      if (warningSoundTimer >= interval) {
+        warningSoundTimer = 0;
+        playWarningPulseSound();
+      }
+    } else {
+      warningSoundTimer = 0.8;
+    }
+
+    if (tofu.state === 'INTRO') {
+      tofu.dropY += (0 - tofu.dropY) * Math.min(1, 11 * dt);
+      if (Math.abs(tofu.dropY) < 1.5) {
+        tofu.dropY = 0;
+        tofu.wobbleVY = 38;
+        tofu.state = 'PLAYING';
+        playSoftPop(330);
+      }
+    } else if (tofu.state === 'PLAYING') {
+      updatePassiveSeep(dt);
+    } else if (tofu.state === 'BURST') {
+      // 決壊演出：皿の上へしょうゆが大きく流れ出して広がる様子をたっぷり見せる
+      tofu.stateTimer += dt;
+      tofu.burstSpillRadius = Math.min(172, tofu.burstSpillRadius + 92 * dt);
+      if (tofu.soyAmount > 0.12) {
+        tofu.soyAmount = Math.max(0.10, tofu.soyAmount - (tofu.soyAmount * 1.5 + 4.5) * dt);
+        recalcTofuMetrics();
+        tofu.textureDirty = true;
+      }
+      if (tofu.stateTimer >= 2.85) {
+        burstCount++;
+        burstCollection.push(createMiniSnapshot(true));
+        scrapBowl.pieces = [];
+        setupTofu(currentStageIndex);
+      }
+    } else if (tofu.state === 'GARNISHING') {
+      tofu.stateTimer += dt;
+      if (tofu.stateTimer >= 2.35) {
+        completedCount++;
+        completedCollection.push(createMiniSnapshot(false));
+        currentStageIndex++;
+
+        if (completedCount % 5 === 0) {
+          const colors = ['#ff8fa3', '#ffd166', '#7bdff2', '#b2f7ef', '#c8e7ff'];
+          for (let i = 0; i < 45; i++) {
+            confetti.push({
+              x: 200 + Math.random() * 800,
+              y: -20 - Math.random() * 120,
+              vx: (Math.random() - 0.5) * 60,
+              vy: 90 + Math.random() * 90,
+              rot: Math.random() * Math.PI * 2,
+              vrot: (Math.random() - 0.5) * 6,
+              phase: Math.random() * Math.PI * 2,
+              color: colors[i % colors.length],
+              life: 3.2
+            });
+          }
+        }
+
+        scrapBowl.pieces = [];
+        setupTofu(currentStageIndex);
+      }
+    }
+  }
+
+  // ============================================================================
+  // 描画処理
+  // ============================================================================
+  function drawTableBackground() {
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    const bgGrad = ctx.createLinearGradient(0, 0, canvas.width, canvas.height);
+    bgGrad.addColorStop(0, '#e5bb86');
+    bgGrad.addColorStop(0.5, '#d9ab73');
+    bgGrad.addColorStop(1, '#c8965c');
+    ctx.fillStyle = bgGrad;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    ctx.translate(viewOffsetX * dpr, viewOffsetY * dpr);
+    ctx.scale(viewScale * dpr, viewScale * dpr);
+
+    ctx.strokeStyle = 'rgba(142, 92, 42, 0.12)';
+    ctx.lineWidth = 3;
+    for (let y = -40; y < LH + 40; y += 52) {
+      ctx.beginPath();
+      ctx.moveTo(-200, y);
+      ctx.bezierCurveTo(300, y + 12, 850, y - 12, LW + 200, y + 4);
+      ctx.stroke();
+    }
+
+    const sunShiftX = Math.sin(globalTime * 0.35) * 70;
+    const sunShiftY = Math.cos(globalTime * 0.27) * 40;
+    const sunAlpha = 0.14 + Math.sin(globalTime * 0.5) * 0.04;
+    const sunGrad = ctx.createRadialGradient(
+      360 + sunShiftX, 180 + sunShiftY, 40,
+      460 + sunShiftX, 280 + sunShiftY, 680
+    );
+    sunGrad.addColorStop(0, `rgba(255, 248, 220, ${sunAlpha})`);
+    sunGrad.addColorStop(1, 'rgba(255, 248, 220, 0)');
+    ctx.fillStyle = sunGrad;
+    ctx.fillRect(-100, -100, LW + 200, LH + 200);
+  }
+
+  // 食卓の物 14個を描画
+  function drawTablewareAround() {
+    // [1] 竹すだれランチョンマット
+    const matX = 285, matY = 126, matW = 500, matH = 504;
+    ctx.save();
+    ctx.fillStyle = 'rgba(90, 58, 24, 0.16)';
+    ctx.beginPath();
+    ctx.roundRect(matX + 8, matY + 10, matW, matH, 16);
+    ctx.fill();
+
+    ctx.fillStyle = '#c8b478';
+    ctx.beginPath();
+    ctx.roundRect(matX, matY, matW, matH, 14);
+    ctx.fill();
+
+    ctx.strokeStyle = 'rgba(138, 118, 62, 0.45)';
+    ctx.lineWidth = 2;
+    for (let y = matY + 14; y < matY + matH - 8; y += 12) {
+      ctx.beginPath();
+      ctx.moveTo(matX + 8, y);
+      ctx.lineTo(matX + matW - 8, y);
+      ctx.stroke();
+    }
+    ctx.strokeStyle = '#6e5233';
+    ctx.lineWidth = 4;
+    for (const sx of [matX + 46, matX + matW - 46]) {
+      ctx.beginPath();
+      ctx.moveTo(sx, matY + 6);
+      ctx.lineTo(sx, matY + matH - 6);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // [2] 藍染の和風大皿（決壊のしょうゆが映える明るい白磁ベース）
+    ctx.save();
+    ctx.fillStyle = 'rgba(65, 42, 18, 0.24)';
+    ctx.beginPath();
+    ctx.arc(PLATE_CX + 8, PLATE_CY + 14, 232, 0, Math.PI * 2);
+    ctx.fill();
+
+    const plateGrad = ctx.createRadialGradient(PLATE_CX - 45, PLATE_CY - 45, 30, PLATE_CX, PLATE_CY, 232);
+    plateGrad.addColorStop(0, '#f7fbfe');
+    plateGrad.addColorStop(0.75, '#e2eef7');
+    plateGrad.addColorStop(0.89, '#3f6a94');
+    plateGrad.addColorStop(1, '#27496d');
+    ctx.fillStyle = plateGrad;
+    ctx.beginPath();
+    ctx.arc(PLATE_CX, PLATE_CY, 232, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.strokeStyle = 'rgba(42, 78, 116, 0.32)';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(PLATE_CX, PLATE_CY, 200, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+
+    // [3 & 4] そら豆の箸置き と 塗り箸
+    ctx.save();
+    const chopJump = Math.sin(tablePropsReaction.chopstickBounce * Math.PI) * -8;
+    ctx.translate(0, chopJump);
+    ctx.fillStyle = 'rgba(60, 40, 15, 0.2)';
+    ctx.beginPath();
+    ctx.ellipse(393, 663, 24, 13, 0.15, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#7ec868';
+    ctx.beginPath();
+    ctx.ellipse(390, 659, 24, 13, 0.15, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = 'rgba(60, 40, 15, 0.18)';
+    ctx.fillRect(370, 656, 335, 6);
+    ctx.fillRect(370, 667, 335, 6);
+
+    for (const cy of [652, 663]) {
+      const chGrad = ctx.createLinearGradient(367, cy, 705, cy);
+      chGrad.addColorStop(0, '#c84332');
+      chGrad.addColorStop(0.28, '#5a2b1d');
+      chGrad.addColorStop(1, '#d8aa72');
+      ctx.fillStyle = chGrad;
+      ctx.beginPath();
+      ctx.moveTo(367, cy + 1.5);
+      ctx.lineTo(705, cy);
+      ctx.lineTo(705, cy + 6.5);
+      ctx.lineTo(367, cy + 4.8);
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.restore();
+
+    // [5] 大きな竹のコースター（大きなしょうゆ差しの下）
+    ctx.save();
+    ctx.fillStyle = 'rgba(75, 45, 18, 0.20)';
+    ctx.beginPath();
+    ctx.arc(soyBottle.homeX + 5, soyBottle.homeY + 34, 84, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#bfa065';
+    ctx.beginPath();
+    ctx.arc(soyBottle.homeX, soyBottle.homeY + 28, 84, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#8c6f39';
+    ctx.lineWidth = 5;
+    ctx.stroke();
+    ctx.restore();
+
+    // [6] 大きな木のスプーン置き（右下の大きなスプーン用）
+    ctx.save();
+    ctx.fillStyle = 'rgba(70, 42, 16, 0.20)';
+    ctx.beginPath();
+    ctx.roundRect(spoon.homeX - 62, spoon.homeY + 8, 128, 48, 18);
+    ctx.fill();
+    ctx.fillStyle = '#a36d3e';
+    ctx.beginPath();
+    ctx.roundRect(spoon.homeX - 66, spoon.homeY + 2, 128, 48, 18);
+    ctx.fill();
+    ctx.fillStyle = '#8b592e';
+    ctx.beginPath();
+    ctx.ellipse(spoon.homeX - 2, spoon.homeY + 26, 42, 13, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // [7] おろし生姜の小皿
+    ctx.save();
+    const gScale = 1 + Math.sin(tablePropsReaction.gingerBounce * Math.PI) * 0.14;
+    ctx.translate(158, 432);
+    ctx.scale(gScale, gScale);
+    ctx.fillStyle = 'rgba(70, 45, 18, 0.2)';
+    ctx.beginPath();
+    ctx.arc(4, 6, 46, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#f6f1e6';
+    ctx.beginPath();
+    ctx.arc(0, 0, 46, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#c8bca6';
+    ctx.lineWidth = 3;
+    ctx.stroke();
+    ctx.fillStyle = '#f2cf5b';
+    ctx.beginPath();
+    ctx.arc(-2, 2, 17, 0, Math.PI * 2);
+    ctx.arc(8, -4, 12, 0, Math.PI * 2);
+    ctx.arc(-8, -5, 11, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#fae38c';
+    ctx.beginPath();
+    ctx.arc(-3, -3, 8, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // [8] プチトマトと枝豆の豆皿
+    ctx.save();
+    const tScale = 1 + Math.sin(tablePropsReaction.tomatoBounce * Math.PI) * 0.14;
+    ctx.translate(195, 578);
+    ctx.scale(tScale, tScale);
+    ctx.fillStyle = 'rgba(70, 45, 18, 0.2)';
+    ctx.beginPath();
+    ctx.ellipse(4, 6, 58, 44, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#fff9ee';
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 58, 44, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#e2b887';
+    ctx.lineWidth = 3;
+    ctx.stroke();
+    ctx.fillStyle = '#e84a3c';
+    ctx.beginPath();
+    ctx.arc(-16, -4, 16, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,0.45)';
+    ctx.beginPath();
+    ctx.arc(-21, -9, 4.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#4a9e38';
+    ctx.beginPath();
+    ctx.arc(-14, -15, 5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#7ac74f';
+    ctx.beginPath();
+    ctx.ellipse(16, 4, 18, 9, 0.4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.ellipse(14, 16, 16, 8, -0.2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // [9] 掘り出した豆腐のかけらが入る朱塗り小椀
+    ctx.save();
+    ctx.translate(scrapBowl.x, scrapBowl.y);
+    ctx.fillStyle = 'rgba(65, 38, 15, 0.22)';
+    ctx.beginPath();
+    ctx.arc(5, 7, 50, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#b93b2b';
+    ctx.beginPath();
+    ctx.arc(0, 0, 50, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#36221c';
+    ctx.beginPath();
+    ctx.arc(0, 0, 42, 0, Math.PI * 2);
+    ctx.fill();
+
+    for (let i = 0; i < scrapBowl.pieces.length; i++) {
+      const p = scrapBowl.pieces[i];
+      ctx.fillStyle = '#faf7f0';
+      ctx.beginPath();
+      ctx.arc(p.ox, p.oy, p.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+
+    // [10] 温かい緑茶の湯呑み
+    ctx.save();
+    const teaScale = 1 + Math.sin(tablePropsReaction.teaBounce * Math.PI) * 0.12;
+    ctx.translate(1105, 135);
+    ctx.scale(teaScale, teaScale);
+    ctx.fillStyle = 'rgba(65, 40, 16, 0.22)';
+    ctx.beginPath();
+    ctx.arc(5, 8, 48, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#6d7f66';
+    ctx.beginPath();
+    ctx.arc(0, 0, 48, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#e9e4d8';
+    ctx.beginPath();
+    ctx.arc(0, 0, 39, 0, Math.PI * 2);
+    ctx.fill();
+    const teaWave = Math.sin(globalTime * 2.1) * 1.5;
+    const teaGrad = ctx.createRadialGradient(-8 + teaWave, -8, 5, 0, 0, 34);
+    teaGrad.addColorStop(0, '#a8c958');
+    teaGrad.addColorStop(1, '#719632');
+    ctx.fillStyle = teaGrad;
+    ctx.beginPath();
+    ctx.arc(0, 0, 34, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,0.3)';
+    ctx.beginPath();
+    ctx.ellipse(-10 + teaWave, -10, 9, 3.5, -0.6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    for (let i = 0; i < steamParticles.length; i++) {
+      const sp = steamParticles[i];
+      const prog = sp.life / sp.maxLife;
+      const alpha = Math.sin(prog * Math.PI) * 0.34;
+      ctx.fillStyle = `rgba(255, 255, 255, ${alpha})`;
+      ctx.beginPath();
+      ctx.arc(sp.x, sp.y, sp.r * (1 + prog * 0.8), 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // [11] 季節のお花の一輪挿し
+    ctx.save();
+    ctx.translate(95, 130);
+    ctx.fillStyle = 'rgba(65, 40, 16, 0.2)';
+    ctx.beginPath();
+    ctx.arc(4, 6, 32, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#dcebf2';
+    ctx.beginPath();
+    ctx.arc(0, 0, 32, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#9fc4d6';
+    ctx.beginPath();
+    ctx.arc(0, 0, 12, 0, Math.PI * 2);
+    ctx.fill();
+
+    const sway = Math.sin(globalTime * 1.8) * 0.14 + Math.sin(globalTime * 9) * tablePropsReaction.flowerSwayBoost * 0.25;
+    ctx.rotate(sway);
+    ctx.strokeStyle = '#5c9c38';
+    ctx.lineWidth = 5;
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.quadraticCurveTo(8, -22, 14, -38);
+    ctx.stroke();
+
+    ctx.translate(14, -40);
+    ctx.fillStyle = '#ffd43b';
+    for (let k = 0; k < 5; k++) {
+      const a = (k / 5) * Math.PI * 2 + globalTime * 0.3;
+      ctx.beginPath();
+      ctx.arc(Math.cos(a) * 10, Math.sin(a) * 10, 8, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.fillStyle = '#f08c00';
+    ctx.beginPath();
+    ctx.arc(0, 0, 6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // [12] 薬味の小鉢（ねぎ＆鰹節：完成盛り付けボタン）
+    drawGarnishBowl();
+  }
+
+  function drawGarnishBowl() {
+    ctx.save();
+    const canFinish = tofu.state === 'PLAYING' && tofu.soyAmount > 0.4;
+    const pulse = canFinish ? 1 + Math.sin(globalTime * 4.5) * 0.055 : 1;
+    const bScale = pulse + Math.sin(garnishBowl.bounce * Math.PI) * 0.16;
+
+    ctx.translate(garnishBowl.x, garnishBowl.y);
+
+    if (canFinish) {
+      const stars = getSoyStarLevel();
+      const glowAlpha = 0.30 + Math.sin(globalTime * 5) * 0.14;
+      ctx.strokeStyle = `rgba(255, 224, 102, ${glowAlpha + 0.28})`;
+      ctx.lineWidth = 6 + stars * 2;
+      ctx.beginPath();
+      ctx.arc(0, 0, 76 + Math.sin(globalTime * 4) * 4, 0, Math.PI * 2);
+      ctx.stroke();
+
+      const numOrbit = 3 + stars;
+      for (let i = 0; i < numOrbit; i++) {
+        const a = globalTime * 1.8 + (i / numOrbit) * Math.PI * 2;
+        drawStarShape(Math.cos(a) * 78, Math.sin(a) * 78, 7.5, '#ffe066');
+      }
+    }
+
+    ctx.scale(bScale, bScale);
+
+    ctx.fillStyle = 'rgba(65, 40, 16, 0.24)';
+    ctx.beginPath();
+    ctx.arc(5, 8, 66, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#3d5a45';
+    ctx.beginPath();
+    ctx.arc(0, 0, 66, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#f2ede0';
+    ctx.beginPath();
+    ctx.arc(0, 0, 57, 0, Math.PI * 2);
+    ctx.fill();
+
+    for (let i = 0; i < 9; i++) {
+      const a = (i / 9) * Math.PI * 2;
+      const flutter = Math.sin(globalTime * 3 + i) * 1.8;
+      ctx.save();
+      ctx.translate(-12 + Math.cos(a) * 16, 8 + Math.sin(a) * 14 + flutter);
+      ctx.rotate(a * 0.7);
+      ctx.fillStyle = i % 2 === 0 ? '#cfa06b' : '#b8844f';
+      ctx.beginPath();
+      ctx.ellipse(0, 0, 13, 5.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    for (let i = 0; i < 11; i++) {
+      const a = (i / 11) * Math.PI * 2;
+      const r = (i % 3) * 8 + 4;
+      const nx = 14 + Math.cos(a) * r;
+      const ny = -10 + Math.sin(a) * r;
+      ctx.fillStyle = '#47a832';
+      ctx.beginPath();
+      ctx.arc(nx, ny, 7, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#a9e38d';
+      ctx.beginPath();
+      ctx.arc(nx, ny, 3.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.restore();
+  }
+
+  // ============================================================================
+  // 冷奴本体・濃くなる枝分かれしみ・震え・決壊のしょうゆ流出・手形ガイド
+  // ============================================================================
+  function drawTofuMain() {
+    if (tofu.textureDirty) {
+      renderTofuSurfaceTexture();
+    }
+
+    // [追加層] 外側にしみが近づくほど段階的に強くなる冷奴の震え
+    let tremorX = 0;
+    let tremorY = 0;
+    if (tofu.state === 'PLAYING' && tofu.dangerRatio > 0.25) {
+      const intensity = (tofu.dangerRatio - 0.25) / 0.75;
+      const amp = 0.7 + intensity * 3.6;
+      tremorX = Math.sin(globalTime * 48) * amp;
+      tremorY = Math.cos(globalTime * 55) * (amp * 0.85);
+    }
+
+    const cx = PLATE_CX + tofu.wobbleX + tremorX;
+    const cy = PLATE_CY + tofu.dropY + tofu.wobbleY + tremorY;
+    const R = tofu.radius;
+    const contour = SHAPE_CONTOURS[tofu.shapeId];
+
+    // [追加層] 決壊時にお皿へ大きくはっきり流れ出して広がる濃口しょうゆの池
+    if (tofu.state === 'BURST' && tofu.burstPoint) {
+      const bx = PLATE_CX + tofu.burstPoint.u * R;
+      const by = PLATE_CY + tofu.burstPoint.v * R;
+      const dirX = Math.cos(tofu.burstPoint.angle);
+      const dirY = Math.sin(tofu.burstPoint.angle);
+      const poolX = bx + dirX * (tofu.burstSpillRadius * 0.52);
+      const poolY = by + dirY * (tofu.burstSpillRadius * 0.52);
+
+      ctx.save();
+      // 白磁の大皿の内側にクリップ
+      ctx.beginPath();
+      ctx.arc(PLATE_CX, PLATE_CY, 214, 0, Math.PI * 2);
+      ctx.clip();
+
+      // 広がる有機的なしょうゆの大きな池（複数ローブで液体らしさを表現）
+      const sr = tofu.burstSpillRadius;
+      ctx.fillStyle = 'rgba(102, 38, 9, 0.90)';
+      ctx.beginPath();
+      ctx.arc(poolX, poolY, sr * 0.82, 0, Math.PI * 2);
+      ctx.fill();
+
+      const perpX = -dirY;
+      const perpY = dirX;
+      ctx.fillStyle = 'rgba(122, 48, 12, 0.86)';
+      ctx.beginPath();
+      ctx.arc(poolX + perpX * sr * 0.34, poolY + perpY * sr * 0.34, sr * 0.62, 0, Math.PI * 2);
+      ctx.arc(poolX - perpX * sr * 0.34, poolY - perpY * sr * 0.34, sr * 0.60, 0, Math.PI * 2);
+      ctx.arc(bx + dirX * sr * 0.22, by + dirY * sr * 0.22, sr * 0.55, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 飛び散って広がるしょうゆのしずく群
+      for (let i = 0; i < tofu.burstDroplets.length; i++) {
+        const dp = tofu.burstDroplets[i];
+        const prog = Math.max(0, Math.min(1, (tofu.stateTimer - dp.delay) * 1.6));
+        if (prog <= 0) continue;
+        const ease = 1 - Math.pow(1 - prog, 3);
+        const dx = bx + Math.cos(dp.ang) * (dp.maxDist * ease);
+        const dy = by + Math.sin(dp.ang) * (dp.maxDist * ease);
+        ctx.fillStyle = 'rgba(110, 42, 10, 0.88)';
+        ctx.beginPath();
+        ctx.arc(dx, dy, dp.r * (0.6 + ease * 0.5), 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // 流れ出たしょうゆ表面のツヤ光沢と波紋
+      ctx.strokeStyle = 'rgba(255, 228, 180, 0.42)';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(poolX, poolY, sr * 0.58, tofu.burstPoint.angle - 0.9, tofu.burstPoint.angle + 0.9);
+      ctx.stroke();
+
+      ctx.fillStyle = 'rgba(255, 240, 210, 0.38)';
+      ctx.beginPath();
+      ctx.ellipse(poolX - 10, poolY - 12, sr * 0.22, sr * 0.08, -0.4, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.restore();
+    }
+
+    ctx.save();
+
+    // 1. 大皿に落ちる冷奴の影
+    ctx.fillStyle = 'rgba(55, 68, 84, 0.19)';
+    ctx.beginPath();
+    for (let i = 0; i < contour.length; i++) {
+      const px = cx + 8 + contour[i].u * R * 1.02;
+      const py = cy + 26 + contour[i].v * R * 1.02;
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+    ctx.fill();
+
+    // 2. 冷奴の側面（厚み）
+    const sideHeight = 22;
+    const sideGrad = ctx.createLinearGradient(cx - R, cy, cx + R, cy + sideHeight);
+    sideGrad.addColorStop(0, '#f0ece2');
+    sideGrad.addColorStop(0.5, '#e2dcd0');
+    sideGrad.addColorStop(1, '#cfc7b6');
+    ctx.fillStyle = sideGrad;
+    ctx.beginPath();
+    for (let i = 0; i < contour.length; i++) {
+      const px = cx + contour[i].u * R;
+      const py = cy + sideHeight + contour[i].v * R;
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+    ctx.fill();
+
+    // 3. 冷奴の上面
+    ctx.save();
+    ctx.beginPath();
+    for (let i = 0; i < contour.length; i++) {
+      const px = cx + contour[i].u * R;
+      const py = cy + contour[i].v * R;
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+    ctx.clip();
+
+    ctx.drawImage(surfCanvas, cx - R, cy - R, R * 2, R * 2);
+
+    // [追加層] 壁の中に枝分かれして広がる茶色いしみ（外側に近づくほど色が濃くはっきり見える）
+    const dRatio = tofu.dangerRatio;
+    const haloR = Math.round(176 - dRatio * 68);
+    const haloG = Math.round(98 - dRatio * 56);
+    const haloB = Math.round(36 - dRatio * 24);
+    const haloAlpha = 0.28 + dRatio * 0.24;
+
+    const coreR = Math.round(138 - dRatio * 68);
+    const coreG = Math.round(68 - dRatio * 46);
+    const coreB = Math.round(20 - dRatio * 14);
+    const coreAlpha = 0.52 + dRatio * 0.36;
+
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    for (let i = 0; i < tofu.branches.length; i++) {
+      const br = tofu.branches[i];
+      if (br.pts.length < 2) continue;
+
+      ctx.strokeStyle = `rgba(${haloR}, ${haloG}, ${haloB}, ${haloAlpha})`;
+      ctx.lineWidth = br.thickness * (2.3 + dRatio * 0.5);
+      ctx.beginPath();
+      for (let j = 0; j < br.pts.length; j++) {
+        const px = cx + br.pts[j].u * R;
+        const py = cy + br.pts[j].v * R;
+        if (j === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.stroke();
+
+      ctx.strokeStyle = `rgba(${coreR}, ${coreG}, ${coreB}, ${coreAlpha})`;
+      ctx.lineWidth = br.thickness * (0.95 + dRatio * 0.25);
+      ctx.stroke();
+    }
+
+    // しょうゆ液面のゆらゆら揺れる光沢ハイライト
+    if (tofu.soyAmount > 0.05) {
+      for (let gy = 2; gy < GRID - 2; gy += 3) {
+        for (let gx = 2; gx < GRID - 2; gx += 3) {
+          const idx = gy * GRID + gx;
+          if (!tofu.insideMap[idx]) continue;
+          const soyThick = tofu.depth[idx] - tofu.soySurfaceH;
+          if (soyThick > 0.05) {
+            const u = ((gx + 0.5) / GRID) * 2 - 1;
+            const v = ((gy + 0.5) / GRID) * 2 - 1;
+            const wave = Math.sin(globalTime * 2.8 + gx * 0.5 + gy * 0.4);
+            if (wave > 0.45) {
+              const hx = cx + u * R + Math.cos(globalTime * 1.9 + gy) * 3;
+              const hy = cy + v * R + Math.sin(globalTime * 2.1 + gx) * 2;
+              ctx.fillStyle = `rgba(255, 240, 205, ${(wave - 0.45) * 0.62})`;
+              ctx.beginPath();
+              ctx.ellipse(hx, hy, 5.5, 2.4, -0.35, 0, Math.PI * 2);
+              ctx.fill();
+            }
+          }
+        }
+      }
+    }
+
+    // 段階3（決壊間近）：外縁に迫ったしみ先端が壁際でキラッと光る警告演出
+    if (tofu.state === 'PLAYING' && tofu.stagePhase === 3) {
+      const flash = 0.5 + Math.sin(globalTime * 12) * 0.45;
+      for (let i = 0; i < tofu.branches.length; i++) {
+        const pts = tofu.branches[i].pts;
+        const tip = pts[pts.length - 1];
+        const ed = getTofuEdgeDist(tofu.shapeId, tip.u, tip.v);
+        if (ed < 0.26) {
+          const tx = cx + tip.u * R;
+          const ty = cy + tip.v * R;
+          const gl = ctx.createRadialGradient(tx, ty, 1, tx, ty, 18);
+          gl.addColorStop(0, `rgba(255, 244, 175, ${0.9 * flash})`);
+          gl.addColorStop(0.5, `rgba(255, 175, 45, ${0.5 * flash})`);
+          gl.addColorStop(1, 'rgba(255, 175, 45, 0)');
+          ctx.fillStyle = gl;
+          ctx.beginPath();
+          ctx.arc(tx, ty, 18, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    }
+
+    // 未掘削部分の表面つるつるハイライト
+    if (tofu.totalCapacity < tofu.insideCount * 0.3) {
+      const glossShift = Math.sin(globalTime * 1.1) * 6;
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.48)';
+      ctx.beginPath();
+      ctx.ellipse(cx - R * 0.36 + glossShift, cy - R * 0.36, R * 0.22, R * 0.07, -0.55, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.restore(); // 上面クリップ解除
+
+    // 上面輪郭の白いフチ光沢
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.72)';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    for (let i = 0; i < contour.length; i++) {
+      const px = cx + contour[i].u * R;
+      const py = cy + contour[i].v * R;
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+    ctx.stroke();
+
+    // 決壊箇所の壁の裂け目と滝のように流れ出すしょうゆの筋
+    if (tofu.state === 'BURST' && tofu.burstPoint) {
+      const sx = cx + tofu.burstPoint.u * R;
+      const sy = cy + tofu.burstPoint.v * R;
+      const outX = Math.cos(tofu.burstPoint.angle);
+      const outY = Math.sin(tofu.burstPoint.angle);
+
+      // 壁を貫通した濃いしょうゆの噴出ライン
+      ctx.strokeStyle = 'rgba(88, 30, 6, 0.96)';
+      ctx.lineWidth = 15;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(sx - outX * 16, sy - outY * 16);
+      ctx.lineTo(sx + outX * 22, sy + sideHeight + outY * 18);
+      ctx.stroke();
+
+      ctx.strokeStyle = 'rgba(215, 135, 55, 0.65)';
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.moveTo(sx - outX * 10, sy - outY * 10);
+      ctx.lineTo(sx + outX * 18, sy + sideHeight * 0.8 + outY * 14);
+      ctx.stroke();
+    }
+
+    // 完成盛り付けの鰹節と刻みねぎ
+    if (tofu.state === 'GARNISHING') {
+      for (let i = 0; i < tofu.garnishItems.length; i++) {
+        const item = tofu.garnishItems[i];
+        const t = Math.max(0, Math.min(1, (tofu.stateTimer - item.delay) / 0.38));
+        if (t <= 0) continue;
+        const ease = 1 - Math.pow(1 - t, 3);
+        const dropOffset = (1 - ease) * -95;
+
+        ctx.save();
+        if (item.type === 'katsuobushi') {
+          const dance = Math.sin(globalTime * 5 + item.phase) * 0.14;
+          ctx.translate(cx + item.x, cy + item.y + dropOffset);
+          ctx.rotate(item.rot + dance);
+          ctx.scale(1, 0.85 + Math.sin(globalTime * 6 + item.phase) * 0.15);
+          ctx.fillStyle = i % 2 === 0 ? '#d29e65' : '#bc854c';
+          ctx.beginPath();
+          ctx.ellipse(0, 0, item.w, item.h, 0, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.strokeStyle = 'rgba(255, 236, 205, 0.45)';
+          ctx.lineWidth = 1.2;
+          ctx.stroke();
+        } else {
+          ctx.translate(cx + item.x, cy + item.y + dropOffset);
+          ctx.fillStyle = '#43a62e';
+          ctx.beginPath();
+          ctx.arc(0, 0, item.r, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = '#b4ea98';
+          ctx.beginPath();
+          ctx.arc(0, 0, item.r * 0.45, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+    }
+
+    ctx.restore();
+
+    // [改修2] 冷奴の上をなぞる動きを伝える「大きな薄い手形アイコン」
+    if (handGuideAlpha > 0.02) {
+      drawTranslucentHandGuide(cx, cy, R * 0.44, handGuideAlpha);
+    }
+  }
+
+  // 子どもが一目で「なぞって掘れる！」と分かる大きな薄い手形アイコン
+  function drawTranslucentHandGuide(cx, cy, motionRadius, alpha) {
+    const t = globalTime * 2.1;
+    const hx = cx + Math.sin(t) * motionRadius;
+    const hy = cy + Math.sin(t * 2) * (motionRadius * 0.45);
+
+    ctx.save();
+    // なぞる軌跡の淡い水色ガイドライン
+    ctx.globalAlpha = alpha * 0.34;
+    ctx.strokeStyle = '#5bb8e8';
+    ctx.lineWidth = 12;
+    ctx.lineCap = 'round';
+    ctx.setLineDash([14, 14]);
+    ctx.lineDashOffset = -globalTime * 45;
+    ctx.beginPath();
+    for (let i = 0; i <= 24; i++) {
+      const st = t - 1.3 + (i / 24) * 1.3;
+      const px = cx + Math.sin(st) * motionRadius;
+      const py = cy + Math.sin(st * 2) * (motionRadius * 0.45);
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // 人差し指先のタッチ波紋
+    ctx.globalAlpha = alpha * (0.35 + Math.sin(globalTime * 5) * 0.12);
+    ctx.fillStyle = '#7bd3f7';
+    ctx.beginPath();
+    ctx.arc(hx, hy, 22 + Math.sin(globalTime * 5) * 4, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 大きく丸みのある優しい手形シルエット（約105pxサイズ、半透明）
+    ctx.translate(hx, hy);
+    ctx.rotate(-0.32 + Math.cos(t) * 0.08);
+    ctx.scale(1.38, 1.38);
+
+    ctx.globalAlpha = alpha * 0.52;
+    ctx.fillStyle = '#ffffff';
+    ctx.strokeStyle = 'rgba(72, 138, 178, 0.85)';
+    ctx.lineWidth = 3.5;
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+
+    ctx.beginPath();
+    // 人差し指の先端 (0, 0) から時計回りに丸い子どもの手を描く
+    ctx.moveTo(-8, 28);
+    ctx.lineTo(-8, 4);
+    ctx.arc(0, 4, 8, Math.PI, 0, false); // 人差し指先端
+    ctx.lineTo(8, 24);
+    // 中指・薬指・小指の丸いこぶ
+    ctx.arc(15, 25, 7, Math.PI, 0, false);
+    ctx.arc(28, 28, 6.5, Math.PI, 0, false);
+    ctx.arc(40, 33, 6, Math.PI, 0, false);
+    // 手のひら右側から手首、親指へ
+    ctx.lineTo(46, 52);
+    ctx.quadraticCurveTo(44, 72, 16, 74);
+    ctx.quadraticCurveTo(-8, 74, -18, 56);
+    ctx.lineTo(-30, 40);
+    ctx.quadraticCurveTo(-35, 32, -27, 27);
+    ctx.quadraticCurveTo(-20, 24, -13, 34);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  // ============================================================================
+  // [改修2] 大きく光るしょうゆ差し と 右下の大きな光るスプーン
+  // ============================================================================
+  function drawSoyBottleAndStream() {
+    // タップで注げることが一目で分かる光る輪（くぼみを掘った後はさらに明るく脈動）
+    if (tofu.state === 'PLAYING' && soyBottle.pourAnim <= 0) {
+      const hasHole = tofu.totalCapacity >= 0.8;
+      const pulse = (Math.sin(globalTime * 4.5) + 1) * 0.5;
+      const baseAlpha = hasHole ? 0.45 + pulse * 0.35 : 0.22 + pulse * 0.16;
+
+      ctx.save();
+      ctx.translate(soyBottle.homeX, soyBottle.homeY + 12);
+
+      // 外側へ広がる光の波紋リング
+      const waveProg = (globalTime * (hasHole ? 0.9 : 0.55)) % 1;
+      ctx.strokeStyle = `rgba(255, 216, 85, ${(1 - waveProg) * baseAlpha})`;
+      ctx.lineWidth = hasHole ? 6 : 4;
+      ctx.beginPath();
+      ctx.arc(0, 0, 74 + waveProg * 36, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // 内側の常時点灯する温かい光輪
+      const aura = ctx.createRadialGradient(0, 0, 42, 0, 0, 96);
+      aura.addColorStop(0, `rgba(255, 232, 130, ${baseAlpha * 0.55})`);
+      aura.addColorStop(0.7, `rgba(255, 195, 65, ${baseAlpha * 0.35})`);
+      aura.addColorStop(1, 'rgba(255, 195, 65, 0)');
+      ctx.fillStyle = aura;
+      ctx.beginPath();
+      ctx.arc(0, 0, 96, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = `rgba(255, 235, 140, ${baseAlpha + 0.15})`;
+      ctx.lineWidth = 4.5;
+      ctx.beginPath();
+      ctx.arc(0, 0, 76 + pulse * 5, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // 注いでいる最中のしょうゆストリーム
+    if (soyBottle.pourAnim > 0) {
+      const spoutX = soyBottle.x - 74;
+      const spoutY = soyBottle.y + 24;
+      ctx.save();
+      ctx.strokeStyle = 'rgba(120, 48, 12, 0.92)';
+      ctx.lineWidth = 9;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(spoutX, spoutY);
+      ctx.quadraticCurveTo(
+        (spoutX + soyBottle.pourTargetX) * 0.5 - 10,
+        (spoutY + soyBottle.pourTargetY) * 0.5,
+        soyBottle.pourTargetX,
+        soyBottle.pourTargetY
+      );
+      ctx.stroke();
+
+      ctx.fillStyle = 'rgba(175, 92, 28, 0.88)';
+      ctx.beginPath();
+      ctx.arc(soyBottle.pourTargetX + Math.sin(globalTime * 30) * 4, soyBottle.pourTargetY, 7.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // 大きくしたしょうゆ差し本体（約1.45倍サイズ）
+    ctx.save();
+    const inviteScale =
+      tofu.state === 'PLAYING' && tofu.totalCapacity >= 0.8 && tofu.soyAmount < 0.5
+        ? 1 + Math.sin(globalTime * 5) * 0.05
+        : 1;
+    const bScale = (inviteScale + Math.sin(soyBottle.bounce * Math.PI) * 0.14) * 1.42;
+
+    ctx.translate(soyBottle.x, soyBottle.y);
+    ctx.rotate(soyBottle.tilt);
+    ctx.scale(bScale, bScale);
+
+    if (soyBottle.pourAnim <= 0) {
+      ctx.fillStyle = 'rgba(55, 32, 12, 0.22)';
+      ctx.beginPath();
+      ctx.ellipse(4, 48, 38, 16, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // ガラス胴体
+    ctx.fillStyle = 'rgba(245, 250, 255, 0.82)';
+    ctx.strokeStyle = 'rgba(175, 198, 215, 0.95)';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(-24, -22);
+    ctx.quadraticCurveTo(-41, 25, -35, 46);
+    ctx.quadraticCurveTo(0, 56, 35, 46);
+    ctx.quadraticCurveTo(41, 25, 24, -22);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // 中の濃口しょうゆ
+    ctx.fillStyle = '#5a2008';
+    ctx.beginPath();
+    ctx.moveTo(-29, 2);
+    ctx.quadraticCurveTo(-37, 28, -32, 43);
+    ctx.quadraticCurveTo(0, 52, 32, 43);
+    ctx.quadraticCurveTo(37, 28, 29, 2);
+    ctx.closePath();
+    ctx.fill();
+
+    // ガラス光沢
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.6)';
+    ctx.beginPath();
+    ctx.ellipse(-16, 16, 5.5, 19, 0.15, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 赤いキャップと注ぎノズル
+    ctx.fillStyle = '#de3626';
+    ctx.beginPath();
+    ctx.moveTo(-25, -20);
+    ctx.lineTo(-18, -48);
+    ctx.quadraticCurveTo(0, -56, 18, -48);
+    ctx.lineTo(25, -20);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.strokeStyle = '#c92e20';
+    ctx.lineWidth = 10.5;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(-16, -34);
+    ctx.lineTo(-43, -40);
+    ctx.stroke();
+
+    ctx.fillStyle = 'rgba(255,255,255,0.38)';
+    ctx.beginPath();
+    ctx.ellipse(-7, -36, 4, 10, 0.15, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  function drawSpoon() {
+    // ドラッグで持ってなぞれることを伝えるスプーンの光る輪
+    if (!spoon.isDragging && tofu.state === 'PLAYING') {
+      const pulse = (Math.sin(globalTime * 4.2) + 1) * 0.5;
+      const waveProg = (globalTime * 0.75) % 1;
+
+      ctx.save();
+      ctx.translate(spoon.x + 28, spoon.y - 12);
+
+      const aura = ctx.createRadialGradient(0, 0, 30, 0, 0, 105);
+      aura.addColorStop(0, 'rgba(180, 240, 255, 0.36)');
+      aura.addColorStop(0.7, 'rgba(130, 218, 255, 0.18)');
+      aura.addColorStop(1, 'rgba(130, 218, 255, 0)');
+      ctx.fillStyle = aura;
+      ctx.beginPath();
+      ctx.arc(0, 0, 105, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 内側の光る輪
+      ctx.strokeStyle = `rgba(255, 250, 210, ${0.55 + pulse * 0.32})`;
+      ctx.lineWidth = 5;
+      ctx.beginPath();
+      ctx.arc(0, 0, 74 + pulse * 6, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // 外へ広がる波紋の輪
+      ctx.strokeStyle = `rgba(145, 228, 255, ${(1 - waveProg) * 0.65})`;
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.arc(0, 0, 72 + waveProg * 38, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // 右下に大きく分かりやすく描くスプーン本体（約1.65倍の大型サイズ）
+    ctx.save();
+    ctx.translate(spoon.x, spoon.y);
+    ctx.rotate(spoon.tilt);
+    ctx.scale(1.65, 1.65);
+
+    const shadowOff = spoon.isDragging ? 14 : 6;
+    ctx.fillStyle = 'rgba(50, 35, 15, 0.22)';
+    ctx.beginPath();
+    ctx.ellipse(shadowOff * 0.5, shadowOff, 26, 17, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.roundRect(18 + shadowOff * 0.5, -6 + shadowOff, 98, 12, 6);
+    ctx.fill();
+
+    // 持ち手（温かみと視認性の高い木目調グリップ＋銀のネック）
+    ctx.fillStyle = '#c9ccd1';
+    ctx.strokeStyle = '#73828f';
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    ctx.roundRect(14, -5.5, 42, 11, 5);
+    ctx.fill();
+    ctx.stroke();
+
+    const gripGrad = ctx.createLinearGradient(42, -9, 116, 9);
+    gripGrad.addColorStop(0, '#f4a261');
+    gripGrad.addColorStop(0.5, '#f7b980');
+    gripGrad.addColorStop(1, '#d67e3a');
+    ctx.fillStyle = gripGrad;
+    ctx.strokeStyle = '#9e541c';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.roundRect(40, -8.5, 76, 17, 8.5);
+    ctx.fill();
+    ctx.stroke();
+
+    // スプーンの皿（すくい面が 0,0 に一致）
+    const bowlGrad = ctx.createRadialGradient(-6, -5, 3, 0, 0, 27);
+    bowlGrad.addColorStop(0, '#ffffff');
+    bowlGrad.addColorStop(0.65, '#e2e8ed');
+    bowlGrad.addColorStop(1, '#98a6b0');
+    ctx.fillStyle = bowlGrad;
+    ctx.strokeStyle = '#73828f';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 26, 17, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // スプーンのツヤ
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.75)';
+    ctx.beginPath();
+    ctx.ellipse(-7, -6, 10, 4, -0.25, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  // ============================================================================
+  // 上部ノンバーバルHUD ＆ [改修3] 高さを半分以下にした下部コレクション帯
+  // ============================================================================
+  function drawStarShape(cx, cy, r, fillStyle) {
+    ctx.save();
+    ctx.fillStyle = fillStyle;
+    ctx.beginPath();
+    for (let i = 0; i < 10; i++) {
+      const rad = i % 2 === 0 ? r : r * 0.48;
+      const a = (i / 10) * Math.PI * 2 - Math.PI / 2;
+      const px = cx + Math.cos(a) * rad;
+      const py = cy + Math.sin(a) * rad;
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawTopNonVerbalHUD() {
+    // 5丁分の形シルエット進行表示
+    const startX = 240;
+    const y = 52;
+    const activeSlot = currentStageIndex % 5;
+    for (let i = 0; i < 5; i++) {
+      const ix = startX + i * 44;
+      const isDone =
+        (completedCount > 0 && i < activeSlot) ||
+        (completedCount >= 5 && i < 5 && activeSlot === 0 && tofu.state === 'GARNISHING');
+      const isCurrent = i === activeSlot;
+      const sc = isCurrent ? 15 + Math.sin(globalTime * 4) * 1.2 : 12;
+
+      ctx.save();
+      const contour = SHAPE_CONTOURS[i];
+      ctx.fillStyle = isCurrent ? '#fffdf7' : isDone ? '#ffe066' : 'rgba(255, 250, 240, 0.45)';
+      ctx.strokeStyle = isCurrent ? '#ff9f1c' : 'rgba(120, 80, 40, 0.35)';
+      ctx.lineWidth = isCurrent ? 3 : 2;
+      ctx.beginPath();
+      for (let k = 0; k < contour.length; k += 3) {
+        const px = ix + contour[k].u * sc;
+        const py = y + contour[k].v * sc;
+        if (k === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // 溜まったしょうゆ量メーター＋3つ星
+    const gx = 515;
+    const gy = 32;
+    const gw = 230;
+    const gh = 38;
+    const ratio = getSoyGaugeRatio();
+    const stars = getSoyStarLevel();
+
+    ctx.save();
+    ctx.fillStyle = 'rgba(85, 52, 22, 0.32)';
+    ctx.beginPath();
+    ctx.roundRect(gx - 4, gy - 4, gw + 8, gh + 8, 22);
+    ctx.fill();
+
+    ctx.fillStyle = 'rgba(255, 248, 236, 0.88)';
+    ctx.beginPath();
+    ctx.roundRect(gx, gy, gw, gh, 19);
+    ctx.fill();
+
+    if (ratio > 0.01) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.roundRect(gx + 3, gy + 3, gw - 6, gh - 6, 16);
+      ctx.clip();
+
+      const fillW = Math.max(14, (gw - 6) * ratio);
+      const barGrad = ctx.createLinearGradient(gx, gy, gx + fillW, gy + gh);
+      barGrad.addColorStop(0, '#c97228');
+      barGrad.addColorStop(1, '#6e2a0c');
+      ctx.fillStyle = barGrad;
+      ctx.fillRect(gx + 3, gy + 3, fillW, gh - 6);
+
+      ctx.fillStyle = 'rgba(255, 235, 195, 0.35)';
+      ctx.fillRect(gx + 6, gy + 6, Math.max(0, fillW - 8), 8);
+      ctx.restore();
+    }
+
+    ctx.fillStyle = '#752d0d';
+    ctx.beginPath();
+    ctx.moveTo(gx - 22, gy + 7);
+    ctx.quadraticCurveTo(gx - 10, gy + 22, gx - 22, gy + 32);
+    ctx.quadraticCurveTo(gx - 34, gy + 22, gx - 22, gy + 7);
+    ctx.fill();
+
+    for (let s = 1; s <= 3; s++) {
+      const sx = gx + gw + 26 + (s - 1) * 34;
+      const sy = gy + gh * 0.5;
+      const lit = stars >= s;
+      drawStarShape(sx, sy, lit ? 14 : 11, lit ? '#ffd43b' : 'rgba(110, 72, 35, 0.28)');
+    }
+    ctx.restore();
+  }
+
+  // [改修3] 下の2つの茶色い帯：高さを半分以下の34pxに縮小し、空の時は存在感を極力弱め、溜まった絵は大きく表示
+  function drawCollectionTray() {
+    const trayY = 754;
+    const trayH = 34; // 旧88pxの半分以下
+
+    // 左側：完成コレクション飾り棚
+    const compX = 44;
+    const compW = 680;
+    const cCount = completedCollection.length;
+    const cEmpty = cCount === 0;
+
+    ctx.save();
+    ctx.fillStyle = cEmpty ? 'rgba(105, 65, 28, 0.09)' : 'rgba(92, 56, 22, 0.26)';
+    ctx.beginPath();
+    ctx.roundRect(compX, trayY, compW, trayH, 14);
+    ctx.fill();
+    ctx.strokeStyle = cEmpty ? 'rgba(255, 238, 200, 0.14)' : 'rgba(255, 238, 195, 0.42)';
+    ctx.lineWidth = cEmpty ? 1.5 : 2.5;
+    ctx.stroke();
+
+    // 控えめな目印アイコン（空の時は薄く）
+    ctx.globalAlpha = cEmpty ? 0.28 : 0.92;
+    drawStarShape(compX + 22, trayY + 17, 10, '#ffd43b');
+    ctx.globalAlpha = 1.0;
+
+    // 完成した冷奴の大きな絵（70x70）が細い棚の上にずらりと大きく並ぶ
+    if (cCount > 0) {
+      const availW = compW - 88;
+      const step = Math.min(74, availW / cCount);
+      for (let i = 0; i < cCount; i++) {
+        const item = completedCollection[i];
+        const cx = compX + 74 + i * step;
+        const cy = trayY + 6; // 棚の上に大きく乗る位置
+        const pop = 1 + Math.sin(item.popAnim * Math.PI) * 0.34;
+
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.scale(pop, pop);
+        ctx.fillStyle = 'rgba(60, 36, 14, 0.22)';
+        ctx.beginPath();
+        ctx.arc(2, 6, 31, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.drawImage(item.canvas, -36, -36, 72, 72);
+        ctx.restore();
+      }
+    }
+    ctx.restore();
+
+    // 右側：決壊コレクション飾り棚
+    const burstX = 752;
+    const burstW = 404;
+    const bCount = burstCollection.length;
+    const bEmpty = bCount === 0;
+
+    ctx.save();
+    ctx.fillStyle = bEmpty ? 'rgba(95, 55, 24, 0.08)' : 'rgba(82, 46, 20, 0.26)';
+    ctx.beginPath();
+    ctx.roundRect(burstX, trayY, burstW, trayH, 14);
+    ctx.fill();
+    ctx.strokeStyle = bEmpty ? 'rgba(230, 185, 140, 0.13)' : 'rgba(225, 175, 130, 0.38)';
+    ctx.lineWidth = bEmpty ? 1.5 : 2.5;
+    ctx.stroke();
+
+    ctx.globalAlpha = bEmpty ? 0.25 : 0.90;
+    ctx.fillStyle = '#7d330e';
+    ctx.beginPath();
+    ctx.moveTo(burstX + 22, trayY + 7);
+    ctx.quadraticCurveTo(burstX + 30, trayY + 19, burstX + 22, trayY + 26);
+    ctx.quadraticCurveTo(burstX + 14, trayY + 19, burstX + 22, trayY + 7);
+    ctx.fill();
+    ctx.globalAlpha = 1.0;
+
+    if (bCount > 0) {
+      const availW = burstW - 86;
+      const step = Math.min(72, availW / bCount);
+      for (let i = 0; i < bCount; i++) {
+        const item = burstCollection[i];
+        const cx = burstX + 72 + i * step;
+        const cy = trayY + 6;
+        const pop = 1 + Math.sin(item.popAnim * Math.PI) * 0.34;
+
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.scale(pop, pop);
+        ctx.fillStyle = 'rgba(60, 36, 14, 0.22)';
+        ctx.beginPath();
+        ctx.arc(2, 6, 31, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.drawImage(item.canvas, -36, -36, 72, 72);
+        ctx.restore();
+      }
+    }
+    ctx.restore();
+  }
+
+  function drawParticles() {
+    // スプーンの動きに合わせて手元からぷるっと飛び散る豆腐のかけら
+    for (let i = 0; i < localSplashCrumbs.length; i++) {
+      const sc = localSplashCrumbs[i];
+      const alpha = 1 - Math.pow(sc.life / sc.maxLife, 2);
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.translate(sc.x, sc.y);
+      ctx.rotate(sc.rot);
+      ctx.fillStyle = '#fffdf7';
+      ctx.strokeStyle = 'rgba(185, 175, 155, 0.55)';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.roundRect(-sc.r, -sc.r * 0.8, sc.r * 2, sc.r * 1.6, 3);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // 朱塗り小椀へ飛んでいく豆腐のかけら
+    for (let i = 0; i < flyingCrumbs.length; i++) {
+      const c = flyingCrumbs[i];
+      const x = c.sx + (c.tx - c.sx) * c.t;
+      const y = c.sy + (c.ty - c.sy) * c.t - Math.sin(c.t * Math.PI) * 75;
+      ctx.fillStyle = '#fffdf8';
+      ctx.strokeStyle = 'rgba(190, 180, 162, 0.5)';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.arc(x, y, c.size, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    // キラキラ星パーティクル
+    for (let i = 0; i < sparkles.length; i++) {
+      const s = sparkles[i];
+      const alpha = Math.max(0, s.life / s.maxLife);
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      drawStarShape(s.x, s.y, s.size, s.color);
+      ctx.restore();
+    }
+
+    // お祝い花吹雪
+    for (let i = 0; i < confetti.length; i++) {
+      const cf = confetti[i];
+      ctx.save();
+      ctx.translate(cf.x, cf.y);
+      ctx.rotate(cf.rot);
+      ctx.fillStyle = cf.color;
+      ctx.beginPath();
+      ctx.roundRect(-7, -4, 14, 8, 3);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  // ============================================================================
+  // メインループ
+  // ============================================================================
+  function frame(now) {
+    const dt = Math.min(0.05, (now - lastTime) / 1000);
+    lastTime = now;
+
+    update(dt);
+
+    drawTableBackground();
+    drawTablewareAround();
+    drawTofuMain();
+    drawSoyBottleAndStream();
+    drawSpoon();
+    drawTopNonVerbalHUD();
+    drawCollectionTray();
+    drawParticles();
+
+    ctx.restore();
+    requestAnimationFrame(frame);
+  }
+
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
