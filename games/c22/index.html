@@ -1,0 +1,2964 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<title>仲良くなりすぎると裏切る仲間たち</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #1b2e1e;
+    touch-action: none;
+    font-family: "Hiragino Maru Gothic ProN", "Rounded Mplus 1c", sans-serif;
+  }
+  canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    touch-action: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="gameCanvas"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('gameCanvas');
+  const ctx = canvas.getContext('2d');
+
+  // 論理座標サイズ（iPad横画面 4:3〜16:9 に最適化）
+  const W = 1200;
+  const H = 800;
+  let scale = 1;
+  let offsetX = 0;
+  let offsetY = 0;
+  let dpr = 1;
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const ww = window.innerWidth;
+    const wh = window.innerHeight;
+    canvas.width = Math.floor(ww * dpr);
+    canvas.height = Math.floor(wh * dpr);
+
+    const scaleX = ww / W;
+    const scaleY = wh / H;
+    scale = Math.min(scaleX, scaleY);
+    offsetX = (ww - W * scale) * 0.5;
+    offsetY = (wh - H * scale) * 0.5;
+  }
+  window.addEventListener('resize', resize);
+  window.addEventListener('orientationchange', () => setTimeout(resize, 100));
+  resize();
+
+  function roundRectPath(c, x, y, w, h, r) {
+    const rr = Math.min(r, w * 0.5, h * 0.5);
+    c.beginPath();
+    c.moveTo(x + rr, y);
+    c.arcTo(x + w, y, x + w, y + h, rr);
+    c.arcTo(x + w, y + h, x, y + h, rr);
+    c.arcTo(x, y + h, x, y, rr);
+    c.arcTo(x, y, x + w, y, rr);
+    c.closePath();
+  }
+
+  function lerp(a, b, t) { return a + (b - a) * t; }
+  function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+  function lerpColor(c1, c2, t) {
+    const r = Math.round(lerp(c1[0], c2[0], t));
+    const g = Math.round(lerp(c1[1], c2[1], t));
+    const b = Math.round(lerp(c1[2], c2[2], t));
+    return `rgb(${r},${g},${b})`;
+  }
+
+  // =========================================================
+  // WebAudio 手続き型サウンドシンセ（優しい音色・怖くない効果音）
+  // =========================================================
+  let audioCtx = null;
+  let soundEnabled = true;
+
+  function ensureAudio() {
+    if (!audioCtx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (AC) audioCtx = new AC();
+    }
+    if (audioCtx && audioCtx.state === 'suspended') {
+      audioCtx.resume().catch(() => {});
+    }
+  }
+
+  function playTone(freq, endFreq, duration, type = 'sine', vol = 0.12, delay = 0) {
+    if (!soundEnabled || !audioCtx) return;
+    const now = audioCtx.currentTime + delay;
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, now);
+    if (endFreq !== freq) {
+      osc.frequency.exponentialRampToValueAtTime(Math.max(40, endFreq), now + duration);
+    }
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(vol, now + 0.015);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + duration);
+    osc.connect(gain);
+    gain.connect(audioCtx.destination);
+    osc.start(now);
+    osc.stop(now + duration + 0.02);
+  }
+
+  function playMunchSound() {
+    if (!soundEnabled || !audioCtx) return;
+    playTone(340, 470, 0.09, 'triangle', 0.11, 0);
+    playTone(390, 540, 0.09, 'triangle', 0.11, 0.11);
+    const dur = 0.07;
+    const bufSize = Math.floor(audioCtx.sampleRate * dur);
+    const buf = audioCtx.createBuffer(1, bufSize, audioCtx.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < bufSize; i++) {
+      data[i] = (Math.random() * 2 - 1) * (1 - i / bufSize);
+    }
+    for (let k = 0; k < 2; k++) {
+      const src = audioCtx.createBufferSource();
+      src.buffer = buf;
+      const filter = audioCtx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.value = 1100 + k * 250;
+      const g = audioCtx.createGain();
+      g.gain.value = 0.06;
+      src.connect(filter);
+      filter.connect(g);
+      g.connect(audioCtx.destination);
+      src.start(audioCtx.currentTime + k * 0.11);
+    }
+  }
+
+  function playHeartSound(heartLevel, isSweetSpot) {
+    const notes = [523.25, 587.33, 659.25, 783.99, 880.0];
+    const idx = clamp(Math.floor(heartLevel) - 1, 0, 4);
+    const f = notes[idx];
+    playTone(f * 0.85, f, 0.18, 'sine', 0.13, 0.05);
+    if (isSweetSpot) {
+      playTone(659.25, 659.25, 0.22, 'sine', 0.09, 0.15);
+      playTone(987.77, 987.77, 0.26, 'sine', 0.09, 0.23);
+    }
+  }
+
+  function playTossSound() {
+    playTone(360, 580, 0.13, 'sine', 0.07, 0);
+  }
+
+  function playBetrayStartSound() {
+    playTone(440, 740, 0.14, 'triangle', 0.12, 0);
+    playTone(740, 580, 0.12, 'triangle', 0.11, 0.14);
+    playTone(660, 990, 0.20, 'sine', 0.12, 0.25);
+  }
+
+  function playFootstepSound(stepIndex) {
+    const pitches = [600, 740, 660, 820];
+    const p = pitches[stepIndex % pitches.length];
+    playTone(p, p * 1.18, 0.06, 'triangle', 0.085, 0);
+  }
+
+  function playStartleSound() {
+    playTone(540, 310, 0.16, 'sine', 0.09, 0.04);
+  }
+
+  function playGiftSound() {
+    playTone(587.33, 587.33, 0.12, 'sine', 0.1, 0);
+    playTone(880.0, 880.0, 0.18, 'sine', 0.1, 0.1);
+  }
+
+  function playBadgeTapSound() {
+    playTone(660, 880, 0.11, 'sine', 0.09, 0);
+  }
+
+  // =========================================================
+  // 時間帯システム（4段階：0=朝, 1=昼, 2=夕方, 3=夜）
+  // 通常の遊び（2〜3分＝150秒）でしっかり1周見られる速さ（各段階37.5秒）
+  // =========================================================
+  const DAY_CYCLE_SECONDS = 150;
+  let worldTime = 3.0;
+  let currentPhase = 0; // 0:朝, 1:昼, 2:夕方, 3:夜
+  let phaseBannerTimer = 2.4; // 時間帯切り替わり時に左上アイコンがぷるんと強調されるタイマー
+
+  const SKY_PALETTES = [
+    // 0: 朝（さわやかな朝焼けピンク〜水色、朝露の明るい若草色）
+    {
+      skyTop: [108, 196, 250],
+      skyBot: [255, 214, 186],
+      hillFar: [134, 198, 158],
+      hillMid: [108, 184, 120],
+      grassTop: [156, 224, 118],
+      grassBot: [106, 184, 88],
+      ambientAlpha: 0.10,
+      ambientColor: '255, 218, 175'
+    },
+    // 1: 昼（くっきり快晴の青空、太陽が眩しい鮮やかな緑）
+    {
+      skyTop: [46, 158, 252],
+      skyBot: [178, 236, 255],
+      hillFar: [96, 182, 130],
+      hillMid: [78, 168, 94],
+      grassTop: [128, 218, 88],
+      grassBot: [80, 166, 66],
+      ambientAlpha: 0.04,
+      ambientColor: '255, 255, 210'
+    },
+    // 2: 夕方（ドラマチックな茜色〜黄金オレンジ、遠くの丘が黄金色に輝く）
+    {
+      skyTop: [110, 64, 156],
+      skyBot: [255, 138, 62],
+      hillFar: [152, 98, 116],
+      hillMid: [134, 112, 74],
+      grassTop: [188, 172, 78],
+      grassBot: [114, 126, 58],
+      ambientAlpha: 0.24,
+      ambientColor: '255, 136, 52'
+    },
+    // 3: 夜（はっきり暗い群青〜濃紺の星空、月明かりに黒いレア動物と大きな宝物が映える）
+    {
+      skyTop: [14, 20, 56],
+      skyBot: [38, 56, 112],
+      hillFar: [28, 46, 78],
+      hillMid: [24, 52, 62],
+      grassTop: [44, 92, 78],
+      grassBot: [26, 62, 50],
+      ambientAlpha: 0.32,
+      ambientColor: '20, 38, 98'
+    }
+  ];
+
+  function getPhaseProgress() {
+    const cyc = (worldTime % DAY_CYCLE_SECONDS) / DAY_CYCLE_SECONDS;
+    const exact = cyc * 4;
+    const idx = Math.floor(exact) % 4;
+    const frac = exact - Math.floor(exact);
+    // 各時間帯の色と光がはっきり持続し、終盤20%で滑らかに次へ移る
+    const blend = frac < 0.80 ? 0 : (frac - 0.80) / 0.20;
+    return { idx, nextIdx: (idx + 1) % 4, frac, blend, cyc };
+  }
+
+  // =========================================================
+  // 下のコレクション帯の動的レイアウト（空の時は高さ半分以下のスリム帯、溜まると大きく見せる）
+  // =========================================================
+  const escapedCollection = [];
+  let escapedCount = 0;
+  let collectionScrollX = 0;
+  // 空の時は高さ36px（従来の94pxの半分以下＝約38%）、動物が逃げると高さ92pxにスッと広がって大きな絵カードが並ぶ
+  let currentBandHeight = 36;
+
+  function getTargetBandHeight() {
+    return escapedCollection.length === 0 ? 36 : 92;
+  }
+  function getBandTopY() {
+    return H - currentBandHeight;
+  }
+
+  // =========================================================
+  // 森の環境オブジェクト（木 24本、花・キノコ 24個、雲、鳥、星、蛍）
+  // =========================================================
+  const trees = [];
+  const decors = [];
+  const clouds = [];
+  const birds = [];
+  const stars = [];
+  const fireflies = [];
+
+  function initEnvironment() {
+    for (let i = 0; i < 60; i++) {
+      stars.push({
+        x: Math.random() * W,
+        y: 10 + Math.random() * 180,
+        r: 1.2 + Math.random() * 2.4,
+        phase: Math.random() * Math.PI * 2
+      });
+    }
+
+    for (let i = 0; i < 6; i++) {
+      clouds.push({
+        x: i * 220 + Math.random() * 80,
+        y: 38 + (i % 3) * 30,
+        scale: 0.75 + Math.random() * 0.5,
+        speed: 8 + Math.random() * 7
+      });
+    }
+
+    for (let i = 0; i < 5; i++) {
+      birds.push({
+        x: Math.random() * W,
+        y: 52 + Math.random() * 110,
+        vx: (Math.random() < 0.5 ? -1 : 1) * (38 + Math.random() * 28),
+        wingPhase: Math.random() * Math.PI * 2
+      });
+    }
+
+    for (let i = 0; i < 24; i++) {
+      fireflies.push({
+        x: 80 + Math.random() * (W - 160),
+        y: 200 + Math.random() * 470,
+        phase: Math.random() * Math.PI * 2,
+        speed: 12 + Math.random() * 16,
+        ang: Math.random() * Math.PI * 2
+      });
+    }
+
+    // 森の木 24本（広場中央がにぎやかに広く使えるよう外周をぐるりと囲む配置）
+    const treePositions = [
+      { x: 35, y: 228, s: 1.08, l: 0 }, { x: 100, y: 216, s: 0.94, l: 0 },
+      { x: 170, y: 224, s: 1.10, l: 0 }, { x: 242, y: 214, s: 0.90, l: 0 },
+      { x: 315, y: 218, s: 0.98, l: 0 }, { x: 390, y: 212, s: 0.86, l: 0 },
+      { x: 465, y: 215, s: 0.92, l: 0 }, { x: 540, y: 212, s: 0.84, l: 0 },
+      // 遠くの丘（x:630〜920）を見渡せるように開けて左右を縁取る
+      { x: 610, y: 215, s: 0.85, l: 0 }, { x: 945, y: 215, s: 0.88, l: 0 },
+      { x: 1015, y: 218, s: 0.96, l: 0 }, { x: 1085, y: 222, s: 1.06, l: 0 },
+      { x: 1150, y: 228, s: 1.12, l: 0 }, { x: 1188, y: 246, s: 0.96, l: 0 },
+      // 左の森の縁
+      { x: 24, y: 300, s: 1.14, l: 1 }, { x: 70, y: 345, s: 1.04, l: 1 },
+      { x: 28, y: 418, s: 1.20, l: 1 }, { x: 64, y: 492, s: 1.08, l: 1 },
+      { x: 24, y: 570, s: 1.24, l: 1 },
+      // 右の森の縁
+      { x: 1168, y: 302, s: 1.14, l: 1 }, { x: 1128, y: 355, s: 1.02, l: 1 },
+      { x: 1172, y: 428, s: 1.20, l: 1 }, { x: 1136, y: 505, s: 1.08, l: 1 },
+      { x: 1174, y: 582, s: 1.24, l: 1 }
+    ];
+    treePositions.forEach((tp, idx) => {
+      trees.push({
+        x: tp.x,
+        y: tp.y,
+        scale: tp.s,
+        layer: tp.l,
+        swayOffset: idx * 0.7,
+        kind: idx % 3
+      });
+    });
+
+    // 飾りの花やキノコ 24個
+    const decorSpots = [
+      { x: 125, y: 264, t: 'flower' }, { x: 205, y: 252, t: 'mushroom' },
+      { x: 295, y: 268, t: 'flower' }, { x: 405, y: 254, t: 'flower' },
+      { x: 505, y: 262, t: 'mushroom' }, { x: 640, y: 256, t: 'flower' },
+      { x: 780, y: 260, t: 'flower' }, { x: 915, y: 255, t: 'mushroom' },
+      { x: 1030, y: 266, t: 'flower' }, { x: 1090, y: 305, t: 'mushroom' },
+      { x: 112, y: 368, t: 'mushroom' }, { x: 142, y: 442, t: 'flower' },
+      { x: 106, y: 518, t: 'mushroom' }, { x: 138, y: 578, t: 'flower' },
+      { x: 1072, y: 385, t: 'flower' }, { x: 1098, y: 458, t: 'mushroom' },
+      { x: 1062, y: 530, t: 'flower' }, { x: 1095, y: 595, t: 'mushroom' },
+      { x: 355, y: 325, t: 'flower' }, { x: 855, y: 322, t: 'flower' },
+      { x: 455, y: 595, t: 'flower' }, { x: 585, y: 612, t: 'mushroom' },
+      { x: 815, y: 605, t: 'flower' }, { x: 945, y: 588, t: 'flower' }
+    ];
+    const flowerColors = ['#ff7eb6', '#ffd166', '#7bdff2', '#ffffff', '#c792ea'];
+    decorSpots.forEach((d, i) => {
+      decors.push({
+        x: d.x,
+        y: d.y,
+        type: d.t,
+        color: flowerColors[i % flowerColors.length],
+        scale: 0.95 + (i % 4) * 0.14,
+        phase: i * 0.9
+      });
+    });
+  }
+
+  // =========================================================
+  // 宝物システム（1.5倍に大きく！広場中央にぎゅっと寄せて山盛り）
+  // =========================================================
+  const TREASURE_BASE_SCALE = 1.52; // 旧版の1.4倍以上（約1.52倍）
+  const PLAZA_CX = 635;
+  const PLAZA_CY = 432;
+  const treasures = [];
+  let nextTreasureId = 1;
+
+  function createTreasure(opts = {}) {
+    const normalTypes = ['crystal_blue', 'crystal_pink', 'gold_apple', 'star_gem', 'grape_gem'];
+    const bigTypes = ['giant_crown', 'giant_melon'];
+    const isBig = !!opts.isBig;
+    const isSmallBerry = !!opts.isSmallBerry;
+    let type = opts.type;
+    if (!type) {
+      if (isBig) type = bigTypes[Math.floor(Math.random() * bigTypes.length)];
+      else if (isSmallBerry) type = 'small_berry';
+      else type = normalTypes[Math.floor(Math.random() * normalTypes.length)];
+    }
+
+    // 広場の中央（PLAZA_CX, PLAZA_CY）にぎゅっと寄せてにぎやかに配置
+    const angle = Math.random() * Math.PI * 2;
+    const distPow = Math.pow(Math.random(), 0.65);
+    const radX = isSmallBerry ? (20 + distPow * 75) : (22 + distPow * 145);
+    const radY = isSmallBerry ? (15 + distPow * 48) : (18 + distPow * 78);
+    const x = opts.x !== undefined ? opts.x : clamp(PLAZA_CX + Math.cos(angle) * radX, 430, 840);
+    const y = opts.y !== undefined ? opts.y : clamp(PLAZA_CY + Math.sin(angle) * radY, 335, 530);
+
+    return {
+      id: nextTreasureId++,
+      x,
+      y,
+      type,
+      isBig,
+      isSmallBerry,
+      size: (isBig ? 1.45 : (isSmallBerry ? 0.82 : 1.0)) * TREASURE_BASE_SCALE,
+      sparklePhase: Math.random() * Math.PI * 2,
+      spawnAnim: 0,
+      claimedBy: null
+    };
+  }
+
+  function maintainTreasures(minCount = 11) {
+    const freeTreasures = treasures.filter(t => !t.claimedBy);
+    while (freeTreasures.length < minCount) {
+      const nt = createTreasure({ isBig: currentPhase === 3 && Math.random() < 0.35 });
+      treasures.push(nt);
+      freeTreasures.push(nt);
+      spawnSparkleBurst(nt.x, nt.y, '#ffe66d', 6);
+    }
+  }
+
+  // =========================================================
+  // お菓子システム（3種類：ドーナツ、クッキー、りんご、常時補充）
+  // =========================================================
+  const SNACK_TYPES = ['donut', 'cookie', 'apple'];
+  const snackSlots = SNACK_TYPES.map((type, i) => ({
+    index: i,
+    type,
+    homeX: 112 + i * 96,
+    homeY: 642,
+    popScale: 1,
+    respawnTimer: 0
+  }));
+
+  let draggedSnack = null;
+  const flyingSnacks = [];
+
+  // =========================================================
+  // 動物システム（1.48倍の大きな体・広場中央に集合・満タン前のそわそわ予兆・ダイナミック逃走）
+  // =========================================================
+  const ANIMAL_BASE_SCALE = 1.48; // 旧版の1.4倍以上（1.48倍）
+  const SPECIES_LIST = ['rabbit', 'tanuki', 'fox', 'owl', 'deer', 'bear', 'squirrel'];
+  const animals = [];
+  let nextAnimalId = 1;
+
+  const particles = [];
+  const shockwaves = [];
+
+  function spawnSparkleBurst(x, y, color, count = 8) {
+    for (let i = 0; i < count; i++) {
+      const a = (Math.PI * 2 * i) / count + Math.random() * 0.4;
+      const sp = 42 + Math.random() * 75;
+      particles.push({
+        kind: 'sparkle',
+        x, y,
+        vx: Math.cos(a) * sp,
+        vy: Math.sin(a) * sp - 24,
+        life: 0,
+        maxLife: 0.48 + Math.random() * 0.25,
+        color,
+        size: 4 + Math.random() * 5
+      });
+    }
+  }
+
+  function spawnHeartPop(x, y, type = 'up') {
+    particles.push({
+      kind: type === 'up' ? 'heart_up' : 'heart_break',
+      x,
+      y,
+      vx: type === 'up' ? (Math.random() - 0.5) * 28 : (Math.random() < 0.5 ? -55 : 55),
+      vy: type === 'up' ? -70 : -85,
+      life: 0,
+      maxLife: 0.9,
+      color: '#ff1e6e',
+      size: 20
+    });
+  }
+
+  function getVigilancePenalty() {
+    return clamp(1 / (1 + escapedCount * 0.065), 0.56, 1.0);
+  }
+
+  function randomPlazaTarget(tight = false) {
+    const rx = tight ? 185 : 235;
+    const ry = tight ? 95 : 120;
+    const ang = Math.random() * Math.PI * 2;
+    const r = Math.pow(Math.random(), 0.65);
+    return {
+      x: clamp(PLAZA_CX + Math.cos(ang) * rx * r, 360, 915),
+      y: clamp(PLAZA_CY + Math.sin(ang) * ry * r, 310, 560)
+    };
+  }
+
+  function createAnimal(opts = {}) {
+    const isNight = opts.forceNight !== undefined ? opts.forceNight : (currentPhase === 3);
+    const isRare = opts.isRare !== undefined ? opts.isRare : (isNight ? Math.random() < 0.82 : false);
+
+    const counts = {};
+    SPECIES_LIST.forEach(s => { counts[s] = 0; });
+    animals.forEach(a => {
+      if (a.state !== 'leaving_phase' && a.state !== 'fleeing' && a.state !== 'flee_pose') {
+        counts[a.species] = (counts[a.species] || 0) + 1;
+      }
+    });
+    const sortedSpecies = [...SPECIES_LIST].sort((a, b) => (counts[a] - counts[b]) || (Math.random() - 0.5));
+    const species = opts.species || sortedSpecies[0];
+
+    const fromLeft = Math.random() < 0.5;
+    const startX = opts.x !== undefined ? opts.x : (fromLeft ? -70 : W + 70);
+    const startY = opts.y !== undefined ? opts.y : (325 + Math.random() * 215);
+    const pt = randomPlazaTarget(false);
+
+    const vigilanceRatio = opts.initialSpawn ? 1.0 : getVigilancePenalty();
+    const alertLevel = clamp(1.0 - vigilanceRatio, 0, 0.44);
+
+    return {
+      id: nextAnimalId++,
+      species,
+      isRare,
+      maxHearts: isRare ? 3 : 5,
+      hearts: 0,
+      vigilanceRatio,
+      alertLevel,
+      x: startX,
+      y: startY,
+      targetX: pt.x,
+      targetY: pt.y,
+      facing: startX < pt.x ? 1 : -1,
+      state: opts.initialSpawn ? 'wandering' : 'entering',
+      pauseTimer: 0.4 + Math.random() * 1.4,
+      walkPhase: Math.random() * Math.PI * 2,
+      earPhase: Math.random() * Math.PI * 2,
+      tailPhase: Math.random() * Math.PI * 2,
+      fidgetPhase: Math.random() * Math.PI * 2, // 満タン間近のそわそわ揺れ位相
+      fidgetDropTimer: 0.5,
+      blinkTimer: 1.5 + Math.random() * 3.0,
+      blinkDur: 0,
+      mouthOpen: 0,
+      eatAnim: 0,
+      jumpOffset: 0,
+      jumpVel: 0,
+      startleTimer: 0,
+      poseTimer: 0, // 宝物をくわえた瞬間の見せ場ポーズ時間
+      fleeScaleBoost: 1.0, // 逃げる時にさらに大きく目立つ拡大率
+      berryTimer: 5.5 + Math.random() * 4.0,
+      carryingBerry: false,
+      stolenTreasure: null,
+      targetTreasure: null,
+      fleeDestX: fromLeft ? -140 : W + 140,
+      fleeDestY: 360 + Math.random() * 140,
+      footstepAccum: 0,
+      happyNoteTimer: 0
+    };
+  }
+
+  function initWorld() {
+    initEnvironment();
+    // 初期宝物 12個（広場中央にキラキラ山盛り）
+    for (let i = 0; i < 12; i++) {
+      const t = createTreasure();
+      t.spawnAnim = 1;
+      treasures.push(t);
+    }
+    // 初期動物 7匹（全7種を広場の中央寄りににぎやかに配置）
+    SPECIES_LIST.forEach((sp, idx) => {
+      const ang = (Math.PI * 2 * idx) / SPECIES_LIST.length + 0.3;
+      const radX = 115 + (idx % 2) * 85;
+      const radY = 62 + (idx % 2) * 48;
+      const a = createAnimal({
+        species: sp,
+        isRare: false,
+        initialSpawn: true,
+        x: clamp(PLAZA_CX + Math.cos(ang) * radX, 370, 900),
+        y: clamp(PLAZA_CY + Math.sin(ang) * radY, 320, 545)
+      });
+      animals.push(a);
+    });
+  }
+
+  // 満タンが近づいている度合い（0:余裕, 0.5:あと少しで危険, 1.0:あと1口で裏切る寸前！）
+  function getDangerFidgetLevel(a) {
+    if (a.state === 'grabbing_treasure' || a.state === 'flee_pose' || a.state === 'fleeing' || a.state === 'leaving_phase') {
+      return 0;
+    }
+    const ratio = a.hearts / a.maxHearts;
+    const rem = a.maxHearts - a.hearts;
+    if (rem <= 1.25) return 1.0; // 4/5 や 2/3（あと1回あげたら逃げる！）で強くそわそわ
+    if (ratio >= 0.55) return 0.52; // 3/5 など半分超えで少しそわそわ始まる
+    return 0;
+  }
+
+  // =========================================================
+  // 連鎖・裏切り・お菓子食べ処理
+  // =========================================================
+  function feedAnimal(animal, snackType) {
+    if (!animal || animal.state === 'grabbing_treasure' || animal.state === 'flee_pose' || animal.state === 'fleeing' || animal.state === 'leaving_phase') {
+      return;
+    }
+    ensureAudio();
+    playMunchSound();
+
+    animal.eatAnim = 0.45;
+    animal.jumpVel = -165;
+
+    const phaseMultiplier = currentPhase === 1 ? 1.48 : 1.0;
+    const gain = phaseMultiplier * animal.vigilanceRatio;
+    animal.hearts = Math.min(animal.maxHearts, animal.hearts + gain);
+
+    if (animal.hearts > animal.maxHearts - 0.06) {
+      animal.hearts = animal.maxHearts;
+    }
+
+    const newFloor = Math.floor(animal.hearts + 0.001);
+    const isSweetSpot = (newFloor === animal.maxHearts - 1) && (animal.hearts < animal.maxHearts);
+
+    playHeartSound(Math.max(1, newFloor), isSweetSpot);
+    spawnHeartPop(animal.x, animal.y - 95, 'up');
+
+    const crumbColor = snackType === 'donut' ? '#ff8fab' : (snackType === 'cookie' ? '#d99b52' : '#ff4d4d');
+    spawnSparkleBurst(animal.x + animal.facing * 24, animal.y - 28, crumbColor, 8);
+
+    if (animal.hearts >= animal.maxHearts) {
+      startBetrayal(animal);
+    } else if (isSweetSpot) {
+      animal.berryTimer = Math.min(animal.berryTimer, 4.2);
+    }
+  }
+
+  function startBetrayal(animal) {
+    animal.state = 'grabbing_treasure';
+    animal.carryingBerry = false;
+    animal.jumpVel = -220;
+    playBetrayStartSound();
+
+    let available = treasures.filter(t => !t.claimedBy);
+    if (available.length === 0) {
+      const emergency = createTreasure({ isBig: animal.isRare });
+      emergency.spawnAnim = 1;
+      treasures.push(emergency);
+      available = [emergency];
+    }
+
+    let chosen = null;
+    if (animal.isRare) {
+      const bigOnes = available.filter(t => t.isBig);
+      const pool = bigOnes.length > 0 ? bigOnes : available;
+      pool.sort((a, b) => Math.hypot(a.x - animal.x, a.y - animal.y) - Math.hypot(b.x - animal.x, b.y - animal.y));
+      chosen = pool[0];
+    } else {
+      available.sort((a, b) => Math.hypot(a.x - animal.x, a.y - animal.y) - Math.hypot(b.x - animal.x, b.y - animal.y));
+      chosen = available[0];
+    }
+
+    chosen.claimedBy = animal.id;
+    animal.targetTreasure = chosen;
+  }
+
+  function triggerStartleChain(betrayer) {
+    const radius = 310;
+    shockwaves.push({
+      x: betrayer.x,
+      y: betrayer.y,
+      r: 28,
+      maxR: radius,
+      life: 0,
+      maxLife: 0.6
+    });
+
+    let startledAny = false;
+    animals.forEach(other => {
+      if (other.id === betrayer.id) return;
+      if (other.state === 'fleeing' || other.state === 'flee_pose' || other.state === 'grabbing_treasure' || other.state === 'leaving_phase') return;
+      const dist = Math.hypot(other.x - betrayer.x, other.y - betrayer.y);
+      if (dist <= radius) {
+        other.startleTimer = 1.2;
+        other.jumpVel = -195;
+        other.carryingBerry = false;
+        if (other.state === 'fetching_berry') {
+          other.state = 'wandering';
+        }
+        if (other.hearts > 0) {
+          other.hearts = Math.max(0, other.hearts - 1.0);
+          spawnHeartPop(other.x, other.y - 95, 'break');
+          startledAny = true;
+        }
+      }
+    });
+
+    if (startledAny) {
+      playStartleSound();
+    }
+  }
+
+  function onPhaseChanged(newPhase) {
+    phaseBannerTimer = 2.6;
+    if (newPhase === 0) {
+      for (let i = 0; i < 4; i++) {
+        if (treasures.length < 18) {
+          treasures.push(createTreasure({ isBig: false }));
+        }
+      }
+      animals.forEach(a => {
+        if (a.isRare && a.state === 'wandering' && a.hearts < a.maxHearts) {
+          a.state = 'leaving_phase';
+          a.fleeDestX = a.x < W * 0.5 ? -120 : W + 120;
+          a.fleeDestY = clamp(a.y, 300, 560);
+        }
+      });
+    } else if (newPhase === 3) {
+      // 夜になったら大きな宝物が出現し、レアな黒い動物（ハート3つで大きな宝物を奪う）に入れ替わる
+      for (let i = 0; i < 3; i++) {
+        const bt = createTreasure({ isBig: true });
+        treasures.push(bt);
+        spawnSparkleBurst(bt.x, bt.y, '#ffd166', 12);
+      }
+      let swapCount = 0;
+      animals.forEach(a => {
+        const isLoyalFour = Math.floor(a.hearts + 0.001) === a.maxHearts - 1;
+        if (!a.isRare && a.state === 'wandering' && !isLoyalFour && swapCount < 5) {
+          a.state = 'leaving_phase';
+          a.fleeDestX = a.x < W * 0.5 ? -120 : W + 120;
+          a.fleeDestY = clamp(a.y, 300, 560);
+          swapCount++;
+        }
+      });
+    }
+  }
+
+  // =========================================================
+  // 入力処理（ドラッグ＆タップ両対応・大型化した動物とスリム帯に合わせた当たり判定）
+  // =========================================================
+  function clientToLogical(clientX, clientY) {
+    return {
+      x: (clientX - offsetX) / scale,
+      y: (clientY - offsetY) / scale
+    };
+  }
+
+  function findFeedableAnimals() {
+    return animals.filter(a =>
+      a.state !== 'fleeing' &&
+      a.state !== 'flee_pose' &&
+      a.state !== 'grabbing_treasure' &&
+      a.state !== 'leaving_phase' &&
+      a.x > 65 && a.x < W - 65
+    );
+  }
+
+  function launchFlyingSnack(type, fromX, fromY, targetAnimal) {
+    if (!targetAnimal) return;
+    playTossSound();
+    flyingSnacks.push({
+      type,
+      startX: fromX,
+      startY: fromY,
+      x: fromX,
+      y: fromY,
+      targetAnimal,
+      t: 0,
+      duration: 0.40
+    });
+  }
+
+  let collectionDrag = null;
+
+  function getCollectionSpacing() {
+    const count = escapedCollection.length;
+    if (count <= 12) return 86;
+    return clamp((W - 140) / count, 52, 86);
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    ensureAudio();
+    const p = clientToLogical(e.clientX, e.clientY);
+
+    // 右上サウンドボタン判定
+    if (Math.hypot(p.x - (W - 48), p.y - 48) <= 32) {
+      soundEnabled = !soundEnabled;
+      if (soundEnabled) playBadgeTapSound();
+      return;
+    }
+
+    // 左上の大型時間アイコン＆絵解きパネル判定（タップで次の時間帯へ少し進められる）
+    if (p.x >= 16 && p.x <= 250 && p.y >= 14 && p.y <= 126) {
+      worldTime += DAY_CYCLE_SECONDS * 0.25;
+      phaseBannerTimer = 2.2;
+      playBadgeTapSound();
+      return;
+    }
+
+    // 画面下のコレクション帯タップ・横スクロール判定
+    const bandTop = getBandTopY();
+    if (p.y >= bandTop) {
+      if (escapedCollection.length > 0) {
+        collectionDrag = {
+          pointerId: e.pointerId,
+          startX: p.x,
+          lastX: p.x,
+          moved: false
+        };
+        const cardSpacing = getCollectionSpacing();
+        const cy = bandTop + currentBandHeight * 0.5;
+        for (let i = escapedCollection.length - 1; i >= 0; i--) {
+          const item = escapedCollection[i];
+          const cx = 108 + i * cardSpacing - collectionScrollX;
+          if (Math.abs(p.x - cx) < 38 && Math.abs(p.y - cy) < 40) {
+            item.bounce = 1.0;
+            playBadgeTapSound();
+            break;
+          }
+        }
+      }
+      return;
+    }
+
+    // お菓子トレイの3種類判定
+    if (!draggedSnack) {
+      for (let i = 0; i < snackSlots.length; i++) {
+        const slot = snackSlots[i];
+        if (Math.hypot(p.x - slot.homeX, p.y - slot.homeY) <= 46) {
+          slot.popScale = 0.2;
+          slot.respawnTimer = 0.16;
+          draggedSnack = {
+            slotIndex: i,
+            type: slot.type,
+            x: p.x,
+            y: p.y,
+            pointerId: e.pointerId,
+            startX: p.x,
+            startY: p.y,
+            startTime: performance.now()
+          };
+          return;
+        }
+      }
+    }
+
+    // 広場にいる大きな動物を直接タップした場合も、お菓子を渡せる
+    const candidates = findFeedableAnimals();
+    let tappedAnimal = null;
+    let bestDist = 86;
+    candidates.forEach(a => {
+      const d = Math.hypot(p.x - a.x, p.y - (a.y - 32));
+      if (d < bestDist) {
+        bestDist = d;
+        tappedAnimal = a;
+      }
+    });
+    if (tappedAnimal) {
+      const slot = snackSlots[Math.floor(Math.random() * snackSlots.length)];
+      slot.popScale = 0.35;
+      launchFlyingSnack(slot.type, slot.homeX, slot.homeY, tappedAnimal);
+    }
+  }, { passive: false });
+
+  canvas.addEventListener('pointermove', (e) => {
+    e.preventDefault();
+    const p = clientToLogical(e.clientX, e.clientY);
+
+    if (collectionDrag && collectionDrag.pointerId === e.pointerId) {
+      const dx = p.x - collectionDrag.lastX;
+      if (Math.abs(p.x - collectionDrag.startX) > 6) collectionDrag.moved = true;
+      collectionDrag.lastX = p.x;
+      const maxScroll = Math.max(0, escapedCollection.length * getCollectionSpacing() - (W - 145));
+      collectionScrollX = clamp(collectionScrollX - dx, 0, maxScroll);
+      return;
+    }
+
+    if (draggedSnack && draggedSnack.pointerId === e.pointerId) {
+      draggedSnack.x = p.x;
+      draggedSnack.y = p.y;
+
+      const dragDist = Math.hypot(p.x - draggedSnack.startX, p.y - draggedSnack.startY);
+      if (dragDist > 24) {
+        const candidates = findFeedableAnimals();
+        for (let i = 0; i < candidates.length; i++) {
+          const a = candidates[i];
+          const mouthX = a.x + a.facing * 18;
+          const mouthY = a.y - 38;
+          if (Math.hypot(p.x - mouthX, p.y - mouthY) < 58) {
+            feedAnimal(a, draggedSnack.type);
+            draggedSnack = null;
+            break;
+          }
+        }
+      }
+    }
+  }, { passive: false });
+
+  function endPointer(e) {
+    if (collectionDrag && collectionDrag.pointerId === e.pointerId) {
+      collectionDrag = null;
+    }
+    if (!draggedSnack || draggedSnack.pointerId !== e.pointerId) return;
+
+    const p = clientToLogical(e.clientX, e.clientY);
+    const dt = performance.now() - draggedSnack.startTime;
+    const movedDist = Math.hypot(p.x - draggedSnack.startX, p.y - draggedSnack.startY);
+    const candidates = findFeedableAnimals();
+
+    if (movedDist < 22 && dt < 350) {
+      const slot = snackSlots[draggedSnack.slotIndex];
+      let nearest = null;
+      let minD = Infinity;
+      candidates.forEach(a => {
+        const d = Math.hypot(a.x - slot.homeX, a.y - slot.homeY);
+        if (d < minD) {
+          minD = d;
+          nearest = a;
+        }
+      });
+      if (nearest) {
+        launchFlyingSnack(draggedSnack.type, slot.homeX, slot.homeY, nearest);
+      }
+    } else {
+      let nearest = null;
+      let minD = 120;
+      candidates.forEach(a => {
+        const d = Math.hypot(p.x - a.x, p.y - (a.y - 34));
+        if (d < minD) {
+          minD = d;
+          nearest = a;
+        }
+      });
+      if (nearest) {
+        feedAnimal(nearest, draggedSnack.type);
+      }
+    }
+    draggedSnack = null;
+  }
+
+  canvas.addEventListener('pointerup', endPointer, { passive: false });
+  canvas.addEventListener('pointercancel', endPointer, { passive: false });
+
+  // =========================================================
+  // メイン更新ループ
+  // =========================================================
+  let lastTimestamp = performance.now();
+  let elapsedTotal = 0;
+
+  function update(dt) {
+    elapsedTotal += dt;
+    worldTime += dt;
+    if (phaseBannerTimer > 0) phaseBannerTimer = Math.max(0, phaseBannerTimer - dt);
+
+    // コレクション帯の高さ補間（空の間は36px、1匹でも溜まると92px）
+    currentBandHeight = lerp(currentBandHeight, getTargetBandHeight(), clamp(dt * 8, 0, 1));
+
+    const prog = getPhaseProgress();
+    if (prog.idx !== currentPhase) {
+      currentPhase = prog.idx;
+      onPhaseChanged(currentPhase);
+    }
+
+    maintainTreasures(11);
+    treasures.forEach(t => {
+      t.spawnAnim = Math.min(1, t.spawnAnim + dt * 3.2);
+      t.sparklePhase += dt * 3.2;
+    });
+
+    // 動物は常時7匹（最低6匹以上厳守）が広場中央に集まる
+    const activeAnimals = animals.filter(a => a.state !== 'leaving_phase' && a.state !== 'fleeing' && a.state !== 'flee_pose');
+    if (activeAnimals.length < 7) {
+      animals.push(createAnimal({}));
+    }
+
+    snackSlots.forEach(slot => {
+      if (slot.respawnTimer > 0) {
+        slot.respawnTimer -= dt;
+      } else {
+        slot.popScale = Math.min(1, slot.popScale + dt * 5.5);
+      }
+    });
+
+    for (let i = flyingSnacks.length - 1; i >= 0; i--) {
+      const fs = flyingSnacks[i];
+      fs.t += dt / fs.duration;
+      const tx = fs.targetAnimal.x + fs.targetAnimal.facing * 16;
+      const ty = fs.targetAnimal.y - 38;
+      const u = clamp(fs.t, 0, 1);
+      fs.x = lerp(fs.startX, tx, u);
+      fs.y = lerp(fs.startY, ty, u) - Math.sin(u * Math.PI) * 110;
+      if (fs.t >= 1) {
+        feedAnimal(fs.targetAnimal, fs.type);
+        flyingSnacks.splice(i, 1);
+      }
+    }
+
+    clouds.forEach(c => {
+      c.x += c.speed * dt;
+      if (c.x > W + 140) c.x = -140;
+    });
+
+    birds.forEach(b => {
+      b.x += b.vx * dt;
+      b.wingPhase += dt * 11;
+      b.y += Math.sin(b.wingPhase * 0.35) * 8 * dt;
+      if (b.vx > 0 && b.x > W + 60) b.x = -60;
+      if (b.vx < 0 && b.x < -60) b.x = W + 60;
+    });
+
+    fireflies.forEach(f => {
+      f.phase += dt * 2.6;
+      f.ang += (Math.random() - 0.5) * 2.2 * dt;
+      f.x += Math.cos(f.ang) * f.speed * dt;
+      f.y += Math.sin(f.ang) * f.speed * dt;
+      if (f.x < 70) f.ang = 0;
+      if (f.x > W - 70) f.ang = Math.PI;
+      if (f.y < 195) f.ang = Math.PI * 0.5;
+      if (f.y > 670) f.ang = -Math.PI * 0.5;
+    });
+
+    const speedPhaseMult = currentPhase === 0 ? 0.80 : (currentPhase === 1 ? 1.28 : 1.0);
+
+    for (let i = animals.length - 1; i >= 0; i--) {
+      const a = animals[i];
+      const fidgetLv = getDangerFidgetLevel(a);
+
+      // 満タンが近づくと耳・しっぽ・体のそわそわ揺れが速くなる！
+      a.earPhase += dt * (3.8 + fidgetLv * 10);
+      a.tailPhase += dt * (5.2 + fidgetLv * 12);
+      a.fidgetPhase += dt * (16 + fidgetLv * 18);
+
+      // 満タン寸前（fidgetLv === 1.0）ではソワソワ汗粒エフェクトが時々飛び出す予兆
+      if (fidgetLv >= 0.95) {
+        a.fidgetDropTimer -= dt;
+        if (a.fidgetDropTimer <= 0) {
+          a.fidgetDropTimer = 0.55 + Math.random() * 0.25;
+          const dir = Math.random() < 0.5 ? -1 : 1;
+          particles.push({
+            kind: 'sweat',
+            x: a.x + dir * 28,
+            y: a.y - 68,
+            vx: dir * 42,
+            vy: -48,
+            life: 0,
+            maxLife: 0.45,
+            color: '#7bdff2',
+            size: 7
+          });
+        }
+      }
+
+      a.blinkTimer -= dt;
+      if (a.blinkTimer <= 0) {
+        a.blinkDur = 0.14;
+        a.blinkTimer = 2.2 + Math.random() * 3.5;
+      }
+      if (a.blinkDur > 0) a.blinkDur -= dt;
+
+      if (a.eatAnim > 0) a.eatAnim = Math.max(0, a.eatAnim - dt);
+      if (a.startleTimer > 0) a.startleTimer = Math.max(0, a.startleTimer - dt);
+
+      if (a.jumpOffset < 0 || a.jumpVel !== 0) {
+        a.jumpOffset += a.jumpVel * dt;
+        a.jumpVel += 680 * dt;
+        if (a.jumpOffset >= 0) {
+          a.jumpOffset = 0;
+          a.jumpVel = 0;
+        }
+      }
+
+      let wantOpen = 0;
+      if (draggedSnack && a.state !== 'fleeing' && a.state !== 'flee_pose' && a.state !== 'grabbing_treasure' && a.state !== 'leaving_phase') {
+        const d = Math.hypot(draggedSnack.x - a.x, draggedSnack.y - (a.y - 34));
+        if (d < 145) {
+          wantOpen = clamp(1 - (d - 42) / 100, 0.28, 1);
+          if (Math.abs(draggedSnack.x - a.x) > 8) {
+            a.facing = draggedSnack.x > a.x ? 1 : -1;
+          }
+        }
+      }
+      a.mouthOpen = lerp(a.mouthOpen, wantOpen, clamp(dt * 12, 0, 1));
+
+      const isSweetSpot = (Math.floor(a.hearts + 0.001) === a.maxHearts - 1) && (a.hearts < a.maxHearts);
+      if (isSweetSpot && a.state === 'wandering') {
+        a.happyNoteTimer -= dt;
+        if (a.happyNoteTimer <= 0) {
+          a.happyNoteTimer = 1.6;
+          particles.push({
+            kind: 'note',
+            x: a.x + (Math.random() - 0.5) * 28,
+            y: a.y - 84,
+            vx: (Math.random() - 0.5) * 16,
+            vy: -36,
+            life: 0,
+            maxLife: 1.1,
+            color: '#ffd166',
+            size: 16
+          });
+        }
+      }
+
+      if (a.state === 'entering') {
+        const dx = a.targetX - a.x;
+        const dy = a.targetY - a.y;
+        const dist = Math.hypot(dx, dy);
+        const spd = 110 * speedPhaseMult;
+        if (dist < 12) {
+          a.state = 'wandering';
+          a.pauseTimer = 0.6 + Math.random() * 1.4;
+        } else {
+          a.x += (dx / dist) * spd * dt;
+          a.y += (dy / dist) * spd * dt;
+          a.facing = dx >= 0 ? 1 : -1;
+          a.walkPhase += dt * 9 * speedPhaseMult;
+        }
+      } else if (a.state === 'wandering') {
+        // 満タン間近の子は近くの宝物をチラチラ見る向きになる
+        if (fidgetLv >= 0.95 && a.pauseTimer > 0 && Math.sin(a.fidgetPhase * 0.25) > 0.7) {
+          a.facing = PLAZA_CX >= a.x ? 1 : -1;
+        }
+
+        if (isSweetSpot) {
+          a.berryTimer -= dt;
+          if (a.berryTimer <= 0 && treasures.length < 28) {
+            a.state = 'fetching_berry';
+            a.carryingBerry = false;
+            const goLeft = a.x < W * 0.5;
+            a.targetX = goLeft ? 150 : W - 150;
+            a.targetY = clamp(a.y + (Math.random() - 0.5) * 65, 310, 545);
+            a.berryTimer = 9.0 + Math.random() * 4.0;
+          }
+        }
+
+        if (a.pauseTimer > 0) {
+          a.pauseTimer -= dt;
+          if (a.pauseTimer <= 0) {
+            // 広場の中央にぎゅっと集まってにぎやかに歩き回る
+            const pt = randomPlazaTarget(isSweetSpot);
+            a.targetX = pt.x;
+            a.targetY = pt.y;
+          }
+        } else {
+          const dx = a.targetX - a.x;
+          const dy = a.targetY - a.y;
+          const dist = Math.hypot(dx, dy);
+          const spd = 68 * speedPhaseMult;
+          if (dist < 10) {
+            a.pauseTimer = 0.9 + Math.random() * 2.0;
+          } else {
+            a.x += (dx / dist) * spd * dt;
+            a.y += (dy / dist) * spd * dt;
+            if (Math.abs(dx) > 3) a.facing = dx >= 0 ? 1 : -1;
+            a.walkPhase += dt * 7.5 * speedPhaseMult;
+          }
+        }
+      } else if (a.state === 'fetching_berry') {
+        const dx = a.targetX - a.x;
+        const dy = a.targetY - a.y;
+        const dist = Math.hypot(dx, dy);
+        const spd = 132;
+        a.walkPhase += dt * 12;
+        if (Math.abs(dx) > 3) a.facing = dx >= 0 ? 1 : -1;
+
+        if (dist < 14) {
+          if (!a.carryingBerry) {
+            a.carryingBerry = true;
+            const pt = randomPlazaTarget(true);
+            a.targetX = pt.x;
+            a.targetY = pt.y;
+            spawnSparkleBurst(a.x, a.y - 24, '#ff9ebb', 6);
+          } else {
+            a.carryingBerry = false;
+            const gift = createTreasure({
+              isSmallBerry: true,
+              x: clamp(a.x + a.facing * 24, 420, 850),
+              y: clamp(a.y + 6, 330, 535)
+            });
+            treasures.push(gift);
+            playGiftSound();
+            spawnSparkleBurst(gift.x, gift.y, '#ffe66d', 9);
+            a.jumpVel = -145;
+            a.state = 'wandering';
+            a.pauseTimer = 1.4;
+          }
+        } else {
+          a.x += (dx / dist) * spd * dt;
+          a.y += (dy / dist) * spd * dt;
+        }
+      } else if (a.state === 'grabbing_treasure') {
+        const t = a.targetTreasure;
+        if (!t) {
+          a.state = 'fleeing';
+          continue;
+        }
+        const dx = t.x - a.x;
+        const dy = t.y - a.y;
+        const dist = Math.hypot(dx, dy);
+        const spd = 280;
+        a.walkPhase += dt * 22;
+        if (Math.abs(dx) > 2) a.facing = dx >= 0 ? 1 : -1;
+
+        if (dist < 24) {
+          // 宝物をガバッとくわえた！
+          const idx = treasures.indexOf(t);
+          if (idx !== -1) treasures.splice(idx, 1);
+          a.stolenTreasure = { type: t.type, isBig: t.isBig, size: t.size };
+          a.targetTreasure = null;
+
+          // 逃げる距離が長くて画面端まで走り抜ける姿がたっぷり見えるよう、遠い方の画面端へ走らせる！
+          const runRight = a.x < W * 0.52;
+          a.fleeDestX = runRight ? W + 160 : -160;
+          a.fleeDestY = clamp(a.y + (Math.random() - 0.5) * 60, 340, 520);
+          a.facing = runRight ? 1 : -1;
+
+          // まずその場で大きくジャンプして得意げに宝物を見せつけるポーズ（0.38秒）→ その後画面端まで豪快に駆け抜ける！
+          a.state = 'flee_pose';
+          a.poseTimer = 0.38;
+          a.fleeScaleBoost = 1.24; // さらに大きく目立たせる！
+          a.jumpVel = -240;
+          spawnSparkleBurst(a.x, a.y - 28, '#ffd166', 14);
+          triggerStartleChain(a);
+        } else {
+          a.x += (dx / dist) * spd * dt;
+          a.y += (dy / dist) * spd * dt;
+        }
+      } else if (a.state === 'flee_pose') {
+        // 宝物をくわえてピョーンと跳ね、「獲ったぞ〜♪」と見せつける瞬間
+        a.poseTimer -= dt;
+        if (a.poseTimer <= 0) {
+          a.state = 'fleeing';
+        }
+      } else if (a.state === 'fleeing') {
+        // 宝物を大きくくわえて、画面の端までコミカルに大きく走り抜ける！
+        const dx = a.fleeDestX - a.x;
+        const dy = a.fleeDestY - a.y;
+        const dist = Math.hypot(dx, dy);
+        const spd = 330;
+        a.walkPhase += dt * 26;
+        a.facing = dx >= 0 ? 1 : -1;
+        a.fleeScaleBoost = lerp(a.fleeScaleBoost, 1.22, clamp(dt * 6, 0, 1));
+
+        // 豪快な足音と大きな土煙・スピード線パーティクル
+        a.footstepAccum += dt;
+        if (a.footstepAccum >= 0.11) {
+          a.footstepAccum = 0;
+          playFootstepSound(Math.floor(a.walkPhase));
+          for (let k = 0; k < 2; k++) {
+            particles.push({
+              kind: 'dust',
+              x: a.x - a.facing * (28 + k * 12),
+              y: a.y + 4 - k * 6,
+              vx: -a.facing * (45 + Math.random() * 45),
+              vy: -18 - Math.random() * 22,
+              life: 0,
+              maxLife: 0.5,
+              color: 'rgba(248, 238, 212, 0.82)',
+              size: 12 + Math.random() * 8
+            });
+          }
+          particles.push({
+            kind: 'speedline',
+            x: a.x - a.facing * 42,
+            y: a.y - 25 + (Math.random() - 0.5) * 44,
+            vx: -a.facing * 180,
+            vy: 0,
+            life: 0,
+            maxLife: 0.24,
+            len: 32 + Math.random() * 24
+          });
+        }
+
+        a.x += (dx / Math.max(1, dist)) * spd * dt;
+        a.y += (dy / Math.max(1, dist)) * spd * dt;
+
+        if (a.x < -130 || a.x > W + 130) {
+          escapedCount++;
+          escapedCollection.push({
+            species: a.species,
+            isRare: a.isRare,
+            treasureType: a.stolenTreasure ? a.stolenTreasure.type : 'gold_apple',
+            isBig: a.stolenTreasure ? a.stolenTreasure.isBig : false,
+            bounce: 1.0
+          });
+          const maxScroll = Math.max(0, escapedCollection.length * getCollectionSpacing() - (W - 145));
+          collectionScrollX = maxScroll;
+
+          animals.splice(i, 1);
+        }
+      } else if (a.state === 'leaving_phase') {
+        const dx = a.fleeDestX - a.x;
+        const dy = a.fleeDestY - a.y;
+        const dist = Math.hypot(dx, dy);
+        const spd = 95;
+        a.walkPhase += dt * 8;
+        a.facing = dx >= 0 ? 1 : -1;
+        a.x += (dx / Math.max(1, dist)) * spd * dt;
+        a.y += (dy / Math.max(1, dist)) * spd * dt;
+        if (a.x < -110 || a.x > W + 110) {
+          animals.splice(i, 1);
+        }
+      }
+    }
+
+    escapedCollection.forEach(item => {
+      if (item.bounce > 0) {
+        item.bounce = Math.max(0, item.bounce - dt * 2.8);
+      }
+    });
+
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const pt = particles[i];
+      pt.life += dt;
+      pt.x += pt.vx * dt;
+      pt.y += pt.vy * dt;
+      if (pt.kind === 'heart_break' || pt.kind === 'sweat') pt.vy += 220 * dt;
+      if (pt.life >= pt.maxLife) particles.splice(i, 1);
+    }
+
+    for (let i = shockwaves.length - 1; i >= 0; i--) {
+      const sw = shockwaves[i];
+      sw.life += dt;
+      sw.r = lerp(28, sw.maxR, sw.life / sw.maxLife);
+      if (sw.life >= sw.maxLife) shockwaves.splice(i, 1);
+    }
+  }
+
+  // =========================================================
+  // 描画システム
+  // =========================================================
+  function drawSkyAndDistantHill() {
+    const prog = getPhaseProgress();
+    const p1 = SKY_PALETTES[prog.idx];
+    const p2 = SKY_PALETTES[prog.nextIdx];
+    const b = prog.blend;
+
+    // 空グラデーション
+    const skyGrad = ctx.createLinearGradient(0, 0, 0, 238);
+    skyGrad.addColorStop(0, lerpColor(p1.skyTop, p2.skyTop, b));
+    skyGrad.addColorStop(1, lerpColor(p1.skyBot, p2.skyBot, b));
+    ctx.fillStyle = skyGrad;
+    ctx.fillRect(0, 0, W, 242);
+
+    // 夜の星空
+    let starAlpha = 0;
+    if (prog.idx === 3) starAlpha = 1 - b * 0.85;
+    else if (prog.idx === 2) starAlpha = b * 0.9;
+    if (starAlpha > 0.02) {
+      stars.forEach(st => {
+        const tw = 0.55 + 0.45 * Math.sin(elapsedTotal * 2.8 + st.phase);
+        ctx.fillStyle = `rgba(255, 250, 220, ${starAlpha * tw})`;
+        ctx.beginPath();
+        ctx.arc(st.x, st.y, st.r, 0, Math.PI * 2);
+        ctx.fill();
+      });
+    }
+
+    // 太陽と月の軌道
+    const cyc = prog.cyc;
+    if (cyc < 0.75) {
+      const sunU = cyc / 0.75;
+      const sunX = lerp(250, W - 165, sunU);
+      const sunY = 178 - Math.sin(sunU * Math.PI) * 128;
+      const glow = ctx.createRadialGradient(sunX, sunY, 10, sunX, sunY, 76);
+      glow.addColorStop(0, sunU > 0.65 ? 'rgba(255, 175, 75, 0.95)' : 'rgba(255, 248, 185, 0.95)');
+      glow.addColorStop(1, 'rgba(255, 200, 100, 0)');
+      ctx.fillStyle = glow;
+      ctx.beginPath();
+      ctx.arc(sunX, sunY, 76, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = sunU > 0.66 ? '#ff8533' : '#fff3a8';
+      ctx.beginPath();
+      ctx.arc(sunX, sunY, 27, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      const moonU = (cyc - 0.75) / 0.25;
+      const moonX = lerp(260, W - 210, clamp(moonU, 0, 1));
+      const moonY = 158 - Math.sin(clamp(moonU, 0, 1) * Math.PI) * 102;
+      const mg = ctx.createRadialGradient(moonX, moonY, 8, moonX, moonY, 68);
+      mg.addColorStop(0, 'rgba(255, 246, 185, 0.72)');
+      mg.addColorStop(1, 'rgba(255, 246, 185, 0)');
+      ctx.fillStyle = mg;
+      ctx.beginPath();
+      ctx.arc(moonX, moonY, 68, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#fff3a8';
+      ctx.beginPath();
+      ctx.arc(moonX, moonY, 24, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = lerpColor(p1.skyTop, p2.skyTop, b);
+      ctx.beginPath();
+      ctx.arc(moonX + 9, moonY - 5, 20, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // 雲
+    const cloudAlpha = prog.idx === 3 ? 0.20 : 0.80;
+    ctx.fillStyle = prog.idx === 2 ? `rgba(255, 198, 152, ${cloudAlpha})` : `rgba(255, 255, 255, ${cloudAlpha})`;
+    clouds.forEach(c => {
+      ctx.save();
+      ctx.translate(c.x, c.y);
+      ctx.scale(c.scale, c.scale);
+      ctx.beginPath();
+      ctx.arc(0, 0, 22, 0, Math.PI * 2);
+      ctx.arc(20, -6, 26, 0, Math.PI * 2);
+      ctx.arc(44, 0, 20, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    });
+
+    // 鳥
+    birds.forEach(bd => {
+      ctx.save();
+      ctx.translate(bd.x, bd.y);
+      if (bd.vx < 0) ctx.scale(-1, 1);
+      const wingY = Math.sin(bd.wingPhase) * 7;
+      ctx.strokeStyle = prog.idx === 3 ? '#d8e2ff' : (prog.idx === 2 ? '#4a243b' : '#3d5a45');
+      ctx.lineWidth = 2.5;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(-8, wingY);
+      ctx.quadraticCurveTo(-3, -4, 0, 0);
+      ctx.quadraticCurveTo(4, -4, 9, wingY);
+      ctx.stroke();
+      ctx.restore();
+    });
+
+    // 遠景の山並み
+    ctx.fillStyle = lerpColor(p1.hillFar, p2.hillFar, b);
+    ctx.beginPath();
+    ctx.moveTo(0, 236);
+    ctx.quadraticCurveTo(220, 146, 480, 198);
+    ctx.quadraticCurveTo(775, 118, 980, 190);
+    ctx.quadraticCurveTo(1110, 160, W, 206);
+    ctx.lineTo(W, 246);
+    ctx.lineTo(0, 246);
+    ctx.closePath();
+    ctx.fill();
+
+    // 夕方にはっきり輝く「逃げた動物たちの遠くの宝物の丘」
+    drawDistantBetrayersHill(prog);
+
+    // 中景の丘と広場の芝生
+    ctx.fillStyle = lerpColor(p1.hillMid, p2.hillMid, b);
+    ctx.beginPath();
+    ctx.moveTo(0, 236);
+    ctx.quadraticCurveTo(310, 190, 630, 220);
+    ctx.quadraticCurveTo(940, 194, W, 230);
+    ctx.lineTo(W, 256);
+    ctx.lineTo(0, 256);
+    ctx.closePath();
+    ctx.fill();
+
+    const grassGrad = ctx.createLinearGradient(0, 222, 0, H);
+    grassGrad.addColorStop(0, lerpColor(p1.grassTop, p2.grassTop, b));
+    grassGrad.addColorStop(1, lerpColor(p1.grassBot, p2.grassBot, b));
+    ctx.fillStyle = grassGrad;
+    ctx.fillRect(0, 225, W, H - 225);
+
+    // 時間帯ごとの特徴的な光の差し込み（朝の斜光・昼の陽だまり・夕方の黄金光・夜の月光スポット）
+    if (prog.idx === 0) {
+      // 朝：左上から柔らかな朝の光条
+      const beam = ctx.createLinearGradient(120, 0, 720, 560);
+      beam.addColorStop(0, 'rgba(255, 245, 200, 0.24)');
+      beam.addColorStop(1, 'rgba(255, 245, 200, 0)');
+      ctx.fillStyle = beam;
+      ctx.beginPath();
+      ctx.moveTo(60, 0); ctx.lineTo(440, 0); ctx.lineTo(920, 620); ctx.lineTo(360, 620);
+      ctx.closePath();
+      ctx.fill();
+    } else if (prog.idx === 3) {
+      // 夜：広場中央を照らす幻想的な月明かりスポット（黒いレア動物がくっきり浮かび上がる）
+      const moonSpot = ctx.createRadialGradient(PLAZA_CX, PLAZA_CY, 40, PLAZA_CX, PLAZA_CY, 370);
+      moonSpot.addColorStop(0, 'rgba(165, 220, 255, 0.26)');
+      moonSpot.addColorStop(1, 'rgba(80, 130, 200, 0)');
+      ctx.fillStyle = moonSpot;
+      ctx.beginPath();
+      ctx.ellipse(PLAZA_CX, PLAZA_CY, 380, 185, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // 広場中央のにぎやかなサークルステージ芝生
+    ctx.fillStyle = prog.idx === 3 ? 'rgba(82, 148, 128, 0.45)' : (prog.idx === 2 ? 'rgba(225, 192, 98, 0.42)' : 'rgba(182, 232, 124, 0.52)');
+    ctx.beginPath();
+    ctx.ellipse(PLAZA_CX, PLAZA_CY, 285, 145, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = prog.idx === 3 ? 'rgba(98, 168, 148, 0.35)' : 'rgba(235, 252, 175, 0.38)';
+    ctx.beginPath();
+    ctx.ellipse(PLAZA_CX, PLAZA_CY, 195, 98, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  function drawDistantBetrayersHill(prog) {
+    const hillX = 780;
+    const hillY = 172;
+    const isEvening = (prog.idx === 2) || (prog.idx === 1 && prog.blend > 0.25) || (prog.idx === 3 && prog.frac < 0.18);
+
+    // 夕方は黄金の後光がパァッと差して遠くの丘が主役のように浮かび上がる
+    if (isEvening) {
+      const spot = ctx.createRadialGradient(hillX, hillY - 16, 10, hillX, hillY - 16, 165);
+      spot.addColorStop(0, 'rgba(255, 232, 130, 0.85)');
+      spot.addColorStop(0.55, 'rgba(255, 180, 75, 0.38)');
+      spot.addColorStop(1, 'rgba(255, 150, 60, 0)');
+      ctx.fillStyle = spot;
+      ctx.beginPath();
+      ctx.arc(hillX, hillY - 16, 165, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // 遠くの見晴らし丘
+    ctx.fillStyle = prog.idx === 2 ? '#c97b3d' : (prog.idx === 3 ? '#2c445c' : '#7cb586');
+    ctx.beginPath();
+    ctx.ellipse(hillX, hillY + 26, 142, 48, 0, Math.PI, 0);
+    ctx.fill();
+
+    if (escapedCollection.length === 0) return;
+
+    const visibility = prog.idx === 2 ? 1.0 : (prog.idx === 1 && prog.blend > 0.2 ? lerp(0.5, 1.0, prog.blend) : 0.55);
+    const hillScale = prog.idx === 2 ? 0.54 : 0.42; // 夕方はさらに大きくはっきり見える！
+
+    ctx.save();
+    ctx.globalAlpha = visibility;
+
+    // 積み上がった宝物の山
+    const pileCount = Math.min(escapedCollection.length, 32);
+    for (let i = 0; i < pileCount; i++) {
+      const row = Math.floor(Math.sqrt(i));
+      const col = i - row * row;
+      const px = hillX + (col - row * 0.5) * 12;
+      const py = hillY + 4 - row * 8.5;
+      const item = escapedCollection[i];
+      ctx.save();
+      ctx.translate(px, py);
+      ctx.scale(hillScale, hillScale);
+      drawTreasureShape(item.treasureType, item.isBig, elapsedTotal * 3 + i);
+      ctx.restore();
+    }
+
+    // 宝物の山のまわりで宝物を積み上げて得意げに跳ねる動物たち
+    const dancers = escapedCollection.slice(-10);
+    dancers.forEach((d, idx) => {
+      const side = idx % 2 === 0 ? -1 : 1;
+      const rank = Math.floor(idx / 2) + 1;
+      const dx = hillX + side * (30 + rank * 21);
+      const hop = Math.abs(Math.sin(elapsedTotal * 5.8 + idx * 1.1)) * (prog.idx === 2 ? 12 : 5);
+      const dy = hillY + 6 + rank * 1.5 - hop;
+      ctx.save();
+      ctx.translate(dx, dy);
+      ctx.scale(side < 0 ? hillScale : -hillScale, hillScale);
+      drawMiniAnimalHead(d.species, d.isRare, true);
+      ctx.restore();
+    });
+
+    ctx.restore();
+  }
+
+  function drawTree(tr) {
+    const sway = Math.sin(elapsedTotal * 1.6 + tr.swayOffset) * 5 * tr.scale;
+    ctx.save();
+    ctx.translate(tr.x, tr.y);
+    ctx.scale(tr.scale, tr.scale);
+
+    ctx.fillStyle = 'rgba(20, 45, 25, 0.18)';
+    ctx.beginPath();
+    ctx.ellipse(0, 6, 28, 10, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = currentPhase === 3 ? '#423027' : '#7c5338';
+    roundRectPath(ctx, -9, -46, 18, 52, 6);
+    ctx.fill();
+
+    const isNight = currentPhase === 3;
+    const isEve = currentPhase === 2;
+    const leafMain = isNight ? '#214c44' : (isEve ? '#6b8742' : '#52b765');
+    const leafLight = isNight ? '#31685c' : (isEve ? '#9ead4c' : '#74d175');
+
+    ctx.translate(sway, 0);
+    ctx.fillStyle = leafMain;
+    if (tr.kind === 2) {
+      ctx.beginPath();
+      ctx.moveTo(0, -112);
+      ctx.quadraticCurveTo(38, -55, 32, -36);
+      ctx.quadraticCurveTo(0, -28, -32, -36);
+      ctx.quadraticCurveTo(-38, -55, 0, -112);
+      ctx.fill();
+    } else {
+      ctx.beginPath();
+      ctx.arc(0, -68, 32, 0, Math.PI * 2);
+      ctx.arc(-22, -52, 24, 0, Math.PI * 2);
+      ctx.arc(22, -52, 24, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = leafLight;
+      ctx.beginPath();
+      ctx.arc(-6, -76, 20, 0, Math.PI * 2);
+      ctx.arc(12, -62, 15, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  function drawDecor(d) {
+    const sway = Math.sin(elapsedTotal * 2.2 + d.phase) * 2.5;
+    ctx.save();
+    ctx.translate(d.x + sway, d.y);
+    ctx.scale(d.scale, d.scale);
+
+    if (d.type === 'flower') {
+      ctx.strokeStyle = '#4c9a45';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(0, -12);
+      ctx.stroke();
+
+      ctx.fillStyle = d.color;
+      for (let k = 0; k < 5; k++) {
+        const a = (Math.PI * 2 * k) / 5 + elapsedTotal * 0.25;
+        ctx.beginPath();
+        ctx.arc(Math.cos(a) * 5.5, -14 + Math.sin(a) * 5.5, 4.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = '#ffe066';
+      ctx.beginPath();
+      ctx.arc(0, -14, 3.5, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      if (currentPhase === 3) {
+        const mg = ctx.createRadialGradient(0, -10, 2, 0, -10, 20);
+        mg.addColorStop(0, 'rgba(255, 230, 150, 0.45)');
+        mg.addColorStop(1, 'rgba(255, 230, 150, 0)');
+        ctx.fillStyle = mg;
+        ctx.beginPath();
+        ctx.arc(0, -10, 20, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = '#fff5e4';
+      roundRectPath(ctx, -4.5, -11, 9, 12, 3);
+      ctx.fill();
+
+      ctx.fillStyle = '#ef5b5b';
+      ctx.beginPath();
+      ctx.arc(0, -10, 11, Math.PI, 0);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(-4, -14, 2.2, 0, Math.PI * 2);
+      ctx.arc(4, -13, 1.9, 0, Math.PI * 2);
+      ctx.arc(0, -17, 1.7, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  // 宝物シェイプ描画（1.5倍拡大でもくっきり映える輪郭と輝き）
+  function drawTreasureShape(type, isBig, sparklePhase) {
+    const pulse = 0.85 + 0.15 * Math.sin(sparklePhase);
+    if (isBig) {
+      const g = ctx.createRadialGradient(0, -10, 4, 0, -10, 34 * pulse);
+      g.addColorStop(0, 'rgba(255, 240, 130, 0.85)');
+      g.addColorStop(1, 'rgba(255, 200, 60, 0)');
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(0, -10, 34 * pulse, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.lineJoin = 'round';
+    if (type === 'crystal_blue' || type === 'crystal_pink') {
+      const cMain = type === 'crystal_blue' ? '#38bdf8' : '#ff5c9e';
+      const cHi = type === 'crystal_blue' ? '#e0f7ff' : '#ffdbe9';
+      const cEdge = type === 'crystal_blue' ? '#0284c7' : '#be185d';
+      ctx.fillStyle = cMain;
+      ctx.strokeStyle = cEdge;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(0, -25);
+      ctx.lineTo(14, -10);
+      ctx.lineTo(9, 4);
+      ctx.lineTo(-9, 4);
+      ctx.lineTo(-14, -10);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = cHi;
+      ctx.beginPath();
+      ctx.moveTo(0, -24);
+      ctx.lineTo(5, -10);
+      ctx.lineTo(0, 3);
+      ctx.lineTo(-7, -10);
+      ctx.closePath();
+      ctx.fill();
+    } else if (type === 'gold_apple') {
+      ctx.fillStyle = '#ffd166';
+      ctx.strokeStyle = '#d97706';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(0, -9, 12.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#fff8cc';
+      ctx.beginPath();
+      ctx.arc(-4, -13, 4.0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#38b000';
+      ctx.beginPath();
+      ctx.ellipse(4, -23, 5.5, 2.8, -0.4, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (type === 'star_gem') {
+      ctx.fillStyle = '#ffe066';
+      ctx.strokeStyle = '#e09f00';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      for (let i = 0; i < 10; i++) {
+        const r = i % 2 === 0 ? 15.5 : 7.2;
+        const a = (Math.PI * i) / 5 - Math.PI * 0.5;
+        const px = Math.cos(a) * r;
+        const py = -10 + Math.sin(a) * r;
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    } else if (type === 'grape_gem') {
+      const cols = [[-5, -6], [5, -6], [0, -2], [-6, -13], [0, -13], [6, -13]];
+      cols.forEach(([gx, gy]) => {
+        ctx.fillStyle = '#9b5de5';
+        ctx.beginPath();
+        ctx.arc(gx, gy, 5.4, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#e8d5ff';
+        ctx.beginPath();
+        ctx.arc(gx - 1.6, gy - 1.6, 1.6, 0, Math.PI * 2);
+        ctx.fill();
+      });
+      ctx.fillStyle = '#38b000';
+      ctx.fillRect(-1.5, -22, 3, 5);
+    } else if (type === 'small_berry') {
+      ctx.fillStyle = '#ff477e';
+      ctx.beginPath();
+      ctx.arc(-4, -6, 6.8, 0, Math.PI * 2);
+      ctx.arc(4, -5, 6.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ffd6e0';
+      ctx.beginPath();
+      ctx.arc(-6, -8, 2.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#70e000';
+      ctx.beginPath();
+      ctx.ellipse(0, -13, 5.2, 2.6, 0, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (type === 'giant_crown') {
+      ctx.fillStyle = '#ffbe0b';
+      ctx.strokeStyle = '#b45309';
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.moveTo(-16, 3);
+      ctx.lineTo(-19, -16);
+      ctx.lineTo(-8, -7);
+      ctx.lineTo(0, -22);
+      ctx.lineTo(8, -7);
+      ctx.lineTo(19, -16);
+      ctx.lineTo(16, 3);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#ff006e';
+      ctx.beginPath();
+      ctx.arc(0, -5, 4.8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#3a86ff';
+      ctx.beginPath();
+      ctx.arc(-10, -4, 3.4, 0, Math.PI * 2);
+      ctx.arc(10, -4, 3.4, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (type === 'giant_melon') {
+      ctx.fillStyle = '#06d6a0';
+      ctx.strokeStyle = '#048a68';
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.arc(0, -10, 15.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.strokeStyle = '#ffd166';
+      ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      ctx.arc(0, -10, 11, -0.8, 1.8);
+      ctx.stroke();
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(-5, -15, 4.0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    const sp = Math.sin(sparklePhase * 1.5);
+    if (sp > 0.2) {
+      ctx.fillStyle = `rgba(255,255,255,${(sp - 0.2) * 1.2})`;
+      ctx.beginPath();
+      ctx.ellipse(10, -19, 5.5 * sp, 1.6, 0, 0, Math.PI * 2);
+      ctx.ellipse(10, -19, 1.6, 5.5 * sp, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  function drawTreasure(t) {
+    const s = t.size * (0.3 + 0.7 * t.spawnAnim);
+    ctx.save();
+    ctx.translate(t.x, t.y);
+    ctx.scale(s, s);
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.20)';
+    ctx.beginPath();
+    ctx.ellipse(0, 4, 13.5, 5.2, 0, 0, Math.PI * 2);
+    ctx.fill();
+    drawTreasureShape(t.type, t.isBig, t.sparklePhase);
+    ctx.restore();
+  }
+
+  // お菓子3種類描画
+  function drawSnackShape(type, scaleVal = 1) {
+    ctx.save();
+    ctx.scale(scaleVal, scaleVal);
+    if (type === 'donut') {
+      ctx.fillStyle = '#d99152';
+      ctx.beginPath();
+      ctx.arc(0, 0, 22, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ff7597';
+      ctx.beginPath();
+      ctx.arc(0, -1, 19.5, 0, Math.PI * 2);
+      ctx.fill();
+      const spCols = ['#ffe66d', '#7bdff2', '#ffffff', '#b8f2e6'];
+      for (let i = 0; i < 7; i++) {
+        const a = i * 0.92;
+        ctx.fillStyle = spCols[i % spCols.length];
+        ctx.fillRect(Math.cos(a) * 12.5 - 2, Math.sin(a) * 12.5 - 1.5, 4.8, 2.5);
+      }
+      ctx.fillStyle = '#6c462c';
+      ctx.beginPath();
+      ctx.arc(0, 0, 7.0, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (type === 'cookie') {
+      ctx.fillStyle = '#e09f5a';
+      ctx.beginPath();
+      ctx.arc(0, 0, 21, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#f0b775';
+      ctx.beginPath();
+      ctx.arc(-2, -2, 17, 0, Math.PI * 2);
+      ctx.fill();
+      const chips = [[-7, -6], [6, -7], [0, 1], [-8, 6], [7, 5], [1, -11]];
+      ctx.fillStyle = '#5c3317';
+      chips.forEach(([cx, cy]) => {
+        ctx.beginPath();
+        ctx.arc(cx, cy, 2.8, 0, Math.PI * 2);
+        ctx.fill();
+      });
+    } else {
+      ctx.fillStyle = '#ef3c3c';
+      ctx.beginPath();
+      ctx.arc(-5, 1, 15, 0, Math.PI * 2);
+      ctx.arc(5, 1, 15, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ff9e9e';
+      ctx.beginPath();
+      ctx.ellipse(-7, -4, 3.6, 5.8, -0.3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#6b4226';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(0, -11);
+      ctx.lineTo(2, -20);
+      ctx.stroke();
+      ctx.fillStyle = '#52b788';
+      ctx.beginPath();
+      ctx.ellipse(8, -18, 6.8, 3.6, -0.35, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  function getAnimalColors(species, isRare) {
+    if (isRare) {
+      return {
+        body: '#1d1e2c',
+        sub: '#363850',
+        accent: '#ffd166',
+        eye: '#ffd166',
+        cheek: '#ff7597'
+      };
+    }
+    switch (species) {
+      case 'rabbit': return { body: '#fff7f0', sub: '#ffc2d1', accent: '#ffffff', eye: '#3b2820', cheek: '#ff8fab' };
+      case 'tanuki': return { body: '#9c7350', sub: '#e6ccb2', accent: '#4a3525', eye: '#2b1d14', cheek: '#ff9ebb' };
+      case 'fox': return { body: '#f77f00', sub: '#fff3e0', accent: '#3d2516', eye: '#2b1d14', cheek: '#ff8fa3' };
+      case 'owl': return { body: '#8d6e63', sub: '#ede0d4', accent: '#ffb703', eye: '#2b1d14', cheek: '#ff9ebb' };
+      case 'deer': return { body: '#d48c46', sub: '#fff1e6', accent: '#fff8eb', eye: '#2b1d14', cheek: '#ff8fab' };
+      case 'bear': return { body: '#7f4f24', sub: '#ddb892', accent: '#582f0e', eye: '#24150e', cheek: '#ff8fab' };
+      case 'squirrel': return { body: '#e07a2b', sub: '#fae1dd', accent: '#b55414', eye: '#2b1d14', cheek: '#ff8fab' };
+      default: return { body: '#fff', sub: '#fcc', accent: '#333', eye: '#222', cheek: '#f8a' };
+    }
+  }
+
+  // =========================================================
+  // 動物描画（1.48倍の大きな体＋逃走時さらに大きく強調＋そわそわ揺れ＋2倍サイズの特大ハート）
+  // =========================================================
+  function drawAnimal(a) {
+    const col = getAnimalColors(a.species, a.isRare);
+    const isBetraying = (a.state === 'grabbing_treasure' || a.state === 'flee_pose' || a.state === 'fleeing');
+    const isMoving = (a.state !== 'wandering' || a.pauseTimer <= 0) && a.state !== 'flee_pose';
+    const fidgetLv = getDangerFidgetLevel(a);
+
+    // 満タン間近のそわそわ揺れ（小刻みな横揺れ＆傾き＆足踏み）
+    const fidgetSwayX = fidgetLv > 0 ? Math.sin(a.fidgetPhase) * (4.8 * fidgetLv) : 0;
+    const fidgetTilt = fidgetLv > 0 ? Math.cos(a.fidgetPhase * 0.85) * (0.095 * fidgetLv) : 0;
+    const fidgetHop = fidgetLv >= 0.95 ? Math.abs(Math.sin(a.fidgetPhase * 0.65)) * 4.5 : 0;
+
+    const bob = (isMoving ? Math.abs(Math.sin(a.walkPhase)) * (isBetraying ? 12 : 5.5) : Math.sin(elapsedTotal * 2.5 + a.id) * 1.6) + fidgetHop;
+    const earWiggle = Math.sin(a.earPhase) * (0.14 + fidgetLv * 0.16);
+    const tailWag = Math.sin(a.tailPhase) * (0.25 + fidgetLv * 0.22);
+
+    const totalScale = ANIMAL_BASE_SCALE * a.fleeScaleBoost;
+
+    ctx.save();
+    ctx.translate(a.x + fidgetSwayX, a.y + a.jumpOffset);
+
+    // 逃走中のキラキラ黄金バックライト（どこを走っているか一目で追える）
+    if (a.state === 'flee_pose' || a.state === 'fleeing') {
+      const fg = ctx.createRadialGradient(0, -38, 12, 0, -38, 86);
+      fg.addColorStop(0, 'rgba(255, 232, 110, 0.62)');
+      fg.addColorStop(1, 'rgba(255, 190, 60, 0)');
+      ctx.fillStyle = fg;
+      ctx.beginPath();
+      ctx.arc(0, -38, 86, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // 地面の影
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.22)';
+    ctx.beginPath();
+    ctx.ellipse(0, 5 - a.jumpOffset * 0.45, 24 * totalScale, 8.5 * totalScale, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // キャラクター本体（1.48倍〜逃走時1.8倍）
+    ctx.save();
+    ctx.scale(totalScale, totalScale);
+
+    if (a.isRare) {
+      const rg = ctx.createRadialGradient(0, -24, 6, 0, -24, 44);
+      rg.addColorStop(0, 'rgba(255, 215, 100, 0.36)');
+      rg.addColorStop(1, 'rgba(255, 215, 100, 0)');
+      ctx.fillStyle = rg;
+      ctx.beginPath();
+      ctx.arc(0, -24, 44, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.save();
+    ctx.translate(0, -bob);
+    ctx.rotate(fidgetTilt);
+    ctx.scale(a.facing, 1);
+
+    // 疾走時の前傾フォーム
+    if (a.state === 'fleeing') {
+      ctx.rotate(0.10);
+    }
+
+    if (a.eatAnim > 0) {
+      const sq = 1 + Math.sin(a.eatAnim * 22) * 0.09;
+      ctx.scale(sq, 2 - sq);
+    }
+
+    // しっぽ
+    ctx.save();
+    ctx.translate(-16, -14);
+    ctx.rotate(tailWag);
+    if (a.species === 'fox') {
+      ctx.fillStyle = col.body;
+      ctx.beginPath();
+      ctx.ellipse(-12, -4, 16, 9, -0.35, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = a.isRare ? col.accent : col.sub;
+      ctx.beginPath();
+      ctx.arc(-23, -8, 6.5, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (a.species === 'squirrel') {
+      ctx.fillStyle = col.body;
+      ctx.beginPath();
+      ctx.arc(-12, -14, 15, 0, Math.PI * 2);
+      ctx.arc(-16, -25, 11, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (a.species === 'tanuki') {
+      ctx.fillStyle = col.body;
+      ctx.beginPath();
+      ctx.ellipse(-11, -3, 13, 8, -0.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = col.accent;
+      ctx.fillRect(-16, -9, 4, 12);
+    } else {
+      ctx.fillStyle = a.species === 'rabbit' ? col.accent : col.body;
+      ctx.beginPath();
+      ctx.arc(-4, -2, 7, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+
+    // 足（逃げる時は大きくダイナミックに回転ダッシュ！）
+    const legSwing = isMoving ? Math.sin(a.walkPhase) * (isBetraying ? 13 : 5) : (fidgetLv > 0 ? Math.sin(a.fidgetPhase) * 3 : 0);
+    ctx.fillStyle = col.body;
+    ctx.beginPath();
+    ctx.ellipse(-8 + legSwing, 0, 6.8, 5.2, 0, 0, Math.PI * 2);
+    ctx.ellipse(9 - legSwing, 0, 6.8, 5.2, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 胴体
+    ctx.fillStyle = col.body;
+    ctx.beginPath();
+    ctx.ellipse(0, -16, a.species === 'bear' ? 21 : 18, a.species === 'bear' ? 18 : 16, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = col.sub;
+    ctx.beginPath();
+    ctx.ellipse(3, -14, 11, 10, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (a.species === 'deer') {
+      ctx.fillStyle = col.accent;
+      ctx.beginPath();
+      ctx.arc(-7, -20, 2.3, 0, Math.PI * 2);
+      ctx.arc(-11, -15, 2.0, 0, Math.PI * 2);
+      ctx.arc(-4, -14, 1.9, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (a.species === 'bear' && a.isRare) {
+      ctx.fillStyle = '#ffd166';
+      ctx.beginPath();
+      ctx.arc(5, -17, 5, 0.3, Math.PI - 0.3);
+      ctx.fill();
+    } else if (a.species === 'owl') {
+      ctx.fillStyle = col.body;
+      ctx.beginPath();
+      ctx.ellipse(-12, -16, 6, 11, 0.2 + earWiggle, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // 頭と耳
+    ctx.save();
+    ctx.translate(4, -33);
+    if (isBetraying) ctx.rotate(-0.14);
+
+    if (a.species === 'rabbit') {
+      for (let side = -1; side <= 1; side += 2) {
+        ctx.save();
+        ctx.translate(side * 6, -10);
+        ctx.rotate(side * 0.16 + earWiggle * side);
+        ctx.fillStyle = col.body;
+        ctx.beginPath();
+        ctx.ellipse(0, -12, 5.5, 14, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = a.isRare ? col.accent : col.sub;
+        ctx.beginPath();
+        ctx.ellipse(0, -12, 2.8, 9.5, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+    } else if (a.species === 'fox') {
+      for (let side = -1; side <= 1; side += 2) {
+        ctx.save();
+        ctx.translate(side * 9, -8);
+        ctx.rotate(earWiggle * side);
+        ctx.fillStyle = col.body;
+        ctx.beginPath();
+        ctx.moveTo(-6, 2);
+        ctx.lineTo(0, -14);
+        ctx.lineTo(6, 2);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = col.accent;
+        ctx.beginPath();
+        ctx.moveTo(-3, -6);
+        ctx.lineTo(0, -14);
+        ctx.lineTo(3, -6);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      }
+    } else if (a.species === 'deer') {
+      ctx.strokeStyle = a.isRare ? '#ffd166' : '#8c5a32';
+      ctx.lineWidth = 2.6;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(-5, -12); ctx.lineTo(-8, -23); ctx.moveTo(-7, -18); ctx.lineTo(-12, -20);
+      ctx.moveTo(5, -12); ctx.lineTo(8, -23); ctx.moveTo(7, -18); ctx.lineTo(12, -20);
+      ctx.stroke();
+
+      ctx.fillStyle = col.body;
+      ctx.beginPath();
+      ctx.ellipse(-13, -7, 6, 3.2, -0.4 + earWiggle, 0, Math.PI * 2);
+      ctx.ellipse(13, -7, 6, 3.2, 0.4 - earWiggle, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (a.species === 'owl') {
+      ctx.fillStyle = col.body;
+      ctx.beginPath();
+      ctx.moveTo(-13, -6); ctx.lineTo(-17, -16); ctx.lineTo(-6, -11);
+      ctx.moveTo(13, -6); ctx.lineTo(17, -16); ctx.lineTo(6, -11);
+      ctx.fill();
+    } else {
+      for (let side = -1; side <= 1; side += 2) {
+        ctx.fillStyle = col.body;
+        ctx.beginPath();
+        ctx.arc(side * 11, -10 + earWiggle * 4 * side, 6.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = col.sub;
+        ctx.beginPath();
+        ctx.arc(side * 11, -10 + earWiggle * 4 * side, 3.3, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // 顔ベース
+    ctx.fillStyle = col.body;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 17, 14.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (a.species === 'tanuki') {
+      ctx.fillStyle = col.accent;
+      ctx.beginPath();
+      ctx.ellipse(-5, -1, 5.5, 4.2, -0.2, 0, Math.PI * 2);
+      ctx.ellipse(7, -1, 5.5, 4.2, 0.2, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (a.species === 'owl') {
+      ctx.fillStyle = col.sub;
+      ctx.beginPath();
+      ctx.arc(-4, -1, 6.8, 0, Math.PI * 2);
+      ctx.arc(7, -1, 6.8, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (a.species === 'bear' || a.species === 'fox') {
+      ctx.fillStyle = col.sub;
+      ctx.beginPath();
+      ctx.ellipse(4, 4, 7.5, 5.2, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.fillStyle = col.cheek;
+    ctx.globalAlpha = fidgetLv >= 0.95 ? 0.8 : 0.55;
+    ctx.beginPath();
+    ctx.arc(-8, 4, 3.8, 0, Math.PI * 2);
+    ctx.arc(11, 4, 3.8, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+
+    // 目（満タン間近は宝物を狙ってキョロキョロ動く予兆つき！）
+    ctx.strokeStyle = col.eye;
+    ctx.fillStyle = col.eye;
+    ctx.lineWidth = 2.4;
+    ctx.lineCap = 'round';
+
+    if (isBetraying) {
+      ctx.beginPath();
+      ctx.arc(-4, -2, 3.8, Math.PI * 1.1, Math.PI * 1.9);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(7, -2, 3.8, Math.PI * 1.1, Math.PI * 1.9);
+      ctx.stroke();
+    } else if (a.startleTimer > 0) {
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(-4, -2, 4.5, 0, Math.PI * 2);
+      ctx.arc(7, -2, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#222';
+      ctx.beginPath();
+      ctx.arc(-4, -2, 2.0, 0, Math.PI * 2);
+      ctx.arc(7, -2, 2.0, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (a.blinkDur > 0 || a.state === 'leaving_phase') {
+      ctx.beginPath();
+      ctx.moveTo(-7, -2); ctx.lineTo(-1, -2);
+      ctx.moveTo(4, -2); ctx.lineTo(10, -2);
+      ctx.stroke();
+    } else {
+      const dartShift = fidgetLv > 0 ? Math.sin(a.fidgetPhase * 0.7) * (1.8 * fidgetLv) : (a.alertLevel > 0.12 ? Math.sin(elapsedTotal * 5 + a.id) * 1.2 : 0);
+      ctx.beginPath();
+      ctx.arc(-4 + dartShift, -2, 2.9, 0, Math.PI * 2);
+      ctx.arc(7 + dartShift, -2, 2.9, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(-4.8 + dartShift, -3, 1.1, 0, Math.PI * 2);
+      ctx.arc(6.2 + dartShift, -3, 1.1, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    if (a.species === 'owl') {
+      ctx.fillStyle = '#ffb703';
+      ctx.beginPath();
+      ctx.moveTo(0, 1);
+      ctx.lineTo(4, 1);
+      ctx.lineTo(2, 6);
+      ctx.closePath();
+      ctx.fill();
+    } else {
+      ctx.fillStyle = a.isRare ? '#ff9ebb' : '#4a2c2a';
+      ctx.beginPath();
+      ctx.arc(3, 2, 2.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    if (a.mouthOpen > 0.1) {
+      ctx.fillStyle = '#e63946';
+      ctx.beginPath();
+      ctx.ellipse(3, 7, 4.5 * a.mouthOpen + 1.5, 5.5 * a.mouthOpen + 1.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (isBetraying || fidgetLv >= 0.95) {
+      // 満タン寸前でもちょっとニヤリとしたいたずら口元が覗く
+      ctx.strokeStyle = a.isRare ? '#ffd166' : '#4a2c2a';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(3, 5, fidgetLv >= 0.95 && !isBetraying ? 3.0 : 4.2, 0.1, Math.PI - 0.2);
+      ctx.stroke();
+    }
+
+    // 口に大きくはっきりくわえている宝物！
+    if (a.stolenTreasure) {
+      ctx.save();
+      ctx.translate(18, 10);
+      const ts = a.stolenTreasure.isBig ? 1.25 : 1.08;
+      ctx.scale(ts, ts);
+      drawTreasureShape(a.stolenTreasure.type, a.stolenTreasure.isBig, elapsedTotal * 6);
+      ctx.restore();
+    } else if (a.carryingBerry) {
+      ctx.save();
+      ctx.translate(14, 8);
+      ctx.scale(0.85, 0.85);
+      drawTreasureShape('small_berry', false, elapsedTotal * 4);
+      ctx.restore();
+    }
+
+    ctx.restore(); // 頭
+    ctx.restore(); // 向き・バウンス
+    ctx.restore(); // totalScale
+
+    // びっくり連鎖時の「！」マーク
+    if (a.startleTimer > 0) {
+      ctx.save();
+      ctx.translate(0, -116 - Math.sin(a.startleTimer * 10) * 6);
+      ctx.fillStyle = '#ffd166';
+      ctx.strokeStyle = '#e63946';
+      ctx.lineWidth = 3.2;
+      roundRectPath(ctx, -13, -18, 26, 30, 9);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#e63946';
+      ctx.fillRect(-3, -13, 6, 12);
+      ctx.beginPath();
+      ctx.arc(0, 5.5, 3.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // 頭上の特大ハートゲージ（従来の2倍サイズ！濃いピンクと薄い空枠で一目で判別可能）
+    if (a.state !== 'fleeing' && a.state !== 'flee_pose' && a.state !== 'leaving_phase') {
+      drawHeartMeter(0, -96 - bob * 0.5, a.hearts, a.maxHearts, a.isRare, fidgetLv);
+    }
+
+    ctx.restore();
+  }
+
+  function drawSingleHeartPath(c, x, y, size) {
+    c.beginPath();
+    c.moveTo(x, y + size * 0.42);
+    c.bezierCurveTo(x - size * 1.08, y - size * 0.28, x - size * 0.60, y - size * 1.08, x, y - size * 0.42);
+    c.bezierCurveTo(x + size * 0.60, y - size * 1.08, x + size * 1.08, y - size * 0.28, x, y + size * 0.42);
+    c.closePath();
+  }
+
+  // 従来の2倍サイズ（size 7→14.5 / レア 8.5→17.5）＋濃いピンク塗り＆薄いピンクグレー空枠で遠くからでも一目瞭然
+  function drawHeartMeter(cx, cy, currentHearts, maxHearts, isRare, fidgetLv) {
+    const size = isRare ? 17.5 : 14.5;
+    const spacing = isRare ? 37 : 30;
+    const totalW = (maxHearts - 1) * spacing + size * 2.4;
+    const startX = cx - ((maxHearts - 1) * spacing) * 0.5;
+
+    // 背景にやわらかい半透明ピルプレートを敷いて森の背景に埋もれさせない
+    ctx.save();
+    ctx.fillStyle = isRare ? 'rgba(25, 24, 46, 0.52)' : 'rgba(255, 255, 255, 0.52)';
+    roundRectPath(ctx, cx - totalW * 0.5 - 4, cy - size * 1.05, totalW + 8, size * 1.85, 16);
+    ctx.fill();
+
+    for (let i = 0; i < maxHearts; i++) {
+      const fidgetPulse = fidgetLv >= 0.95 ? Math.sin(elapsedTotal * 15 + i * 1.4) * 2.4 : 0;
+      const hx = startX + i * spacing;
+      const hy = cy + fidgetPulse;
+      const fillAmount = clamp(currentHearts - i, 0, 1);
+
+      ctx.save();
+
+      // 1. 空の分：薄いパステル色（薄い桜ピンクベージュ）でしっかり塗りつぶす
+      drawSingleHeartPath(ctx, hx, hy, size);
+      ctx.fillStyle = isRare ? '#e2d9f3' : '#f7dce5';
+      ctx.fill();
+
+      // 2. 溜まった分：鮮やかな濃いピンク（#ff1668）でくっきり塗り分ける
+      if (fillAmount > 0.01) {
+        ctx.save();
+        drawSingleHeartPath(ctx, hx, hy, size);
+        ctx.clip();
+
+        const topY = hy - size * 1.1;
+        const botY = hy + size * 0.55;
+        const fullH = botY - topY;
+        const fy = botY - fullH * fillAmount;
+
+        ctx.fillStyle = '#ff1668';
+        ctx.fillRect(hx - size * 1.2, fy, size * 2.4, fullH * fillAmount + 2);
+
+        // 濃いピンクの上にぷっくり可愛いツヤハイライトを入れる
+        if (fillAmount > 0.65) {
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.45)';
+          ctx.beginPath();
+          ctx.ellipse(hx - size * 0.36, hy - size * 0.42, size * 0.22, size * 0.13, -0.4, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+
+      // 3. 輪郭線も溜まった分と空の分でコントラストをつける
+      drawSingleHeartPath(ctx, hx, hy, size);
+      if (fillAmount >= 0.98) {
+        ctx.strokeStyle = isRare ? '#ffd166' : '#a8003c';
+        ctx.lineWidth = 2.4;
+      } else {
+        ctx.strokeStyle = isRare ? 'rgba(255, 209, 102, 0.55)' : 'rgba(180, 130, 150, 0.65)';
+        ctx.lineWidth = 1.8;
+      }
+      ctx.stroke();
+
+      ctx.restore();
+    }
+    ctx.restore();
+  }
+
+  function drawMiniAnimalHead(species, isRare, smug) {
+    const col = getAnimalColors(species, isRare);
+    ctx.fillStyle = col.body;
+    if (species === 'rabbit') {
+      ctx.beginPath();
+      ctx.ellipse(-6, -15, 4.2, 10.5, -0.1, 0, Math.PI * 2);
+      ctx.ellipse(6, -15, 4.2, 10.5, 0.1, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (species === 'fox') {
+      ctx.beginPath();
+      ctx.moveTo(-12, -4); ctx.lineTo(-8, -17); ctx.lineTo(-2, -8);
+      ctx.moveTo(12, -4); ctx.lineTo(8, -17); ctx.lineTo(2, -8);
+      ctx.fill();
+    } else if (species === 'deer') {
+      ctx.strokeStyle = isRare ? '#ffd166' : '#8c5a32';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.moveTo(-5, -9); ctx.lineTo(-8, -18);
+      ctx.moveTo(5, -9); ctx.lineTo(8, -18);
+      ctx.stroke();
+    } else {
+      ctx.beginPath();
+      ctx.arc(-9, -9, 5.8, 0, Math.PI * 2);
+      ctx.arc(9, -9, 5.8, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.fillStyle = col.body;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 14.5, 12.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = col.cheek;
+    ctx.globalAlpha = 0.55;
+    ctx.beginPath();
+    ctx.arc(-8, 3, 3, 0, Math.PI * 2);
+    ctx.arc(8, 3, 3, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+
+    ctx.strokeStyle = col.eye;
+    ctx.lineWidth = 2.2;
+    if (smug) {
+      ctx.beginPath();
+      ctx.arc(-5, -1, 3.2, Math.PI * 1.1, Math.PI * 1.9);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(5, -1, 3.2, Math.PI * 1.1, Math.PI * 1.9);
+      ctx.stroke();
+    }
+  }
+
+  function drawSnackTray() {
+    ctx.save();
+    ctx.fillStyle = 'rgba(15, 35, 18, 0.28)';
+    roundRectPath(ctx, 48, 612, 318, 78, 38);
+    ctx.fill();
+
+    ctx.fillStyle = '#8d5b3c';
+    roundRectPath(ctx, 48, 604, 318, 76, 36);
+    ctx.fill();
+
+    ctx.fillStyle = '#e6c79c';
+    roundRectPath(ctx, 56, 611, 302, 62, 30);
+    ctx.fill();
+
+    snackSlots.forEach(slot => {
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.68)';
+      ctx.beginPath();
+      ctx.arc(slot.homeX, slot.homeY, 31, 0, Math.PI * 2);
+      ctx.fill();
+
+      if (slot.popScale > 0.05) {
+        ctx.save();
+        ctx.translate(slot.homeX, slot.homeY);
+        drawSnackShape(slot.type, slot.popScale);
+        ctx.restore();
+      }
+    });
+    ctx.restore();
+  }
+
+  // =========================================================
+  // 下のコレクション帯（空の間は高さ半分以下＝36pxの細い帯、溜まると大きな絵がぎっしり並ぶ）
+  // =========================================================
+  function drawCollectionBand() {
+    const bandH = currentBandHeight;
+    const bandY = H - bandH;
+    const isEmpty = escapedCollection.length === 0;
+
+    ctx.save();
+    // 木枠ベース
+    ctx.fillStyle = '#5c3d28';
+    ctx.fillRect(0, bandY, W, bandH);
+
+    ctx.fillStyle = '#85583a';
+    ctx.fillRect(0, bandY, W, 4);
+
+    // 内側の明るいクリーム帯（余白を極力削って細くスッキリさせる）
+    const padY = isEmpty ? 5 : 6;
+    ctx.fillStyle = '#f5e4c8';
+    roundRectPath(ctx, 10, bandY + padY, W - 20, Math.max(16, bandH - padY * 2), 12);
+    ctx.fill();
+
+    if (isEmpty) {
+      // 空の間は高さ36pxのとても細い帯の中に、小さな足跡と宝石シルエットだけを控えめに表示
+      ctx.save();
+      ctx.translate(36, bandY + bandH * 0.5);
+      ctx.scale(0.55, 0.55);
+      drawTreasureShape('crystal_pink', false, elapsedTotal * 2);
+      ctx.restore();
+
+      ctx.fillStyle = 'rgba(140, 100, 68, 0.38)';
+      for (let i = 0; i < 6; i++) {
+        const px = 82 + i * 44;
+        const py = bandY + bandH * 0.5 + (i % 2 === 0 ? -3 : 3);
+        ctx.beginPath();
+        ctx.arc(px, py, 4.2, 0, Math.PI * 2);
+        ctx.arc(px - 4, py - 5, 2, 0, Math.PI * 2);
+        ctx.arc(px, py - 6, 2, 0, Math.PI * 2);
+        ctx.arc(px + 4, py - 5, 2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+      return;
+    }
+
+    // 1匹以上逃げた後：細い枠いっぱいに大きな動物＆大きな宝物の絵がドーンと溜まって見える！
+    ctx.save();
+    ctx.translate(40, bandY + bandH * 0.5 + 3);
+    ctx.scale(0.88, 0.88);
+    drawTreasureShape('crystal_pink', false, elapsedTotal * 2);
+    ctx.restore();
+
+    ctx.save();
+    roundRectPath(ctx, 68, bandY + 4, W - 82, bandH - 8, 12);
+    ctx.clip();
+
+    const spacing = getCollectionSpacing();
+    escapedCollection.forEach((item, idx) => {
+      const cx = 112 + idx * spacing - collectionScrollX;
+      if (cx < 30 || cx > W + 50) return;
+      const bounceY = Math.sin(item.bounce * Math.PI) * 14;
+      const cy = bandY + bandH * 0.5 - bounceY;
+
+      ctx.save();
+      ctx.translate(cx, cy);
+
+      // 帯の上下ギリギリまで大きく使った存在感抜群のカード（76x78）
+      ctx.fillStyle = item.isRare ? '#23263a' : '#fffaf0';
+      ctx.strokeStyle = item.isRare ? '#ffd166' : '#c9935b';
+      ctx.lineWidth = 2.8;
+      roundRectPath(ctx, -38, -38, 76, 76, 14);
+      ctx.fill();
+      ctx.stroke();
+
+      // 大きくはっきり描いた得意げな動物の顔（従来の1.45倍！）
+      ctx.save();
+      ctx.translate(-9, 1);
+      ctx.scale(1.42, 1.42);
+      drawMiniAnimalHead(item.species, item.isRare, true);
+      ctx.restore();
+
+      // 大きくはっきり描いた奪った宝物（従来の1.65倍！）
+      ctx.save();
+      ctx.translate(18, 19);
+      const tScale = item.isBig ? 1.12 : 0.98;
+      ctx.scale(tScale, tScale);
+      drawTreasureShape(item.treasureType, item.isBig, elapsedTotal * 3 + idx);
+      ctx.restore();
+
+      ctx.restore();
+    });
+
+    ctx.restore();
+    ctx.restore();
+  }
+
+  // =========================================================
+  // 左上の大型時間アイコン＋絵だけで「朝・昼・夕方の宝物山・夜の黒いレア動物（ハート3＋大宝物）」を伝える絵窓
+  // =========================================================
+  function drawTopIcons() {
+    const prog = getPhaseProgress();
+    const pop = phaseBannerTimer > 0 ? 1 + Math.sin(Math.min(1, phaseBannerTimer) * Math.PI) * 0.06 : 1;
+
+    ctx.save();
+    ctx.translate(18, 16);
+    ctx.scale(pop, pop);
+
+    // 1. 朝→昼→夕方→夜の4分割カラーダイヤル＋進行リング＋各時間帯の予告イラスト窓
+    // 横幅236px × 高さ104px のわかりやすい絵本ボード（文字ゼロ）
+    ctx.fillStyle = currentPhase === 3 ? 'rgba(26, 32, 68, 0.88)' : 'rgba(255, 252, 242, 0.88)';
+    ctx.strokeStyle = currentPhase === 3 ? '#ffd166' : 'rgba(110, 78, 48, 0.55)';
+    ctx.lineWidth = 3;
+    roundRectPath(ctx, 0, 0, 244, 104, 26);
+    ctx.fill();
+    ctx.stroke();
+
+    // 左側：大型の時間帯丸アイコン（半径40px＝従来の約1.6倍の面積！）
+    const dialCX = 54;
+    const dialCY = 52;
+    const dialR = 40;
+
+    // 4段階（朝・昼・夕方・夜）の色分け円弧ゲージ
+    const segColors = ['#ff9f1c', '#38bdf8', '#f97316', '#4338ca'];
+    for (let s = 0; s < 4; s++) {
+      const a0 = -Math.PI * 0.5 + s * Math.PI * 0.5;
+      const a1 = a0 + Math.PI * 0.5;
+      ctx.strokeStyle = segColors[s];
+      ctx.globalAlpha = s === currentPhase ? 0.95 : 0.28;
+      ctx.lineWidth = 8;
+      ctx.beginPath();
+      ctx.arc(dialCX, dialCY, dialR, a0 + 0.04, a1 - 0.04);
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+
+    // 現在時刻を指す小さな光る針玉
+    const needleAng = -Math.PI * 0.5 + prog.cyc * Math.PI * 2;
+    ctx.fillStyle = '#ffffff';
+    ctx.strokeStyle = '#333333';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(dialCX + Math.cos(needleAng) * dialR, dialCY + Math.sin(needleAng) * dialR, 5.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // 丸窓の中身（朝・昼・夕方・夜の大きなシンボル絵）
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(dialCX, dialCY, dialR - 6, 0, Math.PI * 2);
+    ctx.clip();
+
+    if (currentPhase === 0) {
+      ctx.fillStyle = '#ffe5cc';
+      ctx.fillRect(dialCX - 40, dialCY - 40, 80, 80);
+      ctx.fillStyle = '#ff9f1c';
+      ctx.beginPath();
+      ctx.arc(dialCX, dialCY + 10, 18, Math.PI, 0);
+      ctx.fill();
+      ctx.fillStyle = '#74c69d';
+      ctx.fillRect(dialCX - 40, dialCY + 10, 80, 30);
+    } else if (currentPhase === 1) {
+      ctx.fillStyle = '#bae6fd';
+      ctx.fillRect(dialCX - 40, dialCY - 40, 80, 80);
+      ctx.fillStyle = '#ffb703';
+      ctx.beginPath();
+      ctx.arc(dialCX, dialCY, 15, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#fb8500';
+      ctx.lineWidth = 3;
+      for (let i = 0; i < 8; i++) {
+        const a = (Math.PI * i) / 4 + elapsedTotal * 1.2;
+        ctx.beginPath();
+        ctx.moveTo(dialCX + Math.cos(a) * 19, dialCY + Math.sin(a) * 19);
+        ctx.lineTo(dialCX + Math.cos(a) * 26, dialCY + Math.sin(a) * 26);
+        ctx.stroke();
+      }
+    } else if (currentPhase === 2) {
+      const eg = ctx.createLinearGradient(0, dialCY - 35, 0, dialCY + 35);
+      eg.addColorStop(0, '#7e22ce');
+      eg.addColorStop(1, '#fb923c');
+      ctx.fillStyle = eg;
+      ctx.fillRect(dialCX - 40, dialCY - 40, 80, 80);
+      ctx.fillStyle = '#fde047';
+      ctx.beginPath();
+      ctx.arc(dialCX, dialCY + 4, 15, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#9a3412';
+      ctx.beginPath();
+      ctx.ellipse(dialCX, dialCY + 28, 32, 18, 0, Math.PI, 0);
+      ctx.fill();
+    } else {
+      ctx.fillStyle = '#1e1b4b';
+      ctx.fillRect(dialCX - 40, dialCY - 40, 80, 80);
+      ctx.fillStyle = '#fde047';
+      ctx.beginPath();
+      ctx.arc(dialCX - 3, dialCY, 16, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#1e1b4b';
+      ctx.beginPath();
+      ctx.arc(dialCX + 5, dialCY - 5, 13, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+
+    // 右側（x:106〜234）：現在の時間帯に起きることを「絵だけ」で大きく伝えるイラスト窓！
+    ctx.save();
+    ctx.translate(168, 52);
+
+    if (currentPhase === 0) {
+      // 【朝の絵】：のんびり動物＋広場にキラキラ宝物がいっぱい！
+      ctx.save();
+      ctx.translate(-26, 8);
+      ctx.scale(1.15, 1.15);
+      drawMiniAnimalHead('rabbit', false, false);
+      ctx.restore();
+
+      ctx.save();
+      ctx.translate(12, 16);
+      ctx.scale(0.85, 0.85);
+      drawTreasureShape('crystal_blue', false, elapsedTotal * 3);
+      ctx.restore();
+      ctx.save();
+      ctx.translate(34, 18);
+      ctx.scale(0.82, 0.82);
+      drawTreasureShape('gold_apple', false, elapsedTotal * 3 + 1);
+      ctx.restore();
+      ctx.save();
+      ctx.translate(23, -2);
+      ctx.scale(0.80, 0.80);
+      drawTreasureShape('star_gem', false, elapsedTotal * 3 + 2);
+      ctx.restore();
+    } else if (currentPhase === 1) {
+      // 【昼の絵】：お菓子→濃いピンクのハートがグングン速く増える絵！
+      ctx.save();
+      ctx.translate(-32, 4);
+      drawSnackShape('donut', 0.92);
+      ctx.restore();
+
+      // 勢いのある上向き矢印＋濃いピンクの大ハート2つ
+      ctx.fillStyle = '#ff1668';
+      drawSingleHeartPath(ctx, 10, 6, 15);
+      ctx.fill();
+      drawSingleHeartPath(ctx, 36, -6, 17);
+      ctx.fill();
+
+      ctx.strokeStyle = '#fb8500';
+      ctx.lineWidth = 3.5;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(-6, 12); ctx.lineTo(4, -12);
+      ctx.moveTo(-2, -7); ctx.lineTo(4, -12); ctx.lineTo(8, -5);
+      ctx.stroke();
+    } else if (currentPhase === 2) {
+      // 【夕方の絵】：夕焼けの遠くの丘の上で、逃げた動物が宝物を山積みにしている絵！
+      ctx.fillStyle = '#d97706';
+      ctx.beginPath();
+      ctx.ellipse(4, 34, 56, 26, 0, Math.PI, 0);
+      ctx.fill();
+
+      // 丘の上の宝物の山
+      ctx.save();
+      ctx.translate(-8, 12);
+      ctx.scale(0.72, 0.72);
+      drawTreasureShape('gold_apple', false, elapsedTotal * 3);
+      ctx.restore();
+      ctx.save();
+      ctx.translate(8, 12);
+      ctx.scale(0.72, 0.72);
+      drawTreasureShape('crystal_pink', false, elapsedTotal * 3 + 1);
+      ctx.restore();
+      ctx.save();
+      ctx.translate(0, -1);
+      ctx.scale(0.76, 0.76);
+      drawTreasureShape('star_gem', false, elapsedTotal * 3 + 2);
+      ctx.restore();
+
+      // 横で得意げに跳ねる動物
+      const hop = Math.abs(Math.sin(elapsedTotal * 6)) * 5;
+      ctx.save();
+      ctx.translate(34, 8 - hop);
+      ctx.scale(-0.95, 0.95);
+      drawMiniAnimalHead('fox', false, true);
+      ctx.restore();
+    } else {
+      // 【夜の絵】：レアな黒い動物（金色の目）＋ハート3つ＋大きな王冠宝物を持っていく絵！
+      ctx.save();
+      ctx.translate(-32, 10);
+      ctx.scale(1.22, 1.22);
+      drawMiniAnimalHead('fox', true, true);
+      ctx.restore();
+
+      // 上に並んだ3つの濃いピンクハート（3つで満タン！）
+      for (let h = 0; h < 3; h++) {
+        ctx.save();
+        drawSingleHeartPath(ctx, -4 + h * 19, -18, 8.5);
+        ctx.fillStyle = '#ff1668';
+        ctx.fill();
+        ctx.strokeStyle = '#ffd166';
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // 下に輝く特大の王冠宝物
+      ctx.save();
+      ctx.translate(18, 22);
+      ctx.scale(1.05, 1.05);
+      drawTreasureShape('giant_crown', true, elapsedTotal * 4);
+      ctx.restore();
+    }
+
+    ctx.restore();
+    ctx.restore();
+
+    // 右上：サウンドON/OFFアイコンボタン
+    ctx.save();
+    ctx.translate(W - 48, 48);
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.82)';
+    ctx.strokeStyle = 'rgba(90, 65, 45, 0.45)';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.arc(0, 0, 26, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = soundEnabled ? '#4d7c5b' : '#9e9e9e';
+    ctx.beginPath();
+    ctx.moveTo(-11, -5);
+    ctx.lineTo(-4, -5);
+    ctx.lineTo(3, -11);
+    ctx.lineTo(3, 11);
+    ctx.lineTo(-4, 5);
+    ctx.lineTo(-11, 5);
+    ctx.closePath();
+    ctx.fill();
+
+    if (soundEnabled) {
+      ctx.strokeStyle = '#4d7c5b';
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      ctx.arc(4, 0, 6, -0.7, 0.7);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(4, 0, 11, -0.7, 0.7);
+      ctx.stroke();
+    } else {
+      ctx.strokeStyle = '#e63946';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(-12, -12);
+      ctx.lineTo(12, 12);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function drawParticlesAndLighting() {
+    shockwaves.forEach(sw => {
+      const alpha = 1 - sw.life / sw.maxLife;
+      ctx.strokeStyle = `rgba(255, 225, 110, ${alpha * 0.8})`;
+      ctx.lineWidth = 5 * alpha;
+      ctx.beginPath();
+      ctx.ellipse(sw.x, sw.y, sw.r, sw.r * 0.55, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    });
+
+    particles.forEach(pt => {
+      const u = pt.life / pt.maxLife;
+      const alpha = 1 - u;
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.translate(pt.x, pt.y);
+
+      if (pt.kind === 'sparkle') {
+        ctx.fillStyle = pt.color;
+        ctx.beginPath();
+        ctx.arc(0, 0, pt.size * (1 - u * 0.5), 0, Math.PI * 2);
+        ctx.fill();
+      } else if (pt.kind === 'dust') {
+        ctx.fillStyle = pt.color;
+        ctx.beginPath();
+        ctx.arc(0, 0, pt.size * (0.7 + u * 0.85), 0, Math.PI * 2);
+        ctx.fill();
+      } else if (pt.kind === 'speedline') {
+        ctx.strokeStyle = 'rgba(255, 250, 210, 0.85)';
+        ctx.lineWidth = 3.2;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.lineTo(pt.vx > 0 ? pt.len : -pt.len, 0);
+        ctx.stroke();
+      } else if (pt.kind === 'sweat') {
+        // 満タン寸前のそわそわ汗しぶき
+        ctx.fillStyle = '#4cc9f0';
+        ctx.beginPath();
+        ctx.arc(0, 0, pt.size * (1 - u * 0.3), 0, Math.PI * 2);
+        ctx.fill();
+      } else if (pt.kind === 'heart_up') {
+        ctx.fillStyle = '#ff1668';
+        drawSingleHeartPath(ctx, 0, 0, pt.size * (0.85 + u * 0.35));
+        ctx.fill();
+      } else if (pt.kind === 'heart_break') {
+        ctx.fillStyle = '#ff7597';
+        ctx.rotate(u * 1.4);
+        drawSingleHeartPath(ctx, 0, 0, pt.size * 0.85);
+        ctx.fill();
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 2.4;
+        ctx.beginPath();
+        ctx.moveTo(-2, -11); ctx.lineTo(3, -3); ctx.lineTo(-2, 5);
+        ctx.stroke();
+      } else if (pt.kind === 'note') {
+        ctx.fillStyle = '#ffb703';
+        ctx.strokeStyle = '#fb8500';
+        ctx.lineWidth = 2.8;
+        ctx.beginPath();
+        ctx.arc(-4, 4, 5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.moveTo(0, 4);
+        ctx.lineTo(0, -11);
+        ctx.lineTo(9, -8);
+        ctx.stroke();
+      }
+      ctx.restore();
+    });
+
+    const prog = getPhaseProgress();
+    const isNightish = prog.idx === 3 || (prog.idx === 2 && prog.blend > 0.4);
+    fireflies.forEach(f => {
+      const glowAlpha = (0.4 + 0.6 * Math.sin(f.phase)) * (isNightish ? 0.90 : 0.28);
+      const rg = ctx.createRadialGradient(f.x, f.y, 1, f.x, f.y, isNightish ? 16 : 9);
+      rg.addColorStop(0, isNightish ? `rgba(215, 255, 130, ${glowAlpha})` : `rgba(255, 250, 200, ${glowAlpha})`);
+      rg.addColorStop(1, 'rgba(255, 255, 180, 0)');
+      ctx.fillStyle = rg;
+      ctx.beginPath();
+      ctx.arc(f.x, f.y, isNightish ? 16 : 9, 0, Math.PI * 2);
+      ctx.fill();
+    });
+
+    // 時間帯の環境光ベール（朝・昼・夕方・夜の光の違いをはっきり演出、ただし頭上ハートや逃走動物がくっきり見えるよう広場全体に自然に重ねる）
+    const p1 = SKY_PALETTES[prog.idx];
+    const p2 = SKY_PALETTES[prog.nextIdx];
+    const ambA = lerp(p1.ambientAlpha, p2.ambientAlpha, prog.blend);
+    if (ambA > 0.01) {
+      ctx.fillStyle = `rgba(${p1.ambientColor}, ${ambA * 0.55})`;
+      ctx.fillRect(0, 0, W, getBandTopY());
+    }
+  }
+
+  function render() {
+    ctx.save();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    ctx.fillStyle = currentPhase === 3 ? '#0e1528' : '#26472c';
+    ctx.fillRect(0, 0, canvas.width / dpr, canvas.height / dpr);
+
+    ctx.translate(offsetX, offsetY);
+    ctx.scale(scale, scale);
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, 0, W, H);
+    ctx.clip();
+
+    // 1. 空・太陽/月・遠くの裏切り者たちの丘・広場地面
+    drawSkyAndDistantHill();
+
+    // 2. Yソート描画（逃走中・見せ場ポーズ中の動物は一番手前に大きく描いて他の木や動物に隠れないようにする！）
+    const renderables = [];
+    const fleeingHeroes = [];
+    trees.forEach(tr => renderables.push({ y: tr.y, draw: () => drawTree(tr) }));
+    decors.forEach(d => renderables.push({ y: d.y, draw: () => drawDecor(d) }));
+    treasures.forEach(t => renderables.push({ y: t.y, draw: () => drawTreasure(t) }));
+    animals.forEach(a => {
+      if (a.state === 'flee_pose' || a.state === 'fleeing') {
+        fleeingHeroes.push(a);
+      } else {
+        renderables.push({ y: a.y, draw: () => drawAnimal(a) });
+      }
+    });
+
+    renderables.sort((a, b) => a.y - b.y);
+    renderables.forEach(r => r.draw());
+
+    // 3. 環境光とパーティクル
+    drawParticlesAndLighting();
+
+    // 4. 宝物をくわえて画面端まで大きく駆け抜ける逃走動物を最前面でくっきり見せる！
+    fleeingHeroes.forEach(a => drawAnimal(a));
+
+    // 5. お菓子トレイ・飛んでいるお菓子・ドラッグ中のお菓子
+    drawSnackTray();
+
+    flyingSnacks.forEach(fs => {
+      ctx.save();
+      ctx.translate(fs.x, fs.y);
+      ctx.rotate(fs.t * 4);
+      drawSnackShape(fs.type, 1.10);
+      ctx.restore();
+    });
+
+    if (draggedSnack) {
+      ctx.save();
+      ctx.translate(draggedSnack.x, draggedSnack.y);
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.20)';
+      ctx.beginPath();
+      ctx.ellipse(0, 24, 22, 8.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+      drawSnackShape(draggedSnack.type, 1.30);
+      ctx.restore();
+    }
+
+    // 6. 画面下のスリム伸縮コレクション帯＆左上の大型時間絵本アイコン
+    drawCollectionBand();
+    drawTopIcons();
+
+    ctx.restore();
+    ctx.restore();
+  }
+
+  function loop(now) {
+    const dt = Math.min(0.05, Math.max(0.001, (now - lastTimestamp) / 1000));
+    lastTimestamp = now;
+    update(dt);
+    render();
+    requestAnimationFrame(loop);
+  }
+
+  initWorld();
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
