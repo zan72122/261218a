@@ -1,0 +1,2767 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>終わらない番号待ち</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #2b2623;
+    touch-action: none;
+    font-family: "Hiragino Maru Gothic ProN", "Rounded Mplus 1c", "Yu Gothic", sans-serif;
+  }
+  canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    touch-action: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="gameCanvas"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  // =========================================================================
+  // 仮想画面サイズ (iPad横画面 3:2 / 4:3 両対応セーフエリア設計)
+  // =========================================================================
+  const STAGE_W = 1200;
+  const STAGE_H = 800;
+
+  const canvas = document.getElementById('gameCanvas');
+  const ctx = canvas.getContext('2d');
+
+  let viewScale = 1;
+  let viewOffsetX = 0;
+  let viewOffsetY = 0;
+
+  function resizeCanvas() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const ww = window.innerWidth;
+    const wh = window.innerHeight;
+    canvas.width = Math.floor(ww * dpr);
+    canvas.height = Math.floor(wh * dpr);
+    viewScale = Math.min(ww / STAGE_W, wh / STAGE_H);
+    viewOffsetX = (ww - STAGE_W * viewScale) * 0.5;
+    viewOffsetY = (wh - STAGE_H * viewScale) * 0.5;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  window.addEventListener('resize', resizeCanvas);
+  resizeCanvas();
+
+  function toStage(clientX, clientY) {
+    return {
+      x: (clientX - viewOffsetX) / viewScale,
+      y: (clientY - viewOffsetY) / viewScale
+    };
+  }
+
+  // =========================================================================
+  // WebAudio 手続き合成サウンドエンジン（外部ファイル一切なし・優しい楽器音）
+  // =========================================================================
+  let audioCtx = null;
+  let soundEnabled = true;
+
+  function ensureAudio() {
+    if (!audioCtx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (AC) audioCtx = new AC();
+    }
+    if (audioCtx && audioCtx.state === 'suspended') {
+      audioCtx.resume().catch(() => {});
+    }
+  }
+
+  function playTone(freq, type, startOffset, duration, peakGain, endFreq = null) {
+    if (!soundEnabled || !audioCtx) return;
+    const now = audioCtx.currentTime + startOffset;
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, now);
+    if (endFreq !== null) {
+      osc.frequency.exponentialRampToValueAtTime(Math.max(20, endFreq), now + duration);
+    }
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.linearRampToValueAtTime(peakGain, now + Math.min(0.025, duration * 0.25));
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+    osc.connect(gain);
+    gain.connect(audioCtx.destination);
+    osc.start(now);
+    osc.stop(now + duration + 0.02);
+  }
+
+  function playNoiseBurst(startOffset, duration, peakGain, filterFreq = 1200) {
+    if (!soundEnabled || !audioCtx) return;
+    const now = audioCtx.currentTime + startOffset;
+    const sampleCount = Math.max(1, Math.floor(audioCtx.sampleRate * duration));
+    const buffer = audioCtx.createBuffer(1, sampleCount, audioCtx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < sampleCount; i++) {
+      data[i] = (Math.random() * 2 - 1) * (1 - i / sampleCount);
+    }
+    const src = audioCtx.createBufferSource();
+    src.buffer = buffer;
+    const filter = audioCtx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(filterFreq, now);
+    filter.Q.setValueAtTime(1.4, now);
+    const gain = audioCtx.createGain();
+    gain.gain.setValueAtTime(peakGain, now);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+    src.connect(filter);
+    filter.connect(gain);
+    gain.connect(audioCtx.destination);
+    src.start(now);
+  }
+
+  const SFX = {
+    // 番号呼び出し「ピンポーン♪」
+    chime() {
+      playTone(659.25, 'sine', 0.0, 0.42, 0.13);
+      playTone(1318.5, 'triangle', 0.0, 0.24, 0.04);
+      playTone(523.25, 'sine', 0.25, 0.60, 0.13);
+      playTone(1046.5, 'triangle', 0.25, 0.34, 0.04);
+    },
+    // ニアミス呼び出し時の「えっ！？」音
+    nearMiss() {
+      playTone(587.33, 'triangle', 0.0, 0.12, 0.12, 880);
+      playTone(880.0, 'triangle', 0.11, 0.18, 0.12, 620);
+    },
+    // 足音「トコッ」
+    step() {
+      playTone(210 + Math.random() * 50, 'sine', 0, 0.06, 0.042, 110);
+    },
+    // ハンコ「ポン！」
+    stamp() {
+      playTone(340, 'sine', 0, 0.09, 0.09, 130);
+      playTone(680, 'triangle', 0.04, 0.08, 0.05);
+    },
+    // 紙・番号札をめくる「ペラッ」
+    flip() {
+      playNoiseBurst(0, 0.11, 0.11, 1700);
+      playTone(420, 'sine', 0.02, 0.12, 0.07, 740);
+    },
+    // 自分の番号札が光って書き換わる「キラリーン…ピコン！」
+    ticketGlow() {
+      playTone(587.33, 'sine', 0.0, 0.16, 0.09);
+      playTone(739.99, 'sine', 0.08, 0.16, 0.09);
+      playTone(880.00, 'triangle', 0.16, 0.28, 0.11, 1174.66);
+      playNoiseBurst(0.14, 0.09, 0.06, 2100);
+    },
+    // 動物タップ反応（やさしいマリンバ・木琴風）
+    animalTap(pitchIdx = 0) {
+      const scale = [523.25, 587.33, 659.25, 783.99, 880.0, 1046.5];
+      const f = scale[pitchIdx % scale.length];
+      playTone(f, 'sine', 0, 0.18, 0.11, f * 1.12);
+      playTone(f * 1.5, 'triangle', 0.05, 0.16, 0.05);
+    },
+    // あくび音
+    yawn() {
+      playTone(460, 'sine', 0, 0.32, 0.06, 260);
+    },
+    // 時計カチッ
+    tick() {
+      playTone(780, 'triangle', 0, 0.035, 0.045, 420);
+    },
+    // 段階が進んだ時のやさしいチャイム
+    stageUp() {
+      playTone(440, 'sine', 0.0, 0.16, 0.09);
+      playTone(554.37, 'sine', 0.12, 0.16, 0.09);
+      playTone(659.25, 'triangle', 0.24, 0.3, 0.1);
+    },
+    // 途方もない待ち人数ポップアップ
+    queueAlert() {
+      playTone(440, 'triangle', 0.0, 0.12, 0.08);
+      playTone(554.37, 'triangle', 0.09, 0.12, 0.08);
+      playTone(659.25, 'triangle', 0.18, 0.24, 0.09);
+    },
+    // ウォーターサーバー「ポコポコ」
+    bubble() {
+      playTone(380, 'sine', 0.0, 0.09, 0.08, 660);
+      playTone(450, 'sine', 0.09, 0.1, 0.08, 790);
+    },
+    // 閉庁＆全員ずっこけ音「ファ〜オ〜ン… ドテッ！」
+    zukkokke() {
+      playNoiseBurst(0.0, 0.32, 0.08, 520);
+      playTone(493.88, 'sawtooth', 0.18, 0.25, 0.07, 440);
+      playTone(440.00, 'sawtooth', 0.43, 0.25, 0.07, 370);
+      playTone(369.99, 'sawtooth', 0.68, 0.65, 0.09, 130);
+      playTone(150, 'sine', 0.85, 0.25, 0.16, 55);
+      playNoiseBurst(0.85, 0.18, 0.12, 340);
+    },
+    // 翌日の朝「コケコッコー風チャイム」
+    morning() {
+      playTone(523.25, 'triangle', 0.0, 0.14, 0.1);
+      playTone(659.25, 'triangle', 0.12, 0.14, 0.1);
+      playTone(783.99, 'triangle', 0.24, 0.16, 0.1);
+      playTone(1046.5, 'sine', 0.38, 0.45, 0.12);
+    }
+  };
+
+  // =========================================================================
+  // 動物14種類の定義（12種類以上必須を満たす14種）
+  // =========================================================================
+  const SPECIES = [
+    { id: 'rabbit',   body: '#fff7f0', sub: '#ffd1dc', line: '#7a5c58' }, // 1. うさぎ
+    { id: 'bear',     body: '#b57b52', sub: '#f2d8bd', line: '#4d301c' }, // 2. くま
+    { id: 'cat',      body: '#f7b267', sub: '#fff3e2', line: '#6e4219' }, // 3. ねこ
+    { id: 'dog',      body: '#e3a857', sub: '#fff6e5', line: '#593b16' }, // 4. いぬ
+    { id: 'elephant', body: '#9fb4c7', sub: '#cfe0ee', line: '#435566' }, // 5. ぞう
+    { id: 'giraffe',  body: '#fbd864', sub: '#c47d38', line: '#664319' }, // 6. きりん
+    { id: 'penguin',  body: '#4f6d8a', sub: '#ffffff', line: '#263747' }, // 7. ぺんぎん
+    { id: 'panda',    body: '#ffffff', sub: '#363940', line: '#25272c' }, // 8. ぱんだ
+    { id: 'tiger',    body: '#f7a538', sub: '#4a3219', line: '#4a3219' }, // 9. とら
+    { id: 'deer',     body: '#c48355', sub: '#fff1de', line: '#59361d' }, // 10. しか
+    { id: 'owl',      body: '#9c7a63', sub: '#f5eadf', line: '#453327' }, // 11. ふくろう
+    { id: 'hippo',    body: '#b892b5', sub: '#ebbcd9', line: '#573d55' }, // 12. かば
+    { id: 'frog',     body: '#7ec868', sub: '#dff7c7', line: '#325c26' }, // 13. かえる
+    { id: 'koala',    body: '#9aa3b0', sub: '#eaedf2', line: '#3e444f' }  // 14. こあら
+  ];
+
+  const SHIRT_COLORS = [
+    '#ff8a80', '#80d8ff', '#a7ffeb', '#ffd180', '#ea80fc',
+    '#ccff90', '#8c9eff', '#ff9e80', '#fff59d', '#b388ff'
+  ];
+
+  // =========================================================================
+  // 待合室の椅子27脚（24脚以上必須を満たす 3列 × 9脚 = 27脚）
+  // =========================================================================
+  const CHAIRS = [];
+  for (let row = 0; row < 3; row++) {
+    const baseY = 472 + row * 98;
+    const offsetX = row === 1 ? 16 : (row === 2 ? -6 : 0);
+    for (let col = 0; col < 9; col++) {
+      CHAIRS.push({
+        index: row * 9 + col,
+        row,
+        col,
+        x: 112 + col * 102 + offsetX,
+        y: baseY,
+        occupiedBy: null
+      });
+    }
+  }
+
+  // 窓口3つ（必須：3つ）
+  const COUNTERS = [
+    { id: 1, x: 458, y: 336, color: '#4ea8de', number: '12', flash: 0, clerkSpecies: 0, clerkAnim: 0, stampAnim: 0, busy: false },
+    { id: 2, x: 590, y: 336, color: '#6bcb77', number: '85', flash: 0, clerkSpecies: 1, clerkAnim: 1.5, stampAnim: 0, busy: false },
+    { id: 3, x: 722, y: 336, color: '#ff9f45', number: '4',  flash: 0, clerkSpecies: 10, clerkAnim: 3.1, stampAnim: 0, busy: false }
+  ];
+
+  // 時計の位置（ドラッグ＆タップ対象）
+  const CLOCK = { x: 310, y: 156, r: 54 };
+  // 自動ドア・発券機・ウォーターサーバー位置
+  const DOOR_X = 1095;
+  const DOOR_Y = 335;
+  const DISPENSER = { x: 965, y: 335 };
+  const COOLER = { x: 185, y: 300 };
+
+  // =========================================================================
+  // 時間段階の定義（朝 → 昼 → 夕方 → 夜・閉庁）
+  // 番号が30回呼ばれるごと、または時計の進行で確実に段階が1つ進む！
+  // =========================================================================
+  const CALLS_PER_STAGE = 30;
+  const STAGE_TIMES = {
+    morningStart: 9.0,
+    noonStart: 12.0,
+    eveningStart: 15.5,
+    closedStart: 17.0
+  };
+
+  // =========================================================================
+  // ゲーム状態管理
+  // =========================================================================
+  let dayCount = 1;
+  let gameTime = STAGE_TIMES.morningStart; // 9.0 〜 17.0
+  let phase = 'morning'; // 'morning' | 'noon' | 'evening' | 'closed'
+  let stageCallsCount = 0; // 現在の段階での呼び出し回数（30回で次の段階へ！）
+  let totalCallsToday = 0;
+
+  let closedTimer = 0;
+  let shutterProgress = 0;
+  let signDropProgress = 0;
+  let zukkokkeProgress = 0;
+
+  // 自分の番号札（初期値：4億7千万番 = 470,000,000n、絶対に呼ばれない！）
+  let myTicketNumber = 470000000n;
+  // 蓄積要素(b): 上書きされた番号の履歴
+  const ticketHistory = [];
+  let ticketZoom = 0;       // 0:右下コンパクト 〜 1:画面中央拡大
+  let ticketZoomTarget = 0;
+  let ticketFlipAnim = 0;   // めくりアニメーション 0〜1
+  let ticketGlowAnim = 0;   // 【修正3】番号書き換わり時の発光演出 0〜1
+  let ticketAutoRewriteTimer = 9.5; // 待っている間に時々自動で光って番号が増えるタイマー
+  let myPawShock = 0;       // ニアミス時のびっくり震え
+
+  // 蓄積要素(a): 呼ばれて窓口へ行った動物の記録（画面上部に小さい絵でどんどん溜まる）
+  const servedRecord = [];
+  const flyingBadges = [];
+
+  // 待合室の動物リスト
+  let animals = [];
+  let nextAnimalId = 1;
+
+  // 連鎖呼び出しタイマー・ドア開閉・エフェクト
+  let callTimer = 1.4;
+  let spawnTimer = 0.5;
+  let doorOpenAmount = 0;
+  let clerkSwappedAtNoon = false;
+  let eveningEntered = false;
+
+  // 時々出る『あと999999人待ち』の途方もない表示ポップアップ（掲示板と重ならない位置に表示）
+  let absurdBanner = {
+    active: false,
+    timer: 0,
+    waitCountStr: '999,999',
+    crowdIcons: [0, 1, 2, 4, 7, 8]
+  };
+  let callsSinceBanner = 0;
+
+  // 背景・小物のアニメーション用
+  const clouds = [
+    { x: 30, y: 35, s: 0.9, v: 9 },
+    { x: 140, y: 65, s: 0.7, v: 6.5 },
+    { x: 260, y: 28, s: 1.0, v: 8 }
+  ];
+  const birds = [
+    { x: -30, y: 55, v: 26, flap: 0 },
+    { x: -65, y: 72, v: 24, flap: 1.8 }
+  ];
+  const waterBubbles = [];
+  const particles = [];
+
+  // =========================================================================
+  // ユーティリティ関数
+  // =========================================================================
+  function formatBigNumber(bigN) {
+    const s = bigN.toString();
+    return s.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  }
+
+  function randInt(min, max) {
+    return Math.floor(Math.random() * (max - min + 1)) + min;
+  }
+
+  function pickRandomSpecies() {
+    return Math.floor(Math.random() * SPECIES.length);
+  }
+
+  // 【修正2】時間帯ごとの目標動物数
+  // 開始時14匹（12匹以上）からスタートし、時間が進むほど増えて昼には24〜25匹のほぼ満席（27脚中）になる！
+  function getTargetSeatedCount() {
+    if (phase === 'morning') {
+      const progress = Math.min(1, Math.max(
+        (gameTime - STAGE_TIMES.morningStart) / (STAGE_TIMES.noonStart - STAGE_TIMES.morningStart),
+        stageCallsCount / CALLS_PER_STAGE
+      ));
+      return Math.round(14 + progress * 6); // 朝：14匹 → 20匹へ混んでいく
+    }
+    if (phase === 'noon') {
+      const progress = Math.min(1, Math.max(
+        (gameTime - STAGE_TIMES.noonStart) / (STAGE_TIMES.eveningStart - STAGE_TIMES.noonStart),
+        stageCallsCount / CALLS_PER_STAGE
+      ));
+      return Math.round(23 + progress * 2); // 昼：23〜25匹（ほぼ満席！20匹以上を確実に維持）
+    }
+    if (phase === 'evening') {
+      return 24; // 夕方：まだぎっしり待っているのに自分は呼ばれない
+    }
+    return 0;
+  }
+
+  // 【修正3】自分の番号札をさらに大きな途方もない番号で上書きし、札が光る演出を入れる
+  function overwriteMyTicket(mode = 'tap') {
+    ticketHistory.push(myTicketNumber);
+    if (ticketHistory.length > 60) {
+      ticketHistory.shift();
+    }
+
+    let addAmount;
+    if (mode === 'nextDay') {
+      // 翌日はドカンと増える
+      addAmount = (myTicketNumber / 4n) + BigInt(randInt(85000000, 260000000));
+    } else if (mode === 'auto') {
+      // 待っている間の自動書き換わり（例：470,000,000 → 512,000,000 のように分かりやすく増える）
+      addAmount = BigInt(randInt(28000000, 64000000));
+    } else {
+      // めくった時
+      addAmount = BigInt(randInt(14000000, 52000000)) + (myTicketNumber / 18n);
+    }
+
+    myTicketNumber = myTicketNumber + addAmount;
+    ticketFlipAnim = 1.0;
+    ticketGlowAnim = 1.0; // キラッと光る発光エフェクト発動！
+
+    // コンパクト位置または拡大位置にキラキラ粒を出す
+    const gx = 1094 * (1 - ticketZoom) + 600 * ticketZoom;
+    const gy = 696 * (1 - ticketZoom) + 410 * ticketZoom;
+    spawnSparkles(gx, gy, '#ffe066', 14);
+
+    if (mode === 'auto') {
+      SFX.ticketGlow();
+    } else {
+      SFX.flip();
+      SFX.ticketGlow();
+    }
+  }
+
+  // めちゃくちゃな順番の呼び出し番号を生成（自分の番号は絶対に来ない！）
+  function generateAbsurdCallNumber() {
+    const r = Math.random();
+    let numStr = '';
+    let isNearMiss = false;
+
+    if (r < 0.16) {
+      // 16%の確率で自分の番号の「1つ手前」または「1つ次」が呼ばれる不条理ニアミス！
+      const offset = Math.random() < 0.5 ? -1n : 1n;
+      const near = myTicketNumber + offset;
+      numStr = formatBigNumber(near);
+      isNearMiss = true;
+    } else if (r < 0.46) {
+      // 1桁〜2桁のやけに小さい番号
+      numStr = String(randInt(1, 99));
+    } else if (r < 0.78) {
+      // 3桁〜5桁のバラバラな番号
+      numStr = formatBigNumber(BigInt(randInt(100, 99999)));
+    } else {
+      // 6桁〜8桁のめちゃくちゃな飛び番号
+      let n = BigInt(randInt(100000, 99999999));
+      if (n === myTicketNumber) n += 7n;
+      numStr = formatBigNumber(n);
+    }
+    if (numStr === formatBigNumber(myTicketNumber)) {
+      numStr = '1';
+    }
+    return { numStr, isNearMiss };
+  }
+
+  // 『あと 999,999 人待ち』などの途方もない表示を出す
+  function triggerAbsurdQueueBanner() {
+    const choices = [
+      999999n,
+      469999999n,
+      myTicketNumber - BigInt(randInt(2, 95)),
+      8888888n + BigInt(dayCount * 1111111)
+    ];
+    const picked = choices[randInt(0, choices.length - 1)];
+    absurdBanner.waitCountStr = formatBigNumber(picked);
+    absurdBanner.crowdIcons = [];
+    for (let i = 0; i < 6; i++) {
+      absurdBanner.crowdIcons.push(randInt(0, SPECIES.length - 1));
+    }
+    absurdBanner.active = true;
+    absurdBanner.timer = 3.4;
+    SFX.queueAlert();
+  }
+
+  // =========================================================================
+  // 動物の生成・着席・呼び出し連鎖
+  // =========================================================================
+  function createAnimal(chair, startAtChair = false, forcedSpeciesIdx = null) {
+    const speciesIdx = forcedSpeciesIdx !== null ? forcedSpeciesIdx : pickRandomSpecies();
+    const shirt = SHIRT_COLORS[randInt(0, SHIRT_COLORS.length - 1)];
+    const a = {
+      id: nextAnimalId++,
+      speciesIdx,
+      shirt,
+      x: startAtChair ? chair.x : DOOR_X + 20,
+      y: startAtChair ? chair.y : DOOR_Y + 25,
+      state: startAtChair ? 'seated' : 'entering_dispenser',
+      chair,
+      targetCounter: null,
+      walkPhase: Math.random() * Math.PI * 2,
+      stepSoundTimer: 0,
+      facing: startAtChair ? 1 : -1,
+      idleMode: 'normal', // 'normal' | 'yawn' | 'sleep' | 'book'
+      idleTimer: 1.5 + Math.random() * 5.0,
+      blinkTimer: 1.0 + Math.random() * 3.5,
+      earWiggle: 0,
+      tapJump: 0,
+      emotionIcon: null,
+      emotionTimer: 0,
+      waitAtCounterTimer: 0,
+      hasBento: false,
+      zukkokkeDir: Math.random() < 0.5 ? 1 : -1
+    };
+    chair.occupiedBy = a;
+    return a;
+  }
+
+  function findFreeChair() {
+    const free = CHAIRS.filter(c => c.occupiedBy === null);
+    if (free.length === 0) return null;
+    return free[randInt(0, free.length - 1)];
+  }
+
+  function initMorningRoom(isFirstDay) {
+    animals = [];
+    for (const c of CHAIRS) c.occupiedBy = null;
+    for (let i = 0; i < COUNTERS.length; i++) {
+      COUNTERS[i].busy = false;
+      COUNTERS[i].flash = 0;
+      COUNTERS[i].stampAnim = 0;
+      COUNTERS[i].clerkSpecies = (i * 3 + dayCount - 1) % SPECIES.length;
+    }
+
+    // 【修正2】開始時から14匹（12匹以上、かつ14種類すべてが揃う多様性）を座らせる！
+    const initialCount = 14;
+    for (let i = 0; i < initialCount; i++) {
+      const ch = findFreeChair();
+      if (ch) {
+        animals.push(createAnimal(ch, true, i % SPECIES.length));
+      }
+    }
+
+    gameTime = STAGE_TIMES.morningStart;
+    phase = 'morning';
+    stageCallsCount = 0;
+    totalCallsToday = 0;
+    closedTimer = 0;
+    shutterProgress = 0;
+    signDropProgress = 0;
+    zukkokkeProgress = 0;
+    clerkSwappedAtNoon = false;
+    eveningEntered = false;
+    absurdBanner.active = false;
+    callTimer = 1.3;
+    spawnTimer = 0.6;
+    ticketAutoRewriteTimer = 9.0;
+
+    if (!isFirstDay) {
+      // 翌日になると自分の番号札が光ってさらに巨大な数字に上書きされる！
+      overwriteMyTicket('nextDay');
+      SFX.morning();
+    }
+  }
+
+  // =========================================================================
+  // 時間段階の遷移処理（時計操作 と 30回呼び出し の両方が連動！）
+  // =========================================================================
+  function enterNoonPhase() {
+    if (phase !== 'morning') return;
+    phase = 'noon';
+    stageCallsCount = 0;
+    if (gameTime < STAGE_TIMES.noonStart) gameTime = STAGE_TIMES.noonStart;
+
+    if (!clerkSwappedAtNoon) {
+      clerkSwappedAtNoon = true;
+      for (let i = 0; i < COUNTERS.length; i++) {
+        COUNTERS[i].clerkSpecies = (COUNTERS[i].clerkSpecies + 4) % SPECIES.length;
+        COUNTERS[i].stampAnim = 1.0;
+      }
+      for (const a of animals) {
+        if (a.state === 'seated' && Math.random() < 0.28) {
+          a.hasBento = true;
+        }
+      }
+      SFX.stageUp();
+    }
+    // 昼になって一気に混み始める
+    spawnTimer = 0.15;
+  }
+
+  function enterEveningPhase() {
+    if (phase === 'evening' || phase === 'closed') return;
+    phase = 'evening';
+    stageCallsCount = 0;
+    if (gameTime < STAGE_TIMES.eveningStart) gameTime = STAGE_TIMES.eveningStart;
+
+    if (!eveningEntered) {
+      eveningEntered = true;
+      for (const a of animals) a.hasBento = false;
+      SFX.stageUp();
+      triggerAbsurdQueueBanner();
+    }
+  }
+
+  function enterClosedPhase() {
+    if (phase === 'closed') return;
+    phase = 'closed';
+    stageCallsCount = 0;
+    gameTime = STAGE_TIMES.closedStart;
+    closedTimer = 0;
+    ticketZoomTarget = 0;
+    absurdBanner.active = false;
+    for (const c of COUNTERS) {
+      c.busy = false;
+      c.flash = 0;
+    }
+    SFX.zukkokke();
+  }
+
+  // 番号が30回呼ばれるごとに段階が1つ進む（朝→昼→夕方→閉庁）
+  function onNumberCalledProgressStage() {
+    stageCallsCount++;
+    totalCallsToday++;
+
+    // 呼び出しに応じて時計の針も自然にその段階の終盤へ向かって進む
+    if (phase === 'morning') {
+      const minTimeForCalls = STAGE_TIMES.morningStart +
+        (stageCallsCount / CALLS_PER_STAGE) * (STAGE_TIMES.noonStart - STAGE_TIMES.morningStart);
+      if (gameTime < minTimeForCalls) gameTime = minTimeForCalls;
+      if (stageCallsCount >= CALLS_PER_STAGE) {
+        enterNoonPhase();
+      }
+    } else if (phase === 'noon') {
+      const minTimeForCalls = STAGE_TIMES.noonStart +
+        (stageCallsCount / CALLS_PER_STAGE) * (STAGE_TIMES.eveningStart - STAGE_TIMES.noonStart);
+      if (gameTime < minTimeForCalls) gameTime = minTimeForCalls;
+      if (stageCallsCount >= CALLS_PER_STAGE) {
+        enterEveningPhase();
+      }
+    } else if (phase === 'evening') {
+      const minTimeForCalls = STAGE_TIMES.eveningStart +
+        (stageCallsCount / CALLS_PER_STAGE) * (STAGE_TIMES.closedStart - STAGE_TIMES.eveningStart);
+      if (gameTime < minTimeForCalls) gameTime = minTimeForCalls;
+      if (stageCallsCount >= CALLS_PER_STAGE) {
+        enterClosedPhase();
+      }
+    }
+  }
+
+  // 番号が呼ばれる → 動物が1匹窓口へ行く → 空いた椅子に新しい動物が外から入ってくる連鎖
+  function callNextNumber() {
+    if (phase === 'closed') return false;
+
+    const freeCounters = COUNTERS.filter(c => !c.busy);
+    const seatedAnimals = animals.filter(a => a.state === 'seated');
+    if (freeCounters.length === 0 || seatedAnimals.length === 0) return false;
+
+    const counter = freeCounters[randInt(0, freeCounters.length - 1)];
+    const chosen = seatedAnimals[randInt(0, seatedAnimals.length - 1)];
+    const { numStr, isNearMiss } = generateAbsurdCallNumber();
+
+    counter.number = numStr;
+    counter.flash = 1.0;
+    counter.busy = true;
+
+    // 椅子を空ける（ここにすぐ外から新しい動物が入ってくる連鎖が起きる！）
+    if (chosen.chair) {
+      chosen.chair.occupiedBy = null;
+      chosen.chair = null;
+    }
+    chosen.state = 'to_counter';
+    chosen.targetCounter = counter;
+    chosen.idleMode = 'normal';
+    chosen.emotionIcon = '!';
+    chosen.emotionTimer = 1.0;
+
+    SFX.chime();
+    if (isNearMiss) {
+      myPawShock = 1.0;
+      setTimeout(() => SFX.nearMiss(), 300);
+    }
+
+    callsSinceBanner++;
+    if (callsSinceBanner >= 8) {
+      callsSinceBanner = 0;
+      triggerAbsurdQueueBanner();
+    }
+
+    // 空いた椅子へ向けて新しい動物の来庁タイマーを即座に動かす
+    spawnTimer = Math.min(spawnTimer, 0.25);
+
+    // 30回呼び出しごとの段階進行チェック
+    onNumberCalledProgressStage();
+    return true;
+  }
+
+  // =========================================================================
+  // 初期化
+  // =========================================================================
+  initMorningRoom(true);
+
+  // =========================================================================
+  // タップ＆ドラッグ入力処理
+  // =========================================================================
+  let draggingClock = false;
+  let clockLastAngle = 0;
+  let clockLastX = 0;
+  let clockDragAccum = 0;
+  let clockTickSoundAccum = 0;
+
+  function dist(x1, y1, x2, y2) {
+    return Math.hypot(x2 - x1, y2 - y1);
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    ensureAudio();
+    const p = toStage(e.clientX, e.clientY);
+
+    // 1. 右上のサウンドON/OFFボタン
+    if (p.x >= 1126 && p.x <= 1188 && p.y >= 10 && p.y <= 66) {
+      soundEnabled = !soundEnabled;
+      if (soundEnabled) SFX.animalTap(2);
+      return;
+    }
+
+    // 2. 夜・閉庁（全員ずっこけ後）：タップで翌日（また朝、番号はさらに増えている）へ！
+    if (phase === 'closed') {
+      if (closedTimer > 1.0) {
+        ticketZoomTarget = 0;
+        dayCount++;
+        initMorningRoom(false);
+      }
+      return;
+    }
+
+    // 3. 自分の番号札が拡大表示中の場合
+    if (ticketZoom > 0.65) {
+      // 閉じる(×)ボタン判定
+      if (dist(p.x, p.y, 855, 165) < 44) {
+        ticketZoomTarget = 0;
+        SFX.tick();
+        return;
+      }
+      // 拡大された番号札本体をタップ → めくって光り、さらに巨大な新しい番号を上書き！
+      if (p.x >= 310 && p.x <= 890 && p.y >= 140 && p.y <= 670) {
+        overwriteMyTicket('tap');
+        return;
+      }
+      // 外側をタップ → 拡大を閉じる
+      ticketZoomTarget = 0;
+      SFX.tick();
+      return;
+    }
+
+    // 4. 【修正3】右下のコンパクトな自分の番号札をタップ → 大きく拡大表示される！
+    if (p.x >= 1005 && p.x <= 1192 && p.y >= 605 && p.y <= 792) {
+      ticketZoomTarget = 1;
+      SFX.flip();
+      return;
+    }
+
+    // 5. 壁掛け時計のタップ／ドラッグ開始
+    if (dist(p.x, p.y, CLOCK.x, CLOCK.y) <= CLOCK.r + 22) {
+      draggingClock = true;
+      clockLastAngle = Math.atan2(p.y - CLOCK.y, p.x - CLOCK.x);
+      clockLastX = p.x;
+      clockDragAccum = 0;
+      clockTickSoundAccum = 0;
+      canvas.setPointerCapture(e.pointerId);
+      return;
+    }
+
+    // 6. 発券機をタップ → 自分の番号札が光って新しい番号がさらに上書きされる！
+    if (p.x >= DISPENSER.x - 35 && p.x <= DISPENSER.x + 35 && p.y >= 270 && p.y <= 368) {
+      overwriteMyTicket('tap');
+      spawnSparkles(DISPENSER.x, 305, '#ff8a80', 8);
+      return;
+    }
+
+    // 7. ウォーターサーバーをタップ → ポコポコ泡が出る
+    if (p.x >= COOLER.x - 28 && p.x <= COOLER.x + 28 && p.y >= 235 && p.y <= 350) {
+      for (let i = 0; i < 5; i++) {
+        waterBubbles.push({
+          x: COOLER.x + (Math.random() - 0.5) * 16,
+          y: 272,
+          r: 2 + Math.random() * 3,
+          life: 1.0
+        });
+      }
+      SFX.bubble();
+      return;
+    }
+
+    // 8. 窓口の係員をタップ → 反応する
+    for (const c of COUNTERS) {
+      if (dist(p.x, p.y, c.x, 264) < 44) {
+        c.stampAnim = 1.0;
+        SFX.animalTap(c.id + 1);
+        spawnSparkles(c.x, 235, '#a7ffeb', 5);
+        return;
+      }
+    }
+
+    // 9. 待合室の動物をタップ → あくび・耳が動く・ジャンプ等の反応！
+    const sorted = [...animals].sort((a, b) => b.y - a.y);
+    for (const a of sorted) {
+      if (dist(p.x, p.y, a.x, a.y - 22) <= 44) {
+        a.tapJump = 1.0;
+        a.earWiggle = 1.0;
+        if (a.idleMode === 'sleep') {
+          a.idleMode = 'normal';
+          a.emotionIcon = '!';
+          a.emotionTimer = 1.0;
+          SFX.animalTap(a.speciesIdx);
+        } else if (Math.random() < 0.45) {
+          a.idleMode = 'yawn';
+          a.idleTimer = 2.0;
+          a.emotionIcon = '♪';
+          a.emotionTimer = 1.0;
+          SFX.yawn();
+        } else {
+          a.emotionIcon = '♥';
+          a.emotionTimer = 1.0;
+          SFX.animalTap(a.speciesIdx);
+        }
+        return;
+      }
+    }
+  });
+
+  canvas.addEventListener('pointermove', (e) => {
+    if (!draggingClock) return;
+    e.preventDefault();
+    if (phase === 'closed') {
+      draggingClock = false;
+      return;
+    }
+    const p = toStage(e.clientX, e.clientY);
+    const angle = Math.atan2(p.y - CLOCK.y, p.x - CLOCK.x);
+    let dAngle = angle - clockLastAngle;
+    while (dAngle > Math.PI) dAngle -= Math.PI * 2;
+    while (dAngle < -Math.PI) dAngle += Math.PI * 2;
+
+    const dx = p.x - clockLastX;
+    clockLastAngle = angle;
+    clockLastX = p.x;
+
+    let advanceHours = 0;
+    if (dAngle > 0) {
+      advanceHours = (dAngle / (Math.PI * 2)) * 2.8;
+    } else if (dx > 1.5 && Math.abs(dAngle) < 0.08) {
+      advanceHours = dx * 0.006;
+    }
+
+    if (advanceHours > 0) {
+      clockDragAccum += Math.abs(dAngle) + Math.abs(dx) * 0.02;
+      advanceGameTime(advanceHours, true);
+    }
+  });
+
+  function endClockDrag() {
+    if (!draggingClock) return;
+    draggingClock = false;
+    // 時計タップでも時間が進み、即座に番号が1回呼ばれる！
+    if (clockDragAccum < 0.22 && phase !== 'closed') {
+      advanceGameTime(0.32, true);
+      callNextNumber();
+      spawnSparkles(CLOCK.x, CLOCK.y, '#ffd166', 7);
+    }
+  }
+  canvas.addEventListener('pointerup', endClockDrag);
+  canvas.addEventListener('pointercancel', endClockDrag);
+
+  function spawnSparkles(x, y, color, count) {
+    for (let i = 0; i < count; i++) {
+      const ang = (Math.PI * 2 * i) / count + Math.random() * 0.4;
+      const spd = 45 + Math.random() * 80;
+      particles.push({
+        x, y,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 22,
+        color,
+        life: 1.0,
+        r: 3 + Math.random() * 3.5
+      });
+    }
+  }
+
+  // =========================================================================
+  // 時計の進行による時間段階の変化（朝 → 昼 → 夕方 → 夜・閉庁）
+  // =========================================================================
+  function advanceGameTime(deltaHours, fromUserClock) {
+    if (phase === 'closed') return;
+
+    gameTime = Math.min(STAGE_TIMES.closedStart, gameTime + deltaHours);
+
+    if (fromUserClock) {
+      clockTickSoundAccum += deltaHours;
+      if (clockTickSoundAccum >= 0.13) {
+        clockTickSoundAccum = 0;
+        SFX.tick();
+      }
+      // 時計を回すほど呼び出しと来庁も連鎖する
+      callTimer -= deltaHours * 6.5;
+      spawnTimer -= deltaHours * 9.0;
+    }
+
+    // 時計の針が各段階の時刻に到達したら確実に段階を進める
+    if (phase === 'morning' && gameTime >= STAGE_TIMES.noonStart) {
+      enterNoonPhase();
+    }
+    if ((phase === 'morning' || phase === 'noon') && gameTime >= STAGE_TIMES.eveningStart) {
+      enterEveningPhase();
+    }
+    if (gameTime >= STAGE_TIMES.closedStart) {
+      enterClosedPhase();
+    }
+  }
+
+  // =========================================================================
+  // メイン更新ループ（数分で確実に1周でき、放置でもずっと変化し続ける）
+  // =========================================================================
+  let lastTimestamp = performance.now();
+
+  function update(dt) {
+    // 番号札の拡大補間＆発光アニメーション更新
+    ticketZoom += (ticketZoomTarget - ticketZoom) * Math.min(1, dt * 10);
+    if (ticketFlipAnim > 0) ticketFlipAnim = Math.max(0, ticketFlipAnim - dt * 2.8);
+    if (ticketGlowAnim > 0) ticketGlowAnim = Math.max(0, ticketGlowAnim - dt * 1.15);
+    if (myPawShock > 0) myPawShock = Math.max(0, myPawShock - dt * 1.4);
+
+    // 窓の外の雲・鳥が常に動く
+    for (const cl of clouds) {
+      cl.x += cl.v * dt;
+      if (cl.x > 340) cl.x = -70;
+    }
+    for (const b of birds) {
+      b.x += b.v * dt;
+      b.flap += dt * 9;
+      if (b.x > 380) {
+        b.x = -60 - Math.random() * 120;
+        b.y = 35 + Math.random() * 55;
+      }
+    }
+
+    // ウォーターサーバーの自然な気泡
+    if (Math.random() < dt * 0.5) {
+      waterBubbles.push({
+        x: COOLER.x + (Math.random() - 0.5) * 12,
+        y: 274,
+        r: 2 + Math.random() * 2.5,
+        life: 1.0
+      });
+    }
+    for (let i = waterBubbles.length - 1; i >= 0; i--) {
+      const wb = waterBubbles[i];
+      wb.y -= dt * 24;
+      wb.life -= dt * 0.9;
+      if (wb.life <= 0) waterBubbles.splice(i, 1);
+    }
+
+    // パーティクル更新
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const pt = particles[i];
+      pt.x += pt.vx * dt;
+      pt.y += pt.vy * dt;
+      pt.vy += 120 * dt;
+      pt.life -= dt * 1.7;
+      if (pt.life <= 0) particles.splice(i, 1);
+    }
+
+    // 上部記録トレイへ飛んでいく動物アイコン
+    for (let i = flyingBadges.length - 1; i >= 0; i--) {
+      const fb = flyingBadges[i];
+      fb.t += dt * 2.2;
+      if (fb.t >= 1) {
+        servedRecord.push(fb.speciesIdx);
+        flyingBadges.splice(i, 1);
+      }
+    }
+
+    // 途方もない待ち人数ポップアップのタイマー
+    if (absurdBanner.active) {
+      absurdBanner.timer -= dt;
+      if (absurdBanner.timer <= 0) absurdBanner.active = false;
+    }
+
+    // 閉庁フェーズの演出更新
+    if (phase === 'closed') {
+      closedTimer += dt;
+      shutterProgress = Math.min(1, closedTimer * 2.4);
+      signDropProgress = Math.min(1, Math.max(0, (closedTimer - 0.2) * 2.2));
+      zukkokkeProgress = Math.min(1, Math.max(0, (closedTimer - 0.55) * 3.5));
+      doorOpenAmount = Math.max(0, doorOpenAmount - dt * 3);
+      return;
+    }
+
+    // 【修正3】待っている間に自分の番号札が時々光ってさらに大きな数字へ自動で書き換わる！
+    ticketAutoRewriteTimer -= dt;
+    if (ticketAutoRewriteTimer <= 0) {
+      overwriteMyTicket('auto');
+      ticketAutoRewriteTimer = 10.0 + Math.random() * 4.0;
+    }
+
+    // 放置でも自動で時計の針が進む（通常プレイ約2分〜2分半で確実に朝→昼→夕方→閉庁を1周体験！）
+    advanceGameTime(dt * 0.052, false);
+
+    // 窓口の係員の書類めくり・ハンコ動き
+    for (const c of COUNTERS) {
+      c.clerkAnim += dt * 2.2;
+      if (c.flash > 0) c.flash = Math.max(0, c.flash - dt * 0.95);
+      if (c.stampAnim > 0) c.stampAnim = Math.max(0, c.stampAnim - dt * 2.5);
+    }
+
+    // 自動でテンポよく番号が呼ばれる連鎖タイマー（3つの窓口が並列稼働し、30回ごとに段階進行！）
+    callTimer -= dt;
+    if (callTimer <= 0) {
+      const called = callNextNumber();
+      const baseInterval = phase === 'noon' ? 1.35 : (phase === 'evening' ? 1.25 : 1.55);
+      callTimer = called ? (baseInterval + Math.random() * 0.45) : 0.35;
+    }
+
+    // 空いた椅子や目標人数に応じて外から新しい動物がどんどん入ってきて混んでいく連鎖
+    spawnTimer -= dt;
+    if (spawnTimer <= 0) {
+      const target = getTargetSeatedCount();
+      const currentActive = animals.filter(a => a.state !== 'exiting').length;
+      if (currentActive < target) {
+        const freeChair = findFreeChair();
+        if (freeChair) {
+          animals.push(createAnimal(freeChair, false));
+        }
+      }
+      // 目標人数より少ない間は次々と入ってくるので、昼にはあっという間に満席近くになる
+      const deficit = target - currentActive;
+      spawnTimer = deficit > 3 ? 0.45 : (phase === 'noon' ? 0.65 : 1.0);
+    }
+
+    // 自動ドア近くに出入りの動物がいるかチェックして開閉
+    let nearDoor = false;
+    for (const a of animals) {
+      if ((a.state === 'entering_dispenser' || a.state === 'exiting') && dist(a.x, a.y, DOOR_X, DOOR_Y + 25) < 95) {
+        nearDoor = true;
+        break;
+      }
+    }
+    doorOpenAmount += ((nearDoor ? 1 : 0) - doorOpenAmount) * Math.min(1, dt * 7);
+
+    // 動物たちの移動と自律アニメーション
+    for (let i = animals.length - 1; i >= 0; i--) {
+      const a = animals[i];
+      if (a.tapJump > 0) a.tapJump = Math.max(0, a.tapJump - dt * 2.8);
+      if (a.earWiggle > 0) a.earWiggle = Math.max(0, a.earWiggle - dt * 2.2);
+      if (a.emotionTimer > 0) {
+        a.emotionTimer -= dt;
+        if (a.emotionTimer <= 0) a.emotionIcon = null;
+      }
+      a.blinkTimer -= dt;
+      if (a.blinkTimer <= -0.14) a.blinkTimer = 2.0 + Math.random() * 3.8;
+
+      if (a.state === 'entering_dispenser') {
+        moveAnimalTowards(a, DISPENSER.x, 374, 175, dt, false);
+        if (dist(a.x, a.y, DISPENSER.x, 374) < 10) {
+          a.state = 'entering_chair';
+        }
+      } else if (a.state === 'entering_chair') {
+        const tx = a.chair.x;
+        const ty = a.chair.y;
+        moveAnimalTowards(a, tx, ty, 185, dt, false);
+        if (dist(a.x, a.y, tx, ty) < 8) {
+          a.x = tx;
+          a.y = ty;
+          a.state = 'seated';
+          a.facing = 1;
+          if (phase === 'noon' && Math.random() < 0.22) {
+            a.hasBento = true;
+          }
+        }
+      } else if (a.state === 'seated') {
+        a.idleTimer -= dt;
+        if (a.idleTimer <= 0) {
+          const r = Math.random();
+          if (r < 0.24) {
+            a.idleMode = 'yawn';
+            a.idleTimer = 2.1;
+          } else if (r < 0.48) {
+            a.idleMode = 'sleep';
+            a.idleTimer = 4.5 + Math.random() * 4.0;
+          } else if (r < 0.72) {
+            a.idleMode = 'book';
+            a.idleTimer = 4.0 + Math.random() * 3.5;
+          } else {
+            a.idleMode = 'normal';
+            a.earWiggle = 0.8;
+            a.idleTimer = 2.5 + Math.random() * 3.5;
+          }
+        }
+      } else if (a.state === 'to_counter') {
+        const tx = a.targetCounter.x;
+        const ty = 376;
+        moveAnimalTowards(a, tx, ty, 215, dt, true);
+        if (dist(a.x, a.y, tx, ty) < 10) {
+          a.x = tx;
+          a.y = ty;
+          a.state = 'at_counter';
+          a.waitAtCounterTimer = 0.95;
+          a.targetCounter.stampAnim = 1.0;
+          SFX.stamp();
+        }
+      } else if (a.state === 'at_counter') {
+        a.waitAtCounterTimer -= dt;
+        if (a.waitAtCounterTimer <= 0) {
+          a.targetCounter.busy = false;
+          a.targetCounter.stampAnim = 1.0;
+          SFX.stamp();
+          const slotPos = getRecordSlotPosition(servedRecord.length + flyingBadges.length);
+          flyingBadges.push({
+            speciesIdx: a.speciesIdx,
+            sx: a.x,
+            sy: a.y - 30,
+            tx: slotPos.x,
+            ty: slotPos.y,
+            t: 0
+          });
+          a.emotionIcon = '♪';
+          a.emotionTimer = 1.4;
+          a.state = 'exiting';
+        }
+      } else if (a.state === 'exiting') {
+        moveAnimalTowards(a, DOOR_X + 30, 374, 195, dt, false);
+        if (dist(a.x, a.y, DOOR_X + 30, 374) < 14) {
+          animals.splice(i, 1);
+        }
+      }
+    }
+  }
+
+  function moveAnimalTowards(a, tx, ty, speed, dt, playStepAudio) {
+    const dx = tx - a.x;
+    const dy = ty - a.y;
+    const d = Math.hypot(dx, dy);
+    if (d < 0.001) return;
+    const step = Math.min(d, speed * dt);
+    a.x += (dx / d) * step;
+    a.y += (dy / d) * step;
+    if (Math.abs(dx) > 2) a.facing = dx >= 0 ? 1 : -1;
+    a.walkPhase += dt * 15;
+    if (playStepAudio) {
+      a.stepSoundTimer -= dt;
+      if (a.stepSoundTimer <= 0) {
+        a.stepSoundTimer = 0.23;
+        SFX.step();
+      }
+    }
+  }
+
+  // 上部動物記録トレイの座標（左隅のタイトル看板の右側に整列）
+  function getRecordSlotPosition(idx) {
+    const cols = 22;
+    const maxVisible = cols * 2; // 44個表示（それ以上もカウントと最新シフトでずっと蓄積）
+    const clamped = Math.min(idx, maxVisible - 1);
+    const row = Math.floor(clamped / cols);
+    const col = clamped % cols;
+    return {
+      x: 342 + col * 29,
+      y: 26 + row * 24
+    };
+  }
+
+  // =========================================================================
+  // 描画ヘルパー
+  // =========================================================================
+  function roundRect(x, y, w, h, r) {
+    const rr = Math.min(r, w * 0.5, h * 0.5);
+    ctx.beginPath();
+    ctx.moveTo(x + rr, y);
+    ctx.arcTo(x + w, y, x + w, y + h, rr);
+    ctx.arcTo(x + w, y + h, x, y + h, rr);
+    ctx.arcTo(x, y + h, x, y, rr);
+    ctx.arcTo(x, y, x + w, y, rr);
+    ctx.closePath();
+  }
+
+  function lerpColor(hex1, hex2, t) {
+    const c1 = parseInt(hex1.slice(1), 16);
+    const c2 = parseInt(hex2.slice(1), 16);
+    const r = Math.round(((c1 >> 16) & 255) * (1 - t) + ((c2 >> 16) & 255) * t);
+    const g = Math.round(((c1 >> 8) & 255) * (1 - t) + ((c2 >> 8) & 255) * t);
+    const b = Math.round((c1 & 255) * (1 - t) + (c2 & 255) * t);
+    return `rgb(${r},${g},${b})`;
+  }
+
+  function getSkyColors() {
+    if (phase === 'closed') {
+      return { top: '#1a203d', bot: '#2c355c' };
+    }
+    if (phase === 'morning') {
+      const t = Math.min(1, Math.max(0, (gameTime - 9.0) / 3.0));
+      return {
+        top: lerpColor('#88d4f7', '#56bdf5', t),
+        bot: lerpColor('#dff6ff', '#bceaff', t)
+      };
+    }
+    if (phase === 'noon') {
+      return { top: '#56bdf5', bot: '#bceaff' };
+    }
+    const t = Math.min(1, Math.max(0, (gameTime - STAGE_TIMES.eveningStart) / 1.4));
+    return {
+      top: lerpColor('#e07a48', '#c94b2c', t),
+      bot: lerpColor('#ffd08a', '#ff9e58', t)
+    };
+  }
+
+  // =========================================================================
+  // 動物キャラクター描画（14種類描き分け＋着席・歩行・係員・ずっこけ対応）
+  // =========================================================================
+  function drawAnimalFace(speciesIdx, r, earWiggle = 0, mouthMode = 'normal', eyesClosed = false) {
+    const sp = SPECIES[speciesIdx];
+    const id = sp.id;
+    const wig = Math.sin(earWiggle * Math.PI * 4) * 0.22 * earWiggle;
+
+    ctx.lineWidth = Math.max(1.5, r * 0.09);
+    ctx.strokeStyle = sp.line;
+
+    // 背面の耳・ツノ
+    if (id === 'rabbit') {
+      for (const s of [-1, 1]) {
+        ctx.save();
+        ctx.translate(s * r * 0.42, -r * 0.72);
+        ctx.rotate(s * (0.12 + wig));
+        ctx.fillStyle = sp.body;
+        ctx.beginPath();
+        ctx.ellipse(0, -r * 0.52, r * 0.24, r * 0.65, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = sp.sub;
+        ctx.beginPath();
+        ctx.ellipse(0, -r * 0.5, r * 0.12, r * 0.44, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+    } else if (id === 'bear' || id === 'panda' || id === 'tiger' || id === 'hippo') {
+      const er = id === 'hippo' ? r * 0.22 : r * 0.34;
+      for (const s of [-1, 1]) {
+        ctx.fillStyle = id === 'panda' ? sp.sub : sp.body;
+        ctx.beginPath();
+        ctx.arc(s * r * 0.72, -r * 0.68 + wig * s * 4, er, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        if (id !== 'panda') {
+          ctx.fillStyle = sp.sub;
+          ctx.beginPath();
+          ctx.arc(s * r * 0.72, -r * 0.68, er * 0.5, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    } else if (id === 'koala') {
+      for (const s of [-1, 1]) {
+        ctx.fillStyle = sp.body;
+        ctx.beginPath();
+        ctx.arc(s * r * 0.92, -r * 0.25 + wig * s * 5, r * 0.48, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = sp.sub;
+        ctx.beginPath();
+        ctx.arc(s * r * 0.92, -r * 0.25, r * 0.27, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    } else if (id === 'cat') {
+      for (const s of [-1, 1]) {
+        ctx.fillStyle = sp.body;
+        ctx.beginPath();
+        ctx.moveTo(s * r * 0.3, -r * 0.82);
+        ctx.lineTo(s * r * 0.88, -r * 1.25 + wig * 8);
+        ctx.lineTo(s * r * 0.92, -r * 0.35);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+      }
+    } else if (id === 'dog') {
+      for (const s of [-1, 1]) {
+        ctx.save();
+        ctx.translate(s * r * 0.82, -r * 0.35);
+        ctx.rotate(s * (0.28 + wig));
+        ctx.fillStyle = '#c4833b';
+        ctx.beginPath();
+        ctx.ellipse(0, r * 0.32, r * 0.26, r * 0.5, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      }
+    } else if (id === 'elephant') {
+      for (const s of [-1, 1]) {
+        ctx.fillStyle = sp.body;
+        ctx.beginPath();
+        ctx.ellipse(s * r * 1.05, -r * 0.05, r * 0.48, r * 0.65, s * (0.15 + wig), 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+    } else if (id === 'giraffe') {
+      for (const s of [-1, 1]) {
+        ctx.strokeStyle = sp.line;
+        ctx.lineWidth = r * 0.16;
+        ctx.beginPath();
+        ctx.moveTo(s * r * 0.35, -r * 0.85);
+        ctx.lineTo(s * r * 0.45, -r * 1.28);
+        ctx.stroke();
+        ctx.lineWidth = Math.max(1.5, r * 0.09);
+        ctx.fillStyle = sp.sub;
+        ctx.beginPath();
+        ctx.arc(s * r * 0.45, -r * 1.3, r * 0.18, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    } else if (id === 'deer') {
+      for (const s of [-1, 1]) {
+        ctx.strokeStyle = '#6e472b';
+        ctx.lineWidth = Math.max(2, r * 0.14);
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(s * r * 0.38, -r * 0.85);
+        ctx.lineTo(s * r * 0.65, -r * 1.45);
+        ctx.moveTo(s * r * 0.52, -r * 1.18);
+        ctx.lineTo(s * r * 0.85, -r * 1.22);
+        ctx.stroke();
+      }
+      ctx.lineWidth = Math.max(1.5, r * 0.09);
+      ctx.strokeStyle = sp.line;
+    }
+
+    // 顔の輪郭
+    ctx.fillStyle = sp.body;
+    ctx.beginPath();
+    ctx.arc(0, 0, r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // 種族ごとの顔模様・鼻口
+    if (id === 'penguin') {
+      ctx.fillStyle = sp.sub;
+      ctx.beginPath();
+      ctx.arc(0, r * 0.16, r * 0.76, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (id === 'tiger') {
+      ctx.strokeStyle = sp.sub;
+      ctx.lineWidth = r * 0.13;
+      for (let i = -1; i <= 1; i++) {
+        ctx.beginPath();
+        ctx.moveTo(i * r * 0.25, -r * 0.92);
+        ctx.lineTo(i * r * 0.2, -r * 0.58);
+        ctx.stroke();
+      }
+      ctx.lineWidth = Math.max(1.5, r * 0.09);
+      ctx.strokeStyle = sp.line;
+    } else if (id === 'giraffe') {
+      ctx.fillStyle = sp.sub;
+      ctx.beginPath();
+      ctx.arc(-r * 0.55, -r * 0.2, r * 0.18, 0, Math.PI * 2);
+      ctx.arc(r * 0.58, r * 0.1, r * 0.16, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (id === 'panda') {
+      for (const s of [-1, 1]) {
+        ctx.fillStyle = sp.sub;
+        ctx.beginPath();
+        ctx.ellipse(s * r * 0.38, -r * 0.08, r * 0.28, r * 0.22, s * -0.3, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    } else if (id === 'owl') {
+      for (const s of [-1, 1]) {
+        ctx.fillStyle = sp.sub;
+        ctx.beginPath();
+        ctx.arc(s * r * 0.36, -r * 0.06, r * 0.36, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    } else if (id === 'hippo') {
+      ctx.fillStyle = sp.sub;
+      ctx.beginPath();
+      ctx.ellipse(0, r * 0.28, r * 0.82, r * 0.52, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = sp.line;
+      ctx.beginPath();
+      ctx.arc(-r * 0.28, r * 0.18, r * 0.09, 0, Math.PI * 2);
+      ctx.arc(r * 0.28, r * 0.18, r * 0.09, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (id === 'frog') {
+      for (const s of [-1, 1]) {
+        ctx.fillStyle = sp.body;
+        ctx.beginPath();
+        ctx.arc(s * r * 0.48, -r * 0.82, r * 0.36, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+    } else if (id === 'bear' || id === 'dog' || id === 'deer') {
+      ctx.fillStyle = sp.sub;
+      ctx.beginPath();
+      ctx.ellipse(0, r * 0.24, r * 0.44, r * 0.32, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // ほっぺ
+    ctx.fillStyle = 'rgba(255, 130, 150, 0.38)';
+    ctx.beginPath();
+    ctx.arc(-r * 0.56, r * 0.18, r * 0.18, 0, Math.PI * 2);
+    ctx.arc(r * 0.56, r * 0.18, r * 0.18, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 目
+    const eyeY = id === 'frog' ? -r * 0.82 : -r * 0.1;
+    const eyeX = id === 'frog' ? r * 0.48 : r * 0.38;
+    if (eyesClosed) {
+      ctx.strokeStyle = id === 'panda' ? '#ffffff' : '#2b211e';
+      ctx.lineWidth = Math.max(1.8, r * 0.11);
+      for (const s of [-1, 1]) {
+        ctx.beginPath();
+        ctx.arc(s * eyeX, eyeY, r * 0.15, 0.15 * Math.PI, 0.85 * Math.PI);
+        ctx.stroke();
+      }
+    } else {
+      for (const s of [-1, 1]) {
+        ctx.fillStyle = id === 'panda' ? '#ffffff' : '#2b211e';
+        ctx.beginPath();
+        ctx.arc(s * eyeX, eyeY, r * 0.14, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = id === 'panda' ? '#2b211e' : '#ffffff';
+        ctx.beginPath();
+        ctx.arc(s * eyeX - r * 0.04, eyeY - r * 0.04, r * 0.05, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // 鼻・くちばし・口
+    if (id === 'penguin' || id === 'owl') {
+      ctx.fillStyle = '#ffb703';
+      ctx.beginPath();
+      ctx.moveTo(-r * 0.18, r * 0.1);
+      ctx.lineTo(r * 0.18, r * 0.1);
+      ctx.lineTo(0, r * 0.34);
+      ctx.closePath();
+      ctx.fill();
+    } else if (id === 'elephant') {
+      ctx.fillStyle = sp.body;
+      ctx.strokeStyle = sp.line;
+      ctx.lineWidth = Math.max(1.5, r * 0.09);
+      ctx.beginPath();
+      ctx.moveTo(-r * 0.18, r * 0.08);
+      ctx.quadraticCurveTo(-r * 0.16, r * 0.78, r * 0.25, r * 0.68);
+      ctx.quadraticCurveTo(r * 0.3, r * 0.5, r * 0.16, r * 0.08);
+      ctx.fill();
+      ctx.stroke();
+    } else if (id === 'koala') {
+      ctx.fillStyle = '#363940';
+      ctx.beginPath();
+      ctx.ellipse(0, r * 0.12, r * 0.18, r * 0.25, 0, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (id !== 'hippo' && id !== 'frog') {
+      ctx.fillStyle = id === 'rabbit' || id === 'cat' ? '#ff8fa3' : '#3d281c';
+      ctx.beginPath();
+      ctx.ellipse(0, r * 0.12, r * 0.13, r * 0.09, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    if (mouthMode === 'yawn') {
+      ctx.fillStyle = '#e56b6f';
+      ctx.beginPath();
+      ctx.arc(0, r * 0.42, r * 0.22, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (mouthMode === 'shock') {
+      ctx.strokeStyle = '#3d281c';
+      ctx.lineWidth = Math.max(1.5, r * 0.09);
+      ctx.beginPath();
+      ctx.arc(0, r * 0.45, r * 0.16, 0, Math.PI * 2);
+      ctx.stroke();
+    } else if (id !== 'elephant') {
+      ctx.strokeStyle = sp.line;
+      ctx.lineWidth = Math.max(1.4, r * 0.08);
+      ctx.beginPath();
+      ctx.arc(0, r * 0.28, r * 0.16, 0.15 * Math.PI, 0.85 * Math.PI);
+      ctx.stroke();
+    }
+  }
+
+  function drawFullAnimal(a) {
+    const isWalking = a.state !== 'seated' && a.state !== 'at_counter';
+    const bob = isWalking ? Math.abs(Math.sin(a.walkPhase)) * 5 : 0;
+    const jumpY = Math.sin(a.tapJump * Math.PI) * 16;
+
+    ctx.save();
+    ctx.translate(a.x, a.y - bob - jumpY);
+
+    // 閉庁時：全員でずっこけるポーズ！
+    if (phase === 'closed' && zukkokkeProgress > 0) {
+      const z = zukkokkeProgress;
+      ctx.translate(a.zukkokkeDir * 14 * z, -8 * z);
+      ctx.rotate(a.zukkokkeDir * z * 2.35);
+
+      const kick = Math.sin(closedTimer * 14 + a.id) * 6;
+      ctx.strokeStyle = SPECIES[a.speciesIdx].line;
+      ctx.lineWidth = 8;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(-9, 10);
+      ctx.lineTo(-14, 30 + kick);
+      ctx.moveTo(9, 10);
+      ctx.lineTo(14, 30 - kick);
+      ctx.stroke();
+
+      ctx.fillStyle = a.shirt;
+      ctx.strokeStyle = SPECIES[a.speciesIdx].line;
+      ctx.lineWidth = 2;
+      roundRect(-18, -14, 36, 26, 11);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.translate(0, -26);
+      drawAnimalFace(a.speciesIdx, 20, 0, 'shock', true);
+      ctx.restore();
+
+      if (z > 0.7) {
+        ctx.fillStyle = '#4ea8de';
+        ctx.beginPath();
+        ctx.ellipse(a.x + a.zukkokkeDir * 28, a.y - 46, 4, 7, 0.3, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      return;
+    }
+
+    // 通常の影
+    ctx.fillStyle = 'rgba(50, 35, 25, 0.16)';
+    ctx.beginPath();
+    ctx.ellipse(0, 14 + bob + jumpY, 22, 7, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 足
+    const legSwing = isWalking ? Math.sin(a.walkPhase) * 6 : 0;
+    ctx.fillStyle = SPECIES[a.speciesIdx].body;
+    ctx.strokeStyle = SPECIES[a.speciesIdx].line;
+    ctx.lineWidth = 2;
+    for (const s of [-1, 1]) {
+      ctx.beginPath();
+      ctx.ellipse(s * 9, 9 + s * legSwing * 0.5, 6, 6, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    // 胴体（服）
+    ctx.fillStyle = a.shirt;
+    roundRect(-18, -17, 36, 26, 11);
+    ctx.fill();
+    ctx.stroke();
+
+    // 小さな番号札または絵本またはおにぎり
+    if (a.state === 'seated' && a.idleMode === 'book') {
+      ctx.fillStyle = '#ff6b6b';
+      roundRect(-15, -10, 30, 19, 3);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#fffdf7';
+      ctx.fillRect(-12, -8, 11, 15);
+      ctx.fillRect(1, -8, 11, 15);
+    } else if (a.state === 'seated' && a.hasBento && phase === 'noon') {
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.moveTo(0, -13);
+      ctx.lineTo(-9, 2);
+      ctx.lineTo(9, 2);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#2d3a2e';
+      ctx.fillRect(-5, -3, 10, 5);
+    } else {
+      ctx.fillStyle = '#ffffff';
+      roundRect(4, -9, 13, 16, 2);
+      ctx.fill();
+      ctx.strokeStyle = '#999';
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+    }
+
+    // 頭
+    ctx.save();
+    const sleepTilt = (a.state === 'seated' && a.idleMode === 'sleep')
+      ? Math.sin(performance.now() * 0.003 + a.id) * 0.16 + 0.16
+      : 0;
+    ctx.translate(0, -32);
+    ctx.rotate(sleepTilt);
+    const eyesClosed = a.blinkTimer < 0 || a.idleMode === 'sleep' || a.idleMode === 'yawn';
+    const mouth = a.idleMode === 'yawn' ? 'yawn' : 'normal';
+    drawAnimalFace(a.speciesIdx, 20, a.earWiggle, mouth, eyesClosed);
+    ctx.restore();
+
+    // 居眠り Zzz / 感情アイコン
+    if (a.state === 'seated' && a.idleMode === 'sleep') {
+      const zFloat = (performance.now() * 0.02 + a.id * 13) % 18;
+      ctx.fillStyle = '#5c6bc0';
+      ctx.font = 'bold 14px sans-serif';
+      ctx.fillText('z', 18, -48 - zFloat * 0.6);
+      ctx.font = 'bold 18px sans-serif';
+      ctx.fillText('Z', 26, -58 - zFloat * 0.8);
+    }
+    if (a.emotionIcon) {
+      ctx.fillStyle = '#fffdf7';
+      ctx.strokeStyle = '#5c4738';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(22, -62, 13, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = a.emotionIcon === '!' ? '#e63946' : '#ff6b8b';
+      ctx.font = 'bold 17px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(a.emotionIcon, 22, -61);
+    }
+
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // 椅子の描画（27脚）
+  // =========================================================================
+  function drawChair(ch) {
+    const x = ch.x;
+    const y = ch.y;
+    ctx.save();
+    ctx.translate(x, y);
+
+    ctx.strokeStyle = '#7f8c8d';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(-19, 4);
+    ctx.lineTo(-21, 18);
+    ctx.moveTo(19, 4);
+    ctx.lineTo(21, 18);
+    ctx.stroke();
+
+    ctx.fillStyle = '#569DAA';
+    ctx.strokeStyle = '#34626c';
+    ctx.lineWidth = 2;
+    roundRect(-24, -26, 48, 22, 6);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#68b0ab';
+    roundRect(-25, -4, 50, 11, 4);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // 待合室の背景・窓口3つ・室内小物21個の描画
+  // =========================================================================
+  function drawRoomAndProps() {
+    ctx.fillStyle = '#f4ead5';
+    ctx.fillRect(-300, -200, STAGE_W + 600, 544);
+
+    // 腰壁パネル
+    ctx.fillStyle = '#e3d0b4';
+    ctx.fillRect(-300, 268, STAGE_W + 600, 76);
+    ctx.fillStyle = '#c4a77d';
+    ctx.fillRect(-300, 265, STAGE_W + 600, 6);
+
+    // 床
+    ctx.fillStyle = '#dfd3c3';
+    ctx.fillRect(-300, 344, STAGE_W + 600, STAGE_H + 300);
+    ctx.strokeStyle = 'rgba(155, 135, 115, 0.22)';
+    ctx.lineWidth = 1.5;
+    for (let gx = 0; gx <= STAGE_W; gx += 80) {
+      ctx.beginPath();
+      ctx.moveTo(gx, 344);
+      ctx.lineTo(gx - 90 + (gx / STAGE_W) * 180, STAGE_H + 80);
+      ctx.stroke();
+    }
+    for (let gy = 384; gy <= STAGE_H; gy += 65) {
+      ctx.beginPath();
+      ctx.moveTo(-100, gy);
+      ctx.lineTo(STAGE_W + 100, gy);
+      ctx.stroke();
+    }
+
+    // 窓口前の案内マット
+    ctx.fillStyle = '#9db4c0';
+    roundRect(386, 358, 412, 36, 8);
+    ctx.fill();
+
+    // 小物1 & 2: 左右の大きな窓
+    drawWindow(46, 108, 175, 142, 0);
+    drawWindow(834, 108, 148, 142, 140);
+
+    // 小物3, 4, 5: 天井ライト3基
+    const lampOn = phase === 'evening' || phase === 'closed';
+    for (const lx of [215, 590, 960]) {
+      ctx.fillStyle = '#8d99ae';
+      ctx.fillRect(lx - 55, 72, 110, 7);
+      ctx.fillStyle = lampOn ? '#fff3b0' : '#edf2f4';
+      roundRect(lx - 50, 79, 100, 9, 4);
+      ctx.fill();
+      if (lampOn) {
+        const g = ctx.createRadialGradient(lx, 90, 8, lx, 150, 150);
+        g.addColorStop(0, 'rgba(255, 210, 110, 0.25)');
+        g.addColorStop(1, 'rgba(255, 210, 110, 0)');
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(lx, 130, 150, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // 小物6: 貼り紙1（にんじん健康ポスター）
+    drawPoster(232, 108, 34, 46, '#fff8e7', 'carrot');
+    // 小物7: カレンダー
+    drawCalendar(232, 168);
+    // 小物8: 柱の温度計
+    drawThermometer(368, 200);
+    // 小物9: 貼り紙2（しずかにマーク）
+    drawPoster(798, 108, 28, 42, '#e8f8f5', 'quiet');
+    // 小物10: 貼り紙3（まちの緑ポスター）
+    drawPoster(798, 162, 28, 44, '#fef9e7', 'tree');
+
+    // 【修正1】小物11: 大型電光掲示板（一切タイトル等を重ねず、呼ばれた番号だけが大きくくっきり見える！）
+    drawMainLedBoard();
+
+    // 窓口 1・2・3
+    drawCounters();
+
+    // 小物12: 大型壁掛け時計（タップ＆ドラッグで時間が進む！）
+    drawWallClock();
+
+    // 小物13: 自動ドア
+    drawEntranceDoor();
+
+    // 小物14: 観葉植物1
+    drawPlant(42, 344, 'leafy');
+    // 小物15: 絵本ラック
+    drawBookRack(112, 346);
+    // 小物16: ウォーターサーバー
+    drawWaterCooler();
+    // 小物17: 記載台
+    drawWritingDesk(295, 346);
+    // 小物18: ゴミ箱＆リサイクル箱セット
+    drawTrashBins(882, 348);
+    // 小物19: 発券機
+    drawTicketDispenser();
+    // 小物20: 観葉植物2
+    drawPlant(1015, 346, 'palm');
+    // 小物21: 傘立て
+    drawUmbrellaStand(1168, 348);
+  }
+
+  function drawWindow(x, y, w, h, scrollOffset) {
+    ctx.save();
+    roundRect(x, y, w, h, 8);
+    ctx.clip();
+
+    const sky = getSkyColors();
+    const grad = ctx.createLinearGradient(0, y, 0, y + h);
+    grad.addColorStop(0, sky.top);
+    grad.addColorStop(1, sky.bot);
+    ctx.fillStyle = grad;
+    ctx.fillRect(x, y, w, h);
+
+    if (phase === 'closed') {
+      ctx.fillStyle = '#fff3b0';
+      ctx.beginPath();
+      ctx.arc(x + w * 0.72, y + 36, 16, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = sky.top;
+      ctx.beginPath();
+      ctx.arc(x + w * 0.72 + 6, y + 32, 14, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      for (let i = 0; i < 6; i++) {
+        ctx.beginPath();
+        ctx.arc(x + 22 + i * 24, y + 22 + (i % 3) * 18, 2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    } else {
+      const sunNorm = Math.min(1, Math.max(0, (gameTime - 9.0) / 8.0));
+      const sx = x + 26 + sunNorm * (w - 52);
+      const sy = y + 75 - Math.sin(sunNorm * Math.PI) * 46;
+      ctx.fillStyle = phase === 'evening' ? '#ff6d00' : '#ffd166';
+      ctx.beginPath();
+      ctx.arc(sx, sy, 17, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.fillStyle = phase === 'evening'
+      ? 'rgba(255, 220, 185, 0.78)'
+      : (phase === 'closed' ? 'rgba(180, 195, 230, 0.2)' : 'rgba(255, 255, 255, 0.88)');
+    for (const cl of clouds) {
+      const cx = x + ((cl.x + scrollOffset) % (w + 90)) - 35;
+      const cy = y + cl.y;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 14 * cl.s, 0, Math.PI * 2);
+      ctx.arc(cx + 13 * cl.s, cy - 4 * cl.s, 17 * cl.s, 0, Math.PI * 2);
+      ctx.arc(cx + 27 * cl.s, cy, 13 * cl.s, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    if (phase !== 'closed') {
+      ctx.strokeStyle = phase === 'evening' ? '#3d2c2e' : '#5c7a89';
+      ctx.lineWidth = 2;
+      for (const b of birds) {
+        const bx = x + ((b.x + scrollOffset) % (w + 120)) - 30;
+        const by = y + b.y;
+        const wing = Math.sin(b.flap) * 5;
+        ctx.beginPath();
+        ctx.moveTo(bx - 7, by - wing);
+        ctx.quadraticCurveTo(bx - 3, by - 4, bx, by);
+        ctx.quadraticCurveTo(bx + 3, by - 4, bx + 7, by - wing);
+        ctx.stroke();
+      }
+    }
+
+    ctx.fillStyle = phase === 'evening' ? '#7a5230' : (phase === 'closed' ? '#1f2c3d' : '#74c69d');
+    ctx.beginPath();
+    ctx.arc(x + 25, y + h + 4, 34, 0, Math.PI * 2);
+    ctx.arc(x + 75, y + h + 8, 28, 0, Math.PI * 2);
+    ctx.arc(x + w - 25, y + h + 5, 32, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.restore();
+
+    ctx.strokeStyle = '#9c7a54';
+    ctx.lineWidth = 6;
+    roundRect(x, y, w, h, 8);
+    ctx.stroke();
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(x + w * 0.5, y);
+    ctx.lineTo(x + w * 0.5, y + h);
+    ctx.moveTo(x, y + h * 0.55);
+    ctx.lineTo(x + w, y + h * 0.55);
+    ctx.stroke();
+  }
+
+  function drawPoster(x, y, w, h, bg, type) {
+    ctx.fillStyle = bg;
+    ctx.strokeStyle = '#c2a887';
+    ctx.lineWidth = 1.8;
+    roundRect(x, y, w, h, 3);
+    ctx.fill();
+    ctx.stroke();
+    if (type === 'carrot') {
+      ctx.fillStyle = '#f77f00';
+      ctx.beginPath();
+      ctx.moveTo(x + w * 0.5, y + h - 8);
+      ctx.lineTo(x + w * 0.28, y + 16);
+      ctx.lineTo(x + w * 0.72, y + 16);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#52b788';
+      ctx.beginPath();
+      ctx.arc(x + w * 0.5, y + 13, 5, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (type === 'quiet') {
+      ctx.fillStyle = '#4ea8de';
+      ctx.beginPath();
+      ctx.arc(x + w * 0.5, y + h * 0.45, 8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#e63946';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(x + 6, y + 10);
+      ctx.lineTo(x + w - 6, y + h - 10);
+      ctx.stroke();
+    } else {
+      ctx.fillStyle = '#52b788';
+      ctx.beginPath();
+      ctx.arc(x + w * 0.5, y + 18, 9, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#8d6e63';
+      ctx.fillRect(x + w * 0.5 - 2, y + 25, 4, 10);
+    }
+  }
+
+  function drawCalendar(x, y) {
+    ctx.fillStyle = '#ffffff';
+    ctx.strokeStyle = '#b09878';
+    ctx.lineWidth = 1.8;
+    roundRect(x, y, 36, 42, 4);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#e63946';
+    roundRect(x, y, 36, 11, 3);
+    ctx.fill();
+    ctx.fillStyle = '#3d342b';
+    ctx.font = 'bold 17px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(String(dayCount), x + 18, y + 27);
+  }
+
+  function drawThermometer(x, y) {
+    ctx.fillStyle = '#fffdf7';
+    ctx.strokeStyle = '#b09878';
+    ctx.lineWidth = 1.5;
+    roundRect(x, y, 12, 44, 6);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#ef476f';
+    ctx.fillRect(x + 4, y + 14, 4, 20);
+    ctx.beginPath();
+    ctx.arc(x + 6, y + 36, 4, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // 【修正1】タイトルが一切被らない、視認性抜群の大型電光掲示板
+  function drawMainLedBoard() {
+    const x = 384, y = 92, w = 412, h = 84;
+    ctx.fillStyle = '#22252a';
+    ctx.strokeStyle = '#6c757d';
+    ctx.lineWidth = 4;
+    roundRect(x, y, w, h, 10);
+    ctx.fill();
+    ctx.stroke();
+
+    for (let i = 0; i < 3; i++) {
+      const c = COUNTERS[i];
+      const cx = x + 10 + i * 133;
+      const cy = y + 8;
+      const cw = 126;
+      const ch = 68;
+
+      ctx.fillStyle = '#0d0f12';
+      roundRect(cx, cy, cw, ch, 6);
+      ctx.fill();
+
+      // 呼び出し直後の発光枠
+      if (c.flash > 0 && phase !== 'closed') {
+        ctx.strokeStyle = `rgba(255, 234, 0, ${c.flash})`;
+        ctx.lineWidth = 2.5;
+        roundRect(cx + 1, cy + 1, cw - 2, ch - 2, 6);
+        ctx.stroke();
+      }
+
+      // 左上の小さな窓口番号カラーピル
+      ctx.fillStyle = c.color;
+      roundRect(cx + 6, cy + 5, 22, 16, 5);
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 12px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(String(c.id), cx + 17, cy + 13);
+
+      // 呼ばれた番号だけが大きくくっきり表示される！
+      const blinkOn = c.flash <= 0 || Math.floor(c.flash * 10) % 2 === 0;
+      if (blinkOn && phase !== 'closed') {
+        ctx.fillStyle = c.flash > 0 ? '#fff04d' : '#ff9f1c';
+        const str = String(c.number);
+        let fontSize = 28;
+        if (str.length > 10) fontSize = 14;
+        else if (str.length > 7) fontSize = 17;
+        else if (str.length > 4) fontSize = 22;
+        ctx.font = `bold ${fontSize}px monospace`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(str, cx + cw * 0.5, cy + 44);
+      }
+    }
+  }
+
+  function drawCounters() {
+    const baseX = 390, baseY = 182, totalW = 400, totalH = 162;
+
+    ctx.fillStyle = '#e9edc9';
+    roundRect(baseX, baseY, totalW, totalH, 6);
+    ctx.fill();
+
+    for (let i = 0; i < 3; i++) {
+      const c = COUNTERS[i];
+      const bx = baseX + 8 + i * 131;
+      const bw = 122;
+
+      ctx.fillStyle = '#fefae0';
+      roundRect(bx, baseY + 8, bw, 96, 5);
+      ctx.fill();
+
+      // 窓口番号丸プレート
+      ctx.fillStyle = c.color;
+      ctx.beginPath();
+      ctx.arc(bx + 20, baseY + 24, 13, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 16px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(String(c.id), bx + 20, baseY + 24);
+
+      // 窓口の動物係員
+      ctx.save();
+      const clerkBob = Math.sin(c.clerkAnim) * 2.5;
+      ctx.translate(c.x, baseY + 76 + clerkBob);
+
+      ctx.fillStyle = phase === 'noon' ? '#72efdd' : '#90be6d';
+      ctx.strokeStyle = '#3d405b';
+      ctx.lineWidth = 2;
+      roundRect(-18, -6, 36, 26, 9);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.save();
+      ctx.translate(0, -20);
+      drawAnimalFace(c.clerkSpecies, 18, 0, 'normal', Math.sin(c.clerkAnim * 1.7) > 0.96);
+      ctx.restore();
+
+      const pageFlip = Math.sin(c.clerkAnim * 1.8) * 4;
+      ctx.fillStyle = '#ffffff';
+      ctx.strokeStyle = '#adb5bd';
+      ctx.lineWidth = 1.4;
+      ctx.fillRect(-22, 12, 22, 13);
+      ctx.strokeRect(-22, 12, 22, 13);
+      ctx.fillRect(-18 + pageFlip * 0.4, 9, 18, 12);
+      ctx.strokeRect(-18 + pageFlip * 0.4, 9, 18, 12);
+
+      const stampY = c.stampAnim > 0 ? Math.sin(c.stampAnim * Math.PI) * -12 : 0;
+      ctx.fillStyle = '#e63946';
+      roundRect(10, 4 + stampY, 8, 15, 3);
+      ctx.fill();
+
+      ctx.restore();
+
+      // 昼のお昼休み雰囲気：おにぎり＆お茶プレート
+      if (phase === 'noon' && i === 1) {
+        ctx.fillStyle = '#fff3b0';
+        ctx.strokeStyle = '#e09f3e';
+        ctx.lineWidth = 2;
+        roundRect(bx + 74, baseY + 60, 42, 34, 6);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#ffffff';
+        ctx.strokeStyle = '#555';
+        ctx.lineWidth = 1.3;
+        ctx.beginPath();
+        ctx.moveTo(bx + 88, baseY + 68);
+        ctx.lineTo(bx + 79, baseY + 85);
+        ctx.lineTo(bx + 97, baseY + 85);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#2b2d42';
+        ctx.fillRect(bx + 84, baseY + 79, 8, 6);
+        ctx.fillStyle = '#80ed99';
+        roundRect(bx + 101, baseY + 73, 10, 13, 2);
+        ctx.fill();
+      }
+
+      // 夜・閉庁時はガラガラとシャッターが閉まる
+      if (shutterProgress > 0) {
+        const sh = 100 * shutterProgress;
+        ctx.fillStyle = '#adb5bd';
+        ctx.fillRect(bx, baseY + 6, bw, sh);
+        ctx.strokeStyle = '#6c757d';
+        ctx.lineWidth = 1.5;
+        for (let sy = baseY + 14; sy < baseY + 6 + sh; sy += 10) {
+          ctx.beginPath();
+          ctx.moveTo(bx, sy);
+          ctx.lineTo(bx + bw, sy);
+          ctx.stroke();
+        }
+      }
+    }
+
+    // 木製カウンター台
+    ctx.fillStyle = '#b08968';
+    ctx.strokeStyle = '#7f5539';
+    ctx.lineWidth = 3;
+    roundRect(baseX - 6, baseY + 102, totalW + 12, 58, 6);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#ddb892';
+    roundRect(baseX - 10, baseY + 98, totalW + 20, 12, 5);
+    ctx.fill();
+    ctx.stroke();
+  }
+
+  function drawWallClock() {
+    const { x, y, r } = CLOCK;
+    ctx.save();
+    ctx.translate(x, y);
+
+    // さわって回せる光リング＋現在の段階（30回呼び出しゲージ）が外周で視覚的に分かるリング
+    const pulse = 0.5 + 0.5 * Math.sin(performance.now() * 0.004);
+    ctx.strokeStyle = draggingClock
+      ? 'rgba(255, 183, 3, 0.9)'
+      : `rgba(255, 195, 70, ${0.22 + pulse * 0.25})`;
+    ctx.lineWidth = draggingClock ? 9 : 6;
+    ctx.beginPath();
+    ctx.arc(0, 0, r + 9, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // 30回呼び出し進行アーク（時計の外周にさりげなく進み具合が見える）
+    if (phase !== 'closed' && stageCallsCount > 0) {
+      const prog = Math.min(1, stageCallsCount / CALLS_PER_STAGE);
+      ctx.strokeStyle = phase === 'evening' ? '#ff6d00' : (phase === 'noon' ? '#4ea8de' : '#52b788');
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.arc(0, 0, r + 9, -Math.PI * 0.5, -Math.PI * 0.5 + prog * Math.PI * 2);
+      ctx.stroke();
+    }
+
+    // 時計の枠
+    ctx.fillStyle = '#fffdf9';
+    ctx.strokeStyle = '#8d5b4c';
+    ctx.lineWidth = 7;
+    ctx.beginPath();
+    ctx.arc(0, 0, r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // 時間帯の色分け扇形（朝9-12水色 / 昼12-3:30黄色 / 夕3:30-5橙色）
+    const arcSegments = [
+      { a0: Math.PI, a1: Math.PI * 1.5, col: 'rgba(136, 212, 247, 0.34)' },
+      { a0: -Math.PI * 0.5, a1: Math.PI / 12, col: 'rgba(255, 214, 102, 0.36)' },
+      { a0: Math.PI / 12, a1: Math.PI / 3, col: 'rgba(255, 138, 91, 0.46)' }
+    ];
+    for (const seg of arcSegments) {
+      ctx.fillStyle = seg.col;
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.arc(0, 0, r - 6, seg.a0, seg.a1);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // 12個の目盛り（5時の閉庁位置は赤い丸印）
+    for (let i = 1; i <= 12; i++) {
+      const ang = (i / 12) * Math.PI * 2 - Math.PI * 0.5;
+      const mx = Math.cos(ang) * (r - 11);
+      const my = Math.sin(ang) * (r - 11);
+      ctx.fillStyle = i === 5 ? '#e63946' : '#5c4738';
+      ctx.beginPath();
+      ctx.arc(mx, my, (i % 3 === 0 || i === 5) ? 4 : 2.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // 短針・長針
+    const hourAngle = ((gameTime % 12) / 12) * Math.PI * 2 - Math.PI * 0.5;
+    const minuteAngle = ((gameTime % 1) * 12 / 12) * Math.PI * 2 - Math.PI * 0.5;
+
+    ctx.strokeStyle = '#3d2c2e';
+    ctx.lineCap = 'round';
+    ctx.lineWidth = 5;
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(Math.cos(hourAngle) * (r * 0.52), Math.sin(hourAngle) * (r * 0.52));
+    ctx.stroke();
+
+    ctx.strokeStyle = '#e76f51';
+    ctx.lineWidth = 3.5;
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(Math.cos(minuteAngle) * (r * 0.76), Math.sin(minuteAngle) * (r * 0.76));
+    ctx.stroke();
+
+    ctx.fillStyle = '#3d2c2e';
+    ctx.beginPath();
+    ctx.arc(0, 0, 5, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  function drawEntranceDoor() {
+    const x = 1030, y = 120, w = 126, h = 224;
+    const sky = getSkyColors();
+    ctx.fillStyle = sky.bot;
+    ctx.fillRect(x, y, w, h);
+    ctx.fillStyle = '#c9cba3';
+    ctx.fillRect(x, y + h - 50, w, 50);
+
+    const slide = doorOpenAmount * 46;
+    ctx.fillStyle = 'rgba(210, 238, 248, 0.62)';
+    ctx.strokeStyle = '#6c757d';
+    ctx.lineWidth = 3;
+    ctx.fillRect(x, y, w * 0.5 - slide, h);
+    ctx.strokeRect(x, y, w * 0.5 - slide, h);
+    ctx.fillRect(x + w * 0.5 + slide, y, w * 0.5 - slide, h);
+    ctx.strokeRect(x + w * 0.5 + slide, y, w * 0.5 - slide, h);
+
+    ctx.strokeStyle = '#495057';
+    ctx.lineWidth = 5;
+    ctx.strokeRect(x, y, w, h);
+  }
+
+  function drawPlant(x, y, style) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.fillStyle = '#40916c';
+    for (let i = -2; i <= 2; i++) {
+      ctx.save();
+      ctx.translate(0, -34);
+      ctx.rotate(i * 0.34);
+      ctx.beginPath();
+      ctx.ellipse(0, -24, style === 'palm' ? 8 : 13, 26, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+    ctx.fillStyle = '#d4a373';
+    ctx.strokeStyle = '#8d5b4c';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(-18, -32);
+    ctx.lineTo(18, -32);
+    ctx.lineTo(13, 0);
+    ctx.lineTo(-13, 0);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawBookRack(x, y) {
+    ctx.fillStyle = '#d4a373';
+    ctx.strokeStyle = '#8d5b4c';
+    ctx.lineWidth = 2;
+    roundRect(x - 26, y - 58, 52, 58, 5);
+    ctx.fill();
+    ctx.stroke();
+    const cols = ['#ff6b6b', '#4ecdc4', '#ffd166', '#8338ec'];
+    for (let i = 0; i < 4; i++) {
+      ctx.fillStyle = cols[i];
+      roundRect(x - 20 + i * 10, y - 50 + (i % 2) * 18, 11, 18, 2);
+      ctx.fill();
+    }
+  }
+
+  function drawWaterCooler() {
+    const x = COOLER.x, y = 346;
+    ctx.fillStyle = '#f8f9fa';
+    ctx.strokeStyle = '#adb5bd';
+    ctx.lineWidth = 2;
+    roundRect(x - 20, y - 56, 40, 56, 5);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = 'rgba(114, 221, 247, 0.65)';
+    ctx.strokeStyle = '#48cae4';
+    roundRect(x - 16, y - 96, 32, 40, 10);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#ffffff';
+    for (const wb of waterBubbles) {
+      ctx.globalAlpha = Math.max(0, wb.life);
+      ctx.beginPath();
+      ctx.arc(wb.x, wb.y, wb.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function drawWritingDesk(x, y) {
+    ctx.fillStyle = '#c9ada7';
+    ctx.strokeStyle = '#7f5539';
+    ctx.lineWidth = 2;
+    roundRect(x - 28, y - 52, 56, 52, 4);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(x - 18, y - 56, 22, 6);
+    ctx.strokeStyle = '#e63946';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(x + 12, y - 54);
+    ctx.lineTo(x + 18, y - 66);
+    ctx.stroke();
+  }
+
+  function drawTrashBins(x, y) {
+    for (let i = 0; i < 2; i++) {
+      const bx = x + i * 26;
+      ctx.fillStyle = i === 0 ? '#90be6d' : '#577590';
+      roundRect(bx - 11, y - 40, 22, 40, 4);
+      ctx.fill();
+      ctx.fillStyle = '#e9ecef';
+      roundRect(bx - 12, y - 44, 24, 8, 3);
+      ctx.fill();
+    }
+  }
+
+  function drawTicketDispenser() {
+    const x = DISPENSER.x, y = 356;
+    ctx.fillStyle = '#e63946';
+    ctx.strokeStyle = '#9d0208';
+    ctx.lineWidth = 2.5;
+    roundRect(x - 24, y - 68, 48, 68, 8);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#caf0f8';
+    roundRect(x - 16, y - 58, 32, 20, 4);
+    ctx.fill();
+
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(x - 9, y - 28, 18, 16);
+    ctx.strokeStyle = '#adb5bd';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(x - 9, y - 28, 18, 16);
+  }
+
+  function drawUmbrellaStand(x, y) {
+    ctx.fillStyle = '#6c757d';
+    roundRect(x - 13, y - 34, 26, 34, 4);
+    ctx.fill();
+    ctx.strokeStyle = '#ff595e';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(x - 5, y - 34);
+    ctx.lineTo(x - 8, y - 52);
+    ctx.stroke();
+    ctx.strokeStyle = '#1982c4';
+    ctx.beginPath();
+    ctx.moveTo(x + 5, y - 34);
+    ctx.lineTo(x + 8, y - 50);
+    ctx.stroke();
+  }
+
+  // =========================================================================
+  // 夕方の橙色照明・夜の薄暗さオーバーレイ
+  // =========================================================================
+  function drawLightingOverlay() {
+    if (phase === 'evening') {
+      const t = Math.min(1, Math.max(0, (gameTime - STAGE_TIMES.eveningStart) / 1.2));
+      ctx.fillStyle = `rgba(255, 128, 32, ${0.18 + t * 0.14})`;
+      ctx.fillRect(-300, -200, STAGE_W + 600, STAGE_H + 400);
+    } else if (phase === 'closed') {
+      ctx.fillStyle = 'rgba(25, 32, 62, 0.28)';
+      ctx.fillRect(-300, -200, STAGE_W + 600, STAGE_H + 400);
+    }
+  }
+
+  // =========================================================================
+  // 【修正1】画面左上の小さなタイトル看板 ＆ 蓄積要素(a): 窓口へ行った動物の記録バー
+  // （電光掲示板 y=92〜176 とは完全に分離し、一切重ならない！）
+  // =========================================================================
+  function drawTopBarAndCornerTitle() {
+    ctx.save();
+
+    // 1. 画面左上隅の小さな木製タイトル看板（x:16〜212, y:10〜64）
+    ctx.fillStyle = '#7f5539';
+    ctx.strokeStyle = '#4a301d';
+    ctx.lineWidth = 3;
+    roundRect(16, 10, 198, 54, 12);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#fff8e7';
+    roundRect(22, 16, 186, 42, 8);
+    ctx.fill();
+    ctx.fillStyle = '#4a301d';
+    ctx.font = 'bold 17px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('終わらない番号待ち', 115, 37);
+
+    // 2. 呼ばれて窓口へ行った動物の記録トレイ（x:224〜992, y:10〜64）
+    ctx.fillStyle = 'rgba(255, 250, 238, 0.94)';
+    ctx.strokeStyle = '#c4a77d';
+    ctx.lineWidth = 3;
+    roundRect(224, 10, 768, 54, 15);
+    ctx.fill();
+    ctx.stroke();
+
+    // 累計数バッジ
+    ctx.fillStyle = '#4ea8de';
+    roundRect(232, 17, 88, 40, 10);
+    ctx.fill();
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 20px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(`🐾 ${servedRecord.length}`, 276, 38);
+
+    // 溜まっていく小さい動物たちの顔アイコン（44匹までトレイに並び、それ以上も最新シフト＋数字で蓄積）
+    const maxSlots = 44;
+    const startIdx = Math.max(0, servedRecord.length - maxSlots);
+    for (let i = startIdx; i < servedRecord.length; i++) {
+      const slot = i - startIdx;
+      const pos = getRecordSlotPosition(slot);
+      ctx.save();
+      ctx.translate(pos.x, pos.y);
+      drawAnimalFace(servedRecord[i], 9, 0, 'normal', false);
+      ctx.restore();
+    }
+
+    // 飛んでいる途中のミニアイコン
+    for (const fb of flyingBadges) {
+      const t = fb.t;
+      const x = fb.sx + (fb.tx - fb.sx) * t;
+      const y = fb.sy + (fb.ty - fb.sy) * t - Math.sin(t * Math.PI) * 55;
+      ctx.save();
+      ctx.translate(x, y);
+      drawAnimalFace(fb.speciesIdx, 13 - t * 4, 0, 'normal', false);
+      ctx.restore();
+    }
+
+    // 3. 右上：現在の時間帯アイコン＋何日目バッジ ＆ 音ON/OFFボタン
+    ctx.fillStyle = 'rgba(255, 250, 238, 0.94)';
+    ctx.strokeStyle = '#c4a77d';
+    ctx.lineWidth = 3;
+    roundRect(1002, 10, 114, 54, 15);
+    ctx.fill();
+    ctx.stroke();
+    const phaseEmoji = phase === 'morning' ? '🌅' : (phase === 'noon' ? '☀️' : (phase === 'evening' ? '🌇' : '🌙'));
+    ctx.fillStyle = '#e76f51';
+    ctx.font = 'bold 21px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(`${phaseEmoji} ${dayCount}`, 1059, 38);
+
+    roundRect(1126, 10, 58, 54, 15);
+    ctx.fillStyle = soundEnabled ? '#fffdf7' : '#e9ecef';
+    ctx.fill();
+    ctx.stroke();
+    ctx.font = '23px sans-serif';
+    ctx.fillText(soundEnabled ? '🔊' : '🔇', 1155, 38);
+
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // 時々出る『あと 999,999 人待ち』の途方もない絵＋数字ポップアップ
+  // （電光掲示板を隠さないよう、カウンター手前の床案内マット付近 y=392 に表示）
+  // =========================================================================
+  function drawAbsurdWaitBanner() {
+    if (!absurdBanner.active) return;
+    const pop = Math.min(1, (3.4 - absurdBanner.timer) * 6, absurdBanner.timer * 4);
+    ctx.save();
+    ctx.translate(590, 396 - (1 - pop) * 20);
+    ctx.globalAlpha = Math.max(0, pop);
+
+    ctx.fillStyle = '#fff3b0';
+    ctx.strokeStyle = '#e63946';
+    ctx.lineWidth = 3.5;
+    roundRect(-225, -27, 450, 54, 18);
+    ctx.fill();
+    ctx.stroke();
+
+    for (let i = 0; i < absurdBanner.crowdIcons.length; i++) {
+      ctx.save();
+      ctx.translate(-190 + i * 22, 0);
+      drawAnimalFace(absurdBanner.crowdIcons[i], 8.5, 0, 'normal', false);
+      ctx.restore();
+    }
+
+    ctx.fillStyle = '#d62828';
+    ctx.font = 'bold 22px monospace';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(`⏳ ${absurdBanner.waitCountStr}`, -42, 0);
+
+    ctx.fillStyle = '#5c4738';
+    ctx.font = 'bold 13px sans-serif';
+    ctx.fillText('にんまち', 152, 12);
+
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // 【修正3】自分の番号札：右下で場面を覆わないコンパクト表示 ＆ タップ時のみ大拡大
+  // ＆ 番号が増える時に札がキラッと光って数字が変わる演出付き！
+  // =========================================================================
+  function drawMyTicket() {
+    const z = ticketZoom;
+
+    // 拡大時のみ背景を暗くする
+    if (z > 0.02) {
+      ctx.fillStyle = `rgba(25, 20, 18, ${z * 0.44})`;
+      ctx.fillRect(-300, -200, STAGE_W + 600, STAGE_H + 400);
+    }
+
+    const shockX = myPawShock > 0 ? Math.sin(myPawShock * 45) * 8 * myPawShock : 0;
+    const glowScale = 1 + Math.sin(ticketGlowAnim * Math.PI) * 0.11;
+    const closedDropY = (phase === 'closed' && zukkokkeProgress > 0) ? zukkokkeProgress * 45 : 0;
+    const closedRot = (phase === 'closed' && zukkokkeProgress > 0) ? -0.45 * zukkokkeProgress : -0.04;
+
+    // 通常時は右下隅にコンパクト配置 (幅156×高さ148、椅子の動物たちを覆わない！)
+    // タップ時(z=1)は中央に大きく拡大 (幅560×高さ480)
+    const cx = (1104 + shockX) * (1 - z) + 600 * z;
+    const cy = (706 + closedDropY) * (1 - z) + 410 * z;
+    const w = 156 * (1 - z) + 560 * z;
+    const h = 148 * (1 - z) + 480 * z;
+    const rot = closedRot * (1 - z);
+
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(rot);
+    ctx.scale(glowScale, glowScale);
+
+    // 番号書き換わり時の黄金ハロー発光エフェクト！
+    if (ticketGlowAnim > 0.01) {
+      const grad = ctx.createRadialGradient(0, 0, w * 0.2, 0, 0, w * 0.95);
+      grad.addColorStop(0, `rgba(255, 230, 80, ${0.75 * ticketGlowAnim})`);
+      grad.addColorStop(0.6, `rgba(255, 180, 30, ${0.38 * ticketGlowAnim})`);
+      grad.addColorStop(1, 'rgba(255, 180, 30, 0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(0, 0, w * 0.95, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // 蓄積された古い番号札の束（上書きされるほど重なって見える）
+    const visibleLayers = Math.min(ticketHistory.length, z > 0.5 ? 10 : 6);
+    for (let i = visibleLayers; i >= 1; i--) {
+      const offX = -i * (1.6 + z * 3.5);
+      const offY = -i * (1.8 + z * 3.2);
+      ctx.fillStyle = i % 2 === 0 ? '#f3ead8' : '#ebe0ca';
+      ctx.strokeStyle = '#b8a68e';
+      ctx.lineWidth = 1.5;
+      roundRect(-w * 0.5 + offX, -h * 0.5 + offY, w, h, 11 + z * 9);
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    // 一番上の現在の番号札カード
+    const flipScaleY = 1 - Math.sin(ticketFlipAnim * Math.PI) * 0.14;
+    ctx.save();
+    ctx.scale(1, flipScaleY);
+
+    // 発光中はカード自体も明るく輝く
+    ctx.fillStyle = ticketGlowAnim > 0.2 ? '#fffbe0' : '#fffdf7';
+    ctx.strokeStyle = ticketGlowAnim > 0.2 ? '#ffb703' : '#8d5b4c';
+    ctx.lineWidth = (ticketGlowAnim > 0.2 ? 4.5 : 3) + z * 1.5;
+    roundRect(-w * 0.5, -h * 0.5, w, h, 11 + z * 9);
+    ctx.fill();
+    ctx.stroke();
+
+    // 上部の赤いチケットヘッダー帯（虫眼鏡アイコンでタップ拡大できることも直感化）
+    const headerH = 26 + z * 32;
+    ctx.fillStyle = '#e63946';
+    roundRect(-w * 0.5 + 6, -h * 0.5 + 6, w - 12, headerH, 8);
+    ctx.fill();
+    ctx.fillStyle = '#ffffff';
+    ctx.font = `bold ${Math.round(13 + z * 16)}px sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const hintIcon = z < 0.3 ? ' 🔍' : '';
+    ctx.fillText(`🎫 ×${ticketHistory.length + 1}${hintIcon}`, 0, -h * 0.5 + 6 + headerH * 0.52);
+
+    // 上書きされてきた過去の取り消し番号（二重線で上に溜まって見える）
+    const recentCount = z > 0.5 ? 4 : 1;
+    const recentStart = Math.max(0, ticketHistory.length - recentCount);
+    let histY = -h * 0.5 + 45 + z * 54;
+    for (let i = recentStart; i < ticketHistory.length; i++) {
+      const oldStr = formatBigNumber(ticketHistory[i]);
+      ctx.fillStyle = '#9e9589';
+      const hf = Math.round(10 + z * 12);
+      ctx.font = `bold ${hf}px monospace`;
+      ctx.fillText(oldStr, 0, histY);
+      const tw = Math.min(w - 20, ctx.measureText(oldStr).width + 8);
+      ctx.strokeStyle = '#e63946';
+      ctx.lineWidth = 1.6 + z * 0.6;
+      ctx.beginPath();
+      ctx.moveTo(-tw * 0.5, histY);
+      ctx.lineTo(tw * 0.5, histY);
+      ctx.stroke();
+      histY += 14 + z * 20;
+    }
+
+    // 現在の途方もない自分の番号（光って書き換わった直後は赤金色に強調！）
+    const numStr = formatBigNumber(myTicketNumber);
+    ctx.fillStyle = ticketGlowAnim > 0.25 ? '#d62828' : '#2b211e';
+    let mainFont = z > 0.5 ? 48 : 16;
+    if (numStr.length > 11) mainFont = z > 0.5 ? 38 : 13.5;
+    if (numStr.length > 15) mainFont = z > 0.5 ? 29 : 11;
+    if (numStr.length > 20) mainFont = z > 0.5 ? 22 : 9.5;
+    ctx.font = `bold ${mainFont}px monospace`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const mainY = z > 0.5 ? 42 : 13;
+    ctx.fillText(numStr, 0, mainY);
+
+    // 番号の下の「ばん」
+    ctx.fillStyle = '#e63946';
+    ctx.font = `bold ${Math.round(11 + z * 14)}px sans-serif`;
+    ctx.fillText('ばん', 0, mainY + 21 + z * 28);
+
+    // 右下のめくれる角
+    const curl = 18 + z * 38;
+    ctx.fillStyle = '#f2e5ce';
+    ctx.beginPath();
+    ctx.moveTo(w * 0.5, h * 0.5 - curl);
+    ctx.lineTo(w * 0.5 - curl, h * 0.5);
+    ctx.lineTo(w * 0.5 - curl, h * 0.5 - curl);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // 番号札フラッシュオーバーレイ
+    if (ticketGlowAnim > 0.35) {
+      ctx.fillStyle = `rgba(255, 245, 160, ${(ticketGlowAnim - 0.35) * 0.7})`;
+      roundRect(-w * 0.5, -h * 0.5, w, h, 11 + z * 9);
+      ctx.fill();
+    }
+
+    ctx.restore();
+
+    // 番号札を持っている自分の可愛い前足2つ（コンパクトサイズに合わせて調整）
+    const pawR = 14 + z * 20;
+    for (const s of [-1, 1]) {
+      ctx.fillStyle = '#fff5e4';
+      ctx.strokeStyle = '#7a5c58';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.arc(s * (w * 0.34), h * 0.49, pawR, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#ffb3c1';
+      ctx.beginPath();
+      ctx.arc(s * (w * 0.34), h * 0.49 + 2, pawR * 0.36, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // ニアミス時の汗マーク
+    if (myPawShock > 0) {
+      ctx.fillStyle = '#4ea8de';
+      ctx.font = `bold ${Math.round(22 + z * 10)}px sans-serif`;
+      ctx.fillText('💦', w * 0.44, -h * 0.44);
+    }
+
+    ctx.restore();
+
+    // 拡大時の閉じる(×)丸ボタン
+    if (z > 0.75) {
+      ctx.save();
+      ctx.fillStyle = '#e63946';
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.arc(855, 165, 28, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 28px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('×', 855, 166);
+      ctx.restore();
+    }
+  }
+
+  // =========================================================================
+  // 夜・閉庁時の『本日の受付は終了しました』札と翌日への案内
+  // =========================================================================
+  function drawClosedSignOverlay() {
+    if (phase !== 'closed' || signDropProgress <= 0) return;
+
+    const bounce = signDropProgress < 1
+      ? Math.sin(signDropProgress * Math.PI * 0.5)
+      : 1 + Math.sin((closedTimer - 0.65) * 7) * Math.exp(-(closedTimer - 0.65) * 3) * 0.06;
+
+    const signY = -220 + 490 * bounce;
+
+    ctx.save();
+    ctx.strokeStyle = '#8d5b4c';
+    ctx.lineWidth = 5;
+    ctx.beginPath();
+    ctx.moveTo(420, 0);
+    ctx.lineTo(420, signY - 70);
+    ctx.moveTo(780, 0);
+    ctx.lineTo(780, signY - 70);
+    ctx.stroke();
+
+    ctx.translate(600, signY);
+
+    ctx.fillStyle = '#fffdf7';
+    ctx.strokeStyle = '#9d0208';
+    ctx.lineWidth = 9;
+    roundRect(-305, -95, 610, 190, 24);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.font = '46px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('🌙   ❌   🙇', 0, -40);
+
+    ctx.fillStyle = '#9d0208';
+    ctx.font = 'bold 34px sans-serif';
+    ctx.fillText('本日の受付は終了しました', 0, 26);
+
+    ctx.restore();
+
+    // ずっこけ完了後：タップで翌日へ進む太陽アイコンボタン
+    if (closedTimer > 1.0) {
+      const pulse = 1 + Math.sin(closedTimer * 5) * 0.05;
+      ctx.save();
+      ctx.translate(600, 705);
+      ctx.scale(pulse, pulse);
+      ctx.fillStyle = '#ffd166';
+      ctx.strokeStyle = '#e76f51';
+      ctx.lineWidth = 5;
+      roundRect(-145, -38, 290, 76, 38);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#5c3a21';
+      ctx.font = 'bold 30px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('👆  🌅  👉  ☀️', 0, 2);
+      ctx.restore();
+    }
+  }
+
+  // =========================================================================
+  // 全体レンダリング
+  // =========================================================================
+  function render() {
+    const ww = window.innerWidth;
+    const wh = window.innerHeight;
+    ctx.clearRect(0, 0, ww, wh);
+
+    ctx.save();
+    ctx.translate(viewOffsetX, viewOffsetY);
+    ctx.scale(viewScale, viewScale);
+
+    // 1. 待合室の背景・窓口3つ・大型電光掲示板・室内小物21個
+    drawRoomAndProps();
+
+    // 2. 椅子27脚と動物たち（Y座標で奥から手前へソートして描画）
+    const renderables = [];
+    for (const ch of CHAIRS) {
+      renderables.push({ y: ch.y - 2, type: 'chair', obj: ch });
+    }
+    for (const a of animals) {
+      renderables.push({ y: a.y, type: 'animal', obj: a });
+    }
+    renderables.sort((p, q) => p.y - q.y);
+
+    for (const item of renderables) {
+      if (item.type === 'chair') drawChair(item.obj);
+      else drawFullAnimal(item.obj);
+    }
+
+    // 3. 夕方・夜の照明オーバーレイ
+    drawLightingOverlay();
+
+    // 4. 時々出る『あと 999,999 人待ち』表示（掲示板を邪魔しない位置）
+    drawAbsurdWaitBanner();
+
+    // 5. 左上隅の小さなタイトル看板 ＆ 上部の「窓口へ行った動物の記録」蓄積バー
+    drawTopBarAndCornerTitle();
+
+    // 6. 右下のコンパクトな自分の番号札（光って書き換わる演出＋タップで大拡大）
+    drawMyTicket();
+
+    // 7. パーティクル（番号札のキラキラ発光も含め前面にも綺麗に描画）
+    for (const pt of particles) {
+      ctx.globalAlpha = Math.max(0, pt.life);
+      ctx.fillStyle = pt.color;
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, pt.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+
+    // 8. 閉庁時の『本日の受付は終了しました』札
+    drawClosedSignOverlay();
+
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // アニメーションループ起動
+  // =========================================================================
+  function loop(now) {
+    const dt = Math.min(0.05, Math.max(0.001, (now - lastTimestamp) / 1000));
+    lastTimestamp = now;
+    update(dt);
+    render();
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
