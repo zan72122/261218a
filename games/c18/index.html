@@ -1,0 +1,3071 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<title>村人をドラッグすると効果音になる</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #1b2234;
+    touch-action: none;
+    font-family: "Hiragino Maru Gothic ProN", "Rounded Mplus 1c", sans-serif;
+  }
+  canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    touch-action: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="gameCanvas"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  // --- 決定論的疑似乱数 (mulberry32) ---
+  function mulberry32(seed) {
+    let a = seed >>> 0;
+    return function() {
+      a |= 0;
+      a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  const rng = mulberry32(20261218);
+
+  // --- キャンバス設定 (基準論理サイズ 1180 x 820) ---
+  const canvas = document.getElementById('gameCanvas');
+  const ctx = canvas.getContext('2d');
+  const W = 1180;
+  const H = 820;
+  let viewScale = 1;
+  let viewOffsetX = 0;
+  let viewOffsetY = 0;
+  let dpr = 1;
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const cw = window.innerWidth;
+    const ch = window.innerHeight;
+    canvas.width = Math.floor(cw * dpr);
+    canvas.height = Math.floor(ch * dpr);
+    viewScale = Math.min(cw / W, ch / H);
+    viewOffsetX = (cw - W * viewScale) * 0.5;
+    viewOffsetY = (ch - H * viewScale) * 0.5;
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // --- 補間ユーティリティ ---
+  function lerp(a, b, t) { return a + (b - a) * t; }
+  function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
+  function hexToRgb(hex) {
+    const n = parseInt(hex.slice(1), 16);
+    return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+  }
+  function lerpColor(c1, c2, t) {
+    const a = hexToRgb(c1), b = hexToRgb(c2);
+    const r = Math.round(lerp(a[0], b[0], t));
+    const g = Math.round(lerp(a[1], b[1], t));
+    const bl = Math.round(lerp(a[2], b[2], t));
+    return `rgb(${r},${g},${bl})`;
+  }
+  function multiStageColor(colors, phaseValue) {
+    // phaseValue: 0=朝, 1=昼, 2=夕方, 3=夜
+    const p = clamp(phaseValue, 0, 3);
+    const idx = Math.min(2, Math.floor(p));
+    const frac = p - idx;
+    return lerpColor(colors[idx], colors[idx + 1], frac);
+  }
+
+  // --- WebAudio フォルマント合成（「村人の声」で効果音を表現） ---
+  let audioCtx = null;
+  let masterGain = null;
+
+  const VOWELS = {
+    a: [800, 1200, 2500],
+    i: [300, 2250, 2900],
+    u: [330, 820, 2300],
+    e: [500, 1880, 2550],
+    o: [460, 840, 2400],
+    n: [270, 980, 2100]
+  };
+
+  let noiseBuffer = null;
+  function ensureAudio() {
+    if (!audioCtx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return false;
+      audioCtx = new AC();
+      masterGain = audioCtx.createGain();
+      masterGain.gain.value = 0.68;
+      masterGain.connect(audioCtx.destination);
+
+      const len = audioCtx.sampleRate * 1.5;
+      noiseBuffer = audioCtx.createBuffer(1, len, audioCtx.sampleRate);
+      const data = noiseBuffer.getChannelData(0);
+      const nRng = mulberry32(778899);
+      for (let i = 0; i < len; i++) {
+        data[i] = nRng() * 2 - 1;
+      }
+    }
+    if (audioCtx.state === 'suspended') {
+      audioCtx.resume();
+    }
+    return true;
+  }
+
+  function playVocalSyllable(opts) {
+    if (!audioCtx) return;
+    const now = audioCtx.currentTime + (opts.delay || 0);
+    const dur = opts.dur || 0.2;
+    const f0 = opts.f0 || 220;
+    const fEnd = opts.fEnd || f0;
+    const vowelStart = VOWELS[opts.vowel || 'a'];
+    const vowelEnd = VOWELS[opts.vowelEnd || opts.vowel || 'a'];
+    const vol = (opts.vol === undefined ? 0.28 : opts.vol);
+    const vibDepth = opts.vib !== undefined ? opts.vib : 5.5;
+    const vibRate = opts.vibRate || 5.8;
+    const creaky = opts.creaky || false;
+
+    const osc1 = audioCtx.createOscillator();
+    const osc2 = audioCtx.createOscillator();
+    osc1.type = 'sawtooth';
+    osc2.type = 'triangle';
+
+    osc1.frequency.setValueAtTime(f0, now);
+    osc1.frequency.exponentialRampToValueAtTime(Math.max(45, fEnd), now + dur);
+    osc2.frequency.setValueAtTime(f0 * (creaky ? 0.502 : 1.003), now);
+    osc2.frequency.exponentialRampToValueAtTime(Math.max(45, fEnd * (creaky ? 0.502 : 1.003)), now + dur);
+
+    const vib = audioCtx.createOscillator();
+    const vibGain = audioCtx.createGain();
+    vib.frequency.setValueAtTime(vibRate, now);
+    vibGain.gain.setValueAtTime(vibDepth, now);
+    vib.connect(vibGain);
+    vibGain.connect(osc1.frequency);
+    vibGain.connect(osc2.frequency);
+
+    const srcMix = audioCtx.createGain();
+    srcMix.gain.setValueAtTime(0.55, now);
+    osc1.connect(srcMix);
+    osc2.connect(srcMix);
+
+    const formantSum = audioCtx.createGain();
+    const fWeights = [1.0, 0.72, 0.28];
+    const fQs = [5.5, 7.5, 9.0];
+    for (let i = 0; i < 3; i++) {
+      const bp = audioCtx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.Q.setValueAtTime(fQs[i], now);
+      bp.frequency.setValueAtTime(vowelStart[i], now);
+      bp.frequency.exponentialRampToValueAtTime(vowelEnd[i], now + dur);
+      const fg = audioCtx.createGain();
+      fg.gain.setValueAtTime(fWeights[i], now);
+      srcMix.connect(bp);
+      bp.connect(fg);
+      fg.connect(formantSum);
+    }
+
+    const env = audioCtx.createGain();
+    const atk = Math.min(0.025, dur * 0.25);
+    const rel = Math.min(0.07, dur * 0.4);
+    env.gain.setValueAtTime(0.0001, now);
+    env.gain.linearRampToValueAtTime(vol, now + atk);
+    env.gain.setValueAtTime(vol * 0.88, Math.max(now + atk, now + dur - rel));
+    env.gain.exponentialRampToValueAtTime(0.0001, now + dur + 0.015);
+
+    formantSum.connect(env);
+    env.connect(masterGain);
+
+    osc1.start(now);
+    osc2.start(now);
+    vib.start(now);
+    osc1.stop(now + dur + 0.03);
+    osc2.stop(now + dur + 0.03);
+    vib.stop(now + dur + 0.03);
+
+    if (opts.consonant && noiseBuffer) {
+      const nSrc = audioCtx.createBufferSource();
+      nSrc.buffer = noiseBuffer;
+      const nFilter = audioCtx.createBiquadFilter();
+      nFilter.type = 'bandpass';
+      let cFreq = 1800, cQ = 2.5, cDur = 0.035, cVol = vol * 0.5;
+      if (opts.consonant === 'p' || opts.consonant === 'b') {
+        cFreq = 750; cQ = 1.8; cDur = 0.024; cVol = vol * 0.55;
+      } else if (opts.consonant === 'k' || opts.consonant === 'g') {
+        cFreq = 1550; cQ = 3.0; cDur = 0.03; cVol = vol * 0.5;
+      } else if (opts.consonant === 'sh' || opts.consonant === 'j') {
+        cFreq = 2600; cQ = 2.0; cDur = Math.min(dur * 0.75, 0.24); cVol = vol * 0.42;
+      } else if (opts.consonant === 'ch' || opts.consonant === 'ts') {
+        cFreq = 3600; cQ = 3.2; cDur = 0.048; cVol = vol * 0.52;
+      } else if (opts.consonant === 'f' || opts.consonant === 'w') {
+        cFreq = 950; cQ = 1.6; cDur = Math.min(dur * 0.85, 0.35); cVol = vol * 0.32;
+      }
+      nFilter.frequency.setValueAtTime(cFreq, now);
+      nFilter.Q.setValueAtTime(cQ, now);
+      const nGain = audioCtx.createGain();
+      nGain.gain.setValueAtTime(cVol, now);
+      nGain.gain.exponentialRampToValueAtTime(0.0001, now + cDur);
+      nSrc.connect(nFilter);
+      nFilter.connect(nGain);
+      nGain.connect(masterGain);
+      nSrc.start(now, (opts.noiseOffset || 0) % 1.0, cDur + 0.01);
+    }
+  }
+
+  function triggerVillagerMouth(villager, pattern) {
+    villager.mouthTimeline = pattern.map(p => ({ ...p }));
+    villager.mouthElapsed = 0;
+  }
+
+  function playVillagerReaction(villager, kind) {
+    if (!ensureAudio()) return;
+    const f = villager.basePitch;
+    if (kind === 'pickup') {
+      playVocalSyllable({ f0: f * 0.95, fEnd: f * 1.28, dur: 0.13, vowel: 'n', vowelEnd: 'u', vol: 0.19 });
+      triggerVillagerMouth(villager, [{ start: 0, dur: 0.13, open: 0.55 }]);
+    } else if (kind === 'assign') {
+      playVocalSyllable({ f0: f * 1.05, fEnd: f * 1.24, dur: 0.14, vowel: 'a', consonant: 'p', vol: 0.23 });
+      triggerVillagerMouth(villager, [{ start: 0, dur: 0.15, open: 0.9 }]);
+    } else if (kind === 'return') {
+      playVocalSyllable({ f0: f * 1.05, fEnd: f * 0.82, dur: 0.22, vowel: 'u', vowelEnd: 'o', consonant: 'f', vol: 0.19 });
+      triggerVillagerMouth(villager, [{ start: 0, dur: 0.22, open: 0.5 }]);
+    }
+  }
+
+  function speakObjectSound(villager, itemType, volScale = 1.0) {
+    const f = villager.basePitch;
+    const v = 0.31 * volScale;
+    let mouthPattern = [];
+
+    if (audioCtx && audioCtx.state === 'running') {
+      switch (itemType) {
+        case 'door1': // 「ギィィー…」
+          playVocalSyllable({ delay: 0, dur: 0.46, f0: f * 0.92, fEnd: f * 1.14, vowel: 'i', vowelEnd: 'e', consonant: 'g', vib: 11, vibRate: 8.5, creaky: true, vol: v });
+          mouthPattern = [{ start: 0, dur: 0.46, open: 0.78, wide: true }];
+          break;
+        case 'door2': // 「カラン・コロン」
+          playVocalSyllable({ delay: 0.00, dur: 0.11, f0: f * 1.22, fEnd: f * 1.28, vowel: 'a', consonant: 'k', vol: v });
+          playVocalSyllable({ delay: 0.12, dur: 0.16, f0: f * 1.32, fEnd: f * 1.18, vowel: 'a', vowelEnd: 'n', vol: v * 0.95 });
+          playVocalSyllable({ delay: 0.30, dur: 0.11, f0: f * 1.05, fEnd: f * 1.08, vowel: 'o', consonant: 'k', vol: v });
+          playVocalSyllable({ delay: 0.42, dur: 0.18, f0: f * 1.12, fEnd: f * 0.98, vowel: 'o', vowelEnd: 'n', vol: v * 0.95 });
+          mouthPattern = [
+            { start: 0.00, dur: 0.10, open: 0.9 },
+            { start: 0.12, dur: 0.15, open: 0.65 },
+            { start: 0.30, dur: 0.10, open: 0.85 },
+            { start: 0.42, dur: 0.17, open: 0.6 }
+          ];
+          break;
+        case 'shoes': // 「ペタ、ポコ」
+          playVocalSyllable({ delay: 0.00, dur: 0.09, f0: f * 1.08, fEnd: f * 1.12, vowel: 'e', consonant: 'p', vol: v });
+          playVocalSyllable({ delay: 0.10, dur: 0.10, f0: f * 1.18, fEnd: f * 1.05, vowel: 'a', consonant: 'k', vol: v * 0.92 });
+          playVocalSyllable({ delay: 0.27, dur: 0.09, f0: f * 0.95, fEnd: f * 1.02, vowel: 'o', consonant: 'p', vol: v });
+          playVocalSyllable({ delay: 0.37, dur: 0.11, f0: f * 1.12, fEnd: f * 0.96, vowel: 'o', consonant: 'k', vol: v * 0.92 });
+          mouthPattern = [
+            { start: 0.00, dur: 0.09, open: 0.75 },
+            { start: 0.10, dur: 0.10, open: 0.9 },
+            { start: 0.27, dur: 0.09, open: 0.7 },
+            { start: 0.37, dur: 0.11, open: 0.8 }
+          ];
+          break;
+        case 'rain': // 「ポツ・ポツ・ポツ」
+          for (let i = 0; i < 3; i++) {
+            const d = i * 0.17;
+            const pitchMod = i === 1 ? 1.12 : (i === 2 ? 0.98 : 1.05);
+            playVocalSyllable({ delay: d, dur: 0.08, f0: f * pitchMod, fEnd: f * pitchMod * 0.92, vowel: 'o', consonant: 'p', vol: v * 0.95 });
+            playVocalSyllable({ delay: d + 0.075, dur: 0.055, f0: f * pitchMod * 1.1, fEnd: f * pitchMod, vowel: 'u', consonant: 'ts', vol: v * 0.68 });
+            mouthPattern.push({ start: d, dur: 0.12, open: 0.78 });
+          }
+          break;
+        case 'bell': // 「ゴ〜〜ン…」
+          playVocalSyllable({ delay: 0.00, dur: 0.22, f0: f * 0.84, fEnd: f * 0.82, vowel: 'o', consonant: 'g', vib: 5, vol: v * 1.05 });
+          playVocalSyllable({ delay: 0.18, dur: 0.46, f0: f * 0.82, fEnd: f * 0.77, vowel: 'o', vowelEnd: 'n', vib: 7, vibRate: 5.0, vol: v * 0.92 });
+          mouthPattern = [
+            { start: 0.00, dur: 0.24, open: 0.95 },
+            { start: 0.24, dur: 0.38, open: 0.42 }
+          ];
+          break;
+        case 'dog': // 「ワン！ワン！」
+          for (let i = 0; i < 2; i++) {
+            const d = i * 0.23;
+            playVocalSyllable({ delay: d, dur: 0.17, f0: f * 1.05, fEnd: f * 1.28, vowel: 'u', vowelEnd: 'a', consonant: 'w', vol: v * 1.05 });
+            playVocalSyllable({ delay: d + 0.12, dur: 0.07, f0: f * 1.2, fEnd: f * 0.95, vowel: 'n', vol: v * 0.8 });
+            mouthPattern.push({ start: d, dur: 0.17, open: 1.0 });
+          }
+          break;
+        case 'faucet': // 「ジャーー、ポタッ」
+          playVocalSyllable({ delay: 0.00, dur: 0.34, f0: f * 1.02, fEnd: f * 0.96, vowel: 'a', vowelEnd: 'a', consonant: 'j', vib: 8, vol: v * 0.95 });
+          playVocalSyllable({ delay: 0.40, dur: 0.09, f0: f * 1.22, fEnd: f * 1.05, vowel: 'o', vowelEnd: 'a', consonant: 'p', vol: v * 0.9 });
+          mouthPattern = [
+            { start: 0.00, dur: 0.34, open: 0.85 },
+            { start: 0.40, dur: 0.09, open: 0.8 }
+          ];
+          break;
+        case 'windmill': // 「ビュウウゥ〜」
+          playVocalSyllable({ delay: 0.00, dur: 0.26, f0: f * 0.9, fEnd: f * 1.18, vowel: 'i', vowelEnd: 'u', consonant: 'f', vib: 7, vol: v * 0.95 });
+          playVocalSyllable({ delay: 0.22, dur: 0.34, f0: f * 1.18, fEnd: f * 0.86, vowel: 'u', consonant: 'f', vib: 8, vol: v * 0.88 });
+          mouthPattern = [{ start: 0.00, dur: 0.56, open: 0.62 }];
+          break;
+        case 'chest': // 「ガチャリ！パカッ」
+          playVocalSyllable({ delay: 0.00, dur: 0.09, f0: f * 0.96, fEnd: f * 1.02, vowel: 'a', consonant: 'g', vol: v });
+          playVocalSyllable({ delay: 0.10, dur: 0.12, f0: f * 1.14, fEnd: f * 1.22, vowel: 'a', vowelEnd: 'i', consonant: 'ch', vol: v });
+          playVocalSyllable({ delay: 0.27, dur: 0.09, f0: f * 1.25, fEnd: f * 1.32, vowel: 'a', consonant: 'p', vol: v });
+          playVocalSyllable({ delay: 0.37, dur: 0.11, f0: f * 1.35, fEnd: f * 1.18, vowel: 'a', consonant: 'k', vol: v });
+          mouthPattern = [
+            { start: 0.00, dur: 0.09, open: 0.85 },
+            { start: 0.10, dur: 0.11, open: 0.75 },
+            { start: 0.27, dur: 0.09, open: 0.95 },
+            { start: 0.37, dur: 0.10, open: 0.9 }
+          ];
+          break;
+        case 'bicycle': // 「チリン！チリン！」
+          for (let i = 0; i < 2; i++) {
+            const d = i * 0.24;
+            playVocalSyllable({ delay: d, dur: 0.08, f0: f * 1.35, fEnd: f * 1.42, vowel: 'i', consonant: 'ch', vol: v });
+            playVocalSyllable({ delay: d + 0.08, dur: 0.13, f0: f * 1.45, fEnd: f * 1.32, vowel: 'i', vowelEnd: 'n', vib: 9, vol: v * 0.95 });
+            mouthPattern.push({ start: d, dur: 0.20, open: 0.8, wide: true });
+          }
+          break;
+        case 'well': // 「ガラガラ…ザブーン！」
+          for (let i = 0; i < 3; i++) {
+            playVocalSyllable({ delay: i * 0.075, dur: 0.065, f0: f * (0.95 + i * 0.05), fEnd: f * 1.0, vowel: 'a', consonant: 'g', vol: v * 0.82 });
+            mouthPattern.push({ start: i * 0.075, dur: 0.06, open: 0.75 });
+          }
+          playVocalSyllable({ delay: 0.25, dur: 0.10, f0: f * 1.08, fEnd: f * 1.18, vowel: 'a', consonant: 'j', vol: v });
+          playVocalSyllable({ delay: 0.35, dur: 0.26, f0: f * 1.18, fEnd: f * 0.88, vowel: 'u', vowelEnd: 'n', consonant: 'b', vol: v });
+          mouthPattern.push({ start: 0.25, dur: 0.35, open: 0.95 });
+          break;
+        case 'swing': // 「キィー、コォー」
+          playVocalSyllable({ delay: 0.00, dur: 0.23, f0: f * 1.15, fEnd: f * 1.30, vowel: 'i', consonant: 'k', vib: 7, vol: v * 0.95 });
+          playVocalSyllable({ delay: 0.25, dur: 0.25, f0: f * 1.05, fEnd: f * 0.90, vowel: 'o', consonant: 'k', vib: 7, vol: v * 0.95 });
+          mouthPattern = [
+            { start: 0.00, dur: 0.22, open: 0.7, wide: true },
+            { start: 0.25, dur: 0.24, open: 0.85 }
+          ];
+          break;
+        case 'waterwheel': // 「コポ・コポ・コポ」
+          for (let i = 0; i < 3; i++) {
+            const d = i * 0.16;
+            playVocalSyllable({ delay: d, dur: 0.07, f0: f * 0.98, fEnd: f * 1.06, vowel: 'o', consonant: 'k', vol: v * 0.9 });
+            playVocalSyllable({ delay: d + 0.075, dur: 0.075, f0: f * 1.14, fEnd: f * 1.02, vowel: 'o', consonant: 'p', vol: v * 0.92 });
+            mouthPattern.push({ start: d, dur: 0.14, open: 0.78 });
+          }
+          break;
+      }
+    } else {
+      mouthPattern = [
+        { start: 0.0, dur: 0.18, open: 0.9 },
+        { start: 0.22, dur: 0.22, open: 0.8 }
+      ];
+    }
+
+    triggerVillagerMouth(villager, mouthPattern);
+    villager.speechBubble = {
+      type: itemType,
+      timer: 1.4,
+      maxTime: 1.4,
+      scale: 0.25
+    };
+  }
+
+  // --- 村のワールド定義 ---
+  // 中央広場（のびのび歩いたり輪になって話したりできるよう少し広めに設定）
+  const PLAZA = { x: 590, y: 484, rx: 162, ry: 88 };
+
+  // ベンチ座席 6席（3つのベンチ × 左右2席：村人が実際に腰掛けて足をぶらぶらさせる）
+  const BENCHES = [
+    { x: 478, y: 398, seats: [{ x: 465, y: 400, occupiedBy: null }, { x: 491, y: 400, occupiedBy: null }] },
+    { x: 702, y: 398, seats: [{ x: 689, y: 400, occupiedBy: null }, { x: 715, y: 400, occupiedBy: null }] },
+    { x: 590, y: 582, seats: [{ x: 577, y: 584, occupiedBy: null }, { x: 603, y: 584, occupiedBy: null }] }
+  ];
+
+  // 建物 8軒 (6軒以上)
+  const BUILDINGS = [
+    { id: 'bookshop',      x: 74,   y: 235, w: 98,  h: 76,  roof: '#4e8c6f', wall: '#f3ebd8', kind: 'cottage',   chimney: false },
+    { id: 'redHouse',      x: 152,  y: 294, w: 126, h: 94,  roof: '#d65a47', wall: '#fff5e4', kind: 'house',     chimney: true },
+    { id: 'clockTower',    x: 316,  y: 222, w: 82,  h: 138, roof: '#5a6988', wall: '#e5dfd3', kind: 'tower',     chimney: false },
+    { id: 'bakery',        x: 668,  y: 238, w: 130, h: 92,  roof: '#487eb0', wall: '#fdf2df', kind: 'bakery',    chimney: true },
+    { id: 'windmillHouse', x: 916,  y: 236, w: 84,  h: 114, roof: '#8c583a', wall: '#f2e6d0', kind: 'mill',      chimney: false },
+    { id: 'workshop',      x: 1072, y: 294, w: 110, h: 82,  roof: '#d89b3c', wall: '#f7eedc', kind: 'cottage',   chimney: true },
+    { id: 'dogHouse',      x: 98,   y: 472, w: 78,  h: 62,  roof: '#c44d3b', wall: '#e8c496', kind: 'doghouse',  chimney: false },
+    { id: 'waterMill',     x: 1054, y: 500, w: 92,  h: 74,  roof: '#6f5643', wall: '#dfc8a8', kind: 'watermill', chimney: false }
+  ];
+
+  // 木や花壇などの飾り 24個 (15個以上)
+  const DECORATIONS = [
+    { kind: 'tree', x: 44, y: 344, s: 1.02, hue: 0 },
+    { kind: 'tree', x: 244, y: 226, s: 0.90, hue: 1 },
+    { kind: 'pine', x: 412, y: 232, s: 0.94, hue: 0 },
+    { kind: 'tree', x: 576, y: 230, s: 0.92, hue: 2 },
+    { kind: 'tree', x: 816, y: 360, s: 1.22, hue: 1 }, // ブランコの木
+    { kind: 'pine', x: 996, y: 236, s: 0.96, hue: 0 },
+    { kind: 'tree', x: 44, y: 594, s: 1.08, hue: 2 },
+    { kind: 'tree', x: 1128, y: 415, s: 1.0, hue: 0 },
+    { kind: 'flowerbed', x: 252, y: 364, c1: '#ff7675', c2: '#ffeaa7' },
+    { kind: 'flowerbed', x: 575, y: 292, c1: '#fd79a8', c2: '#ffffff' },
+    { kind: 'flowerbed', x: 766, y: 298, c1: '#74b9ff', c2: '#ffeaa7' },
+    { kind: 'flowerbed', x: 432, y: 560, c1: '#ff9ff3', c2: '#feca57' },
+    { kind: 'flowerbed', x: 748, y: 560, c1: '#ff6b6b', c2: '#ffffff' },
+    { kind: 'flowerbed', x: 114, y: 662, c1: '#a29bfe', c2: '#ffeaa7' },
+    { kind: 'bench', x: BENCHES[0].x, y: BENCHES[0].y },
+    { kind: 'bench', x: BENCHES[1].x, y: BENCHES[1].y },
+    { kind: 'bench', x: BENCHES[2].x, y: BENCHES[2].y },
+    { kind: 'lamp', x: 422, y: 482 },
+    { kind: 'lamp', x: 758, y: 482 },
+    { kind: 'lamp', x: 590, y: 368 },
+    { kind: 'fence', x: 196, y: 444 },
+    { kind: 'fence', x: 882, y: 340 },
+    { kind: 'bridge', x: 992, y: 618 },
+    { kind: 'barrels', x: 1016, y: 332 }
+  ];
+
+  // 音を付けられる物 13か所（初版より約1.3倍大きく見やすく、持ち場の光る輪も大型化）
+  const SOUND_OBJECTS = [
+    { id: 'door1',      x: 158,  y: 325, slotX: 230, slotY: 348, hitR: 56, anim: 0, badgeBg: '#ffe0b2' },
+    { id: 'bell',       x: 316,  y: 192, slotX: 380, slotY: 278, hitR: 54, anim: 0, badgeBg: '#fff59d' },
+    { id: 'rain',       x: 494,  y: 120, slotX: 494, slotY: 238, hitR: 60, anim: 0, badgeBg: '#bbdefb' },
+    { id: 'door2',      x: 672,  y: 272, slotX: 748, slotY: 294, hitR: 56, anim: 0, badgeBg: '#b3e5fc' },
+    { id: 'windmill',   x: 916,  y: 196, slotX: 840, slotY: 284, hitR: 60, anim: 0, badgeBg: '#b2ebf2' },
+    { id: 'dog',        x: 130,  y: 492, slotX: 208, slotY: 508, hitR: 56, anim: 0, badgeBg: '#ffccbc' },
+    { id: 'faucet',     x: 362,  y: 438, slotX: 300, slotY: 454, hitR: 52, anim: 0, badgeBg: '#c5cae9' },
+    { id: 'swing',      x: 812,  y: 416, slotX: 878, slotY: 432, hitR: 54, anim: 0, badgeBg: '#f8bbd0' },
+    { id: 'waterwheel', x: 1024, y: 536, slotX: 948, slotY: 552, hitR: 58, anim: 0, badgeBg: '#b2dfdb' },
+    { id: 'bicycle',    x: 246,  y: 626, slotX: 172, slotY: 642, hitR: 56, anim: 0, badgeBg: '#ffcdd2' },
+    { id: 'shoes',      x: 468,  y: 644, slotX: 396, slotY: 654, hitR: 56, anim: 0, badgeBg: '#ffecb3' },
+    { id: 'chest',      x: 696,  y: 644, slotX: 624, slotY: 654, hitR: 56, anim: 0, badgeBg: '#ffe082' },
+    { id: 'well',       x: 914,  y: 630, slotX: 840, slotY: 646, hitR: 56, anim: 0, badgeBg: '#d1c4e9' }
+  ];
+
+  const assignedByObj = new Map();
+  const collectedSounds = new Map();
+  const flyingNotes = [];
+  const mutePuffs = [];
+
+  // 村人 13人 (12人以上：見た目・帽子/髪・服・身長・声ピッチが全員異なる)
+  const VILLAGER_DEFS = [
+    { pitch: 112, scale: 1.14, width: 1.16, skin: '#f5cba7', shirt: '#d35400', pants: '#34495e', hat: 'beardCap', hair: '#ecf0f1', hatCol: '#7f8c8d' },
+    { pitch: 132, scale: 1.10, width: 1.05, skin: '#fad7a0', shirt: '#2980b9', pants: '#2c3e50', hat: 'straw',    hair: '#6e2c00', hatCol: '#f5cd79' },
+    { pitch: 152, scale: 1.06, width: 0.96, skin: '#f8c471', shirt: '#27ae60', pants: '#4a3b32', hat: 'beret',    hair: '#2c3e50', hatCol: '#1e8449' },
+    { pitch: 174, scale: 1.04, width: 1.12, skin: '#fdebd0', shirt: '#e67e22', pants: '#5d4037', hat: 'chef',     hair: '#873600', hatCol: '#ffffff' },
+    { pitch: 196, scale: 1.00, width: 0.94, skin: '#f5cba7', shirt: '#8e44ad', pants: '#2c3e50', hat: 'tophat',   hair: '#1b2631', hatCol: '#4a235a' },
+    { pitch: 220, scale: 0.98, width: 1.00, skin: '#fdebd0', shirt: '#e84393', pants: '#6c5ce7', hat: 'bun',      hair: '#5b2c6f', hatCol: '#fd79a8' },
+    { pitch: 246, scale: 0.96, width: 0.92, skin: '#fad7a0', shirt: '#00a8ff', pants: '#353b48', hat: 'bandana',  hair: '#3d3d3d', hatCol: '#ff7675' },
+    { pitch: 272, scale: 0.95, width: 1.04, skin: '#f5b7b1', shirt: '#f39c12', pants: '#576574', hat: 'afro',     hair: '#3e2723', hatCol: '#f39c12' },
+    { pitch: 300, scale: 0.93, width: 0.92, skin: '#fdebd0', shirt: '#eb4d4b', pants: '#30336b', hat: 'hood',     hair: '#784212', hatCol: '#eb4d4b' },
+    { pitch: 332, scale: 0.90, width: 0.90, skin: '#fad7a0', shirt: '#6ab04c', pants: '#485460', hat: 'flower',   hair: '#b7950b', hatCol: '#ff9ff3' },
+    { pitch: 364, scale: 0.88, width: 0.95, skin: '#f5cba7', shirt: '#ff7979', pants: '#686de0', hat: 'pigtails', hair: '#935116', hatCol: '#f6e58d' },
+    { pitch: 398, scale: 0.86, width: 0.88, skin: '#fdebd0', shirt: '#7ed6df', pants: '#535c68', hat: 'beanie',   hair: '#2d3436', hatCol: '#22a6b3' },
+    { pitch: 434, scale: 0.84, width: 0.88, skin: '#fad7a0', shirt: '#f8a5c2', pants: '#574b90', hat: 'pointy',   hair: '#d35400', hatCol: '#786fa6' }
+  ];
+
+  // --- 改善3：村人が広場中央に固まらず、散歩・2〜3人の立ち話サークル・ベンチ着席で賑やかに過ごす仕組み ---
+  const chatCircles = []; // { cx, cy, timer, members: [villager...], topicIcon }
+
+  function randomPlazaPoint(marginScale = 0.88) {
+    const ang = rng() * Math.PI * 2;
+    const rad = (0.22 + Math.sqrt(rng()) * 0.78) * marginScale;
+    return {
+      x: PLAZA.x + Math.cos(ang) * PLAZA.rx * rad,
+      y: PLAZA.y + Math.sin(ang) * PLAZA.ry * rad
+    };
+  }
+
+  const villagers = VILLAGER_DEFS.map((def, idx) => {
+    const pt = randomPlazaPoint(0.92);
+    const nextPt = randomPlazaPoint(0.92);
+    return {
+      id: idx,
+      basePitch: def.pitch,
+      scale: def.scale,
+      bodyW: def.width,
+      skin: def.skin,
+      shirt: def.shirt,
+      pants: def.pants,
+      hat: def.hat,
+      hair: def.hair,
+      hatCol: def.hatCol,
+      x: pt.x,
+      y: pt.y,
+      targetX: nextPt.x,
+      targetY: nextPt.y,
+      activity: 'stroll', // 'stroll' | 'chat' | 'toBench' | 'sitBench' | 'assigned'
+      stateTimer: 0.4 + (idx % 5) * 0.65,
+      walkSpeed: 48 + (idx % 4) * 8,
+      seatRef: null,
+      chatGroup: null,
+      assignedObjId: null,
+      dragging: false,
+      stepPhase: rng() * Math.PI * 2,
+      sitSwingPhase: rng() * Math.PI * 2,
+      facing: idx % 2 === 0 ? 1 : -1,
+      chatIcon: idx % 4,
+      nodPhase: rng() * Math.PI * 2,
+      mouthTimeline: [],
+      mouthElapsed: 0,
+      mouthOpen: 0,
+      mouthWide: false,
+      speechBubble: null
+    };
+  });
+
+  function releaseVillagerSocialState(v) {
+    if (v.seatRef) {
+      if (v.seatRef.occupiedBy === v) v.seatRef.occupiedBy = null;
+      v.seatRef = null;
+    }
+    if (v.chatGroup) {
+      const idx = v.chatGroup.members.indexOf(v);
+      if (idx !== -1) v.chatGroup.members.splice(idx, 1);
+      v.chatGroup = null;
+    }
+  }
+
+  // 初期状態から賑やかに見えるよう、開幕時点でベンチ着席2〜3人＋立ち話グループ2組＋散歩メンバーに分散させる
+  function initLivelyPlaza() {
+    // ベンチに3人座らせる
+    const initialSitters = [villagers[9], villagers[10], villagers[12]];
+    const initialSeats = [BENCHES[0].seats[0], BENCHES[0].seats[1], BENCHES[1].seats[0]];
+    for (let i = 0; i < initialSitters.length; i++) {
+      const v = initialSitters[i];
+      const seat = initialSeats[i];
+      seat.occupiedBy = v;
+      v.seatRef = seat;
+      v.x = seat.x;
+      v.y = seat.y;
+      v.targetX = seat.x;
+      v.targetY = seat.y;
+      v.activity = 'sitBench';
+      v.stateTimer = 5 + rng() * 5;
+      v.facing = i === 0 ? 1 : (i === 1 ? -1 : 1);
+    }
+
+    // 3人組の立ち話サークル（広場左寄り）
+    const g1 = { cx: PLAZA.x - 74, cy: PLAZA.y - 12, timer: 5.5, members: [villagers[0], villagers[1], villagers[2]], speakerIdx: 0, speakSwitch: 0.9 };
+    chatCircles.push(g1);
+    g1.members.forEach((v, i) => {
+      const a = (i / 3) * Math.PI * 2 + 0.3;
+      v.chatGroup = g1;
+      v.activity = 'chat';
+      v.x = g1.cx + Math.cos(a) * 28;
+      v.y = g1.cy + Math.sin(a) * 18;
+      v.targetX = v.x;
+      v.targetY = v.y;
+      v.facing = g1.cx >= v.x ? 1 : -1;
+    });
+
+    // 2人組の立ち話サークル（広場右寄り）
+    const g2 = { cx: PLAZA.x + 76, cy: PLAZA.y + 18, timer: 4.8, members: [villagers[4], villagers[5]], speakerIdx: 0, speakSwitch: 0.8 };
+    chatCircles.push(g2);
+    g2.members.forEach((v, i) => {
+      v.chatGroup = g2;
+      v.activity = 'chat';
+      v.x = g2.cx + (i === 0 ? -22 : 22);
+      v.y = g2.cy + (i === 0 ? -4 : 4);
+      v.targetX = v.x;
+      v.targetY = v.y;
+      v.facing = g2.cx >= v.x ? 1 : -1;
+    });
+
+    // 残りの村人は広場の外周・小道沿いを歩き回る
+    const strollers = villagers.filter(v => v.activity === 'stroll');
+    strollers.forEach((v, i) => {
+      const ang = (i / strollers.length) * Math.PI * 2;
+      v.x = PLAZA.x + Math.cos(ang) * PLAZA.rx * 0.72;
+      v.y = PLAZA.y + Math.sin(ang) * PLAZA.ry * 0.72;
+      const destAng = ang + 1.3 + rng() * 0.9;
+      v.targetX = PLAZA.x + Math.cos(destAng) * PLAZA.rx * 0.85;
+      v.targetY = PLAZA.y + Math.sin(destAng) * PLAZA.ry * 0.85;
+      v.stateTimer = 0.2;
+    });
+  }
+  initLivelyPlaza();
+
+  // --- 環境アニメーションオブジェクト ---
+  const clouds = [
+    { x: 140, y: 66, s: 0.9, speed: 12 },
+    { x: 740, y: 54, s: 1.05, speed: 9.5 },
+    { x: 1020, y: 84, s: 0.8, speed: 14 },
+    { x: 380, y: 42, s: 0.72, speed: 8 }
+  ];
+
+  const butterflies = Array.from({ length: 5 }, (_, i) => ({
+    x: 220 + i * 175,
+    y: 350 + (i % 3) * 95,
+    phase: rng() * Math.PI * 2,
+    col: ['#ffeaa7', '#fd79a8', '#74b9ff', '#ff9ff3', '#fab1a0'][i]
+  }));
+
+  const plazaBirds = Array.from({ length: 4 }, (_, i) => ({
+    x: PLAZA.x - 45 + i * 30,
+    y: PLAZA.y - 12 + (i % 2) * 28,
+    hopPhase: rng() * Math.PI * 2
+  }));
+
+  const skyBirds = { active: false, x: -60, y: 110, timer: 6 };
+  const shootingStar = { active: false, x: 0, y: 0, vx: 0, vy: 0, life: 0, cooldown: 4 };
+  const blowingLeaves = Array.from({ length: 7 }, () => ({
+    x: rng() * W,
+    y: 400 + rng() * 195,
+    rot: rng() * 6.28,
+    speed: 30 + rng() * 26
+  }));
+  const fireflies = Array.from({ length: 22 }, () => ({
+    x: 90 + rng() * 1000,
+    y: 220 + rng() * 450,
+    phase: rng() * Math.PI * 2
+  }));
+  const stars = Array.from({ length: 54 }, () => ({
+    x: 30 + rng() * (W - 60),
+    y: 14 + rng() * 172,
+    r: 1.1 + rng() * 1.9,
+    twinkle: rng() * Math.PI * 2
+  }));
+
+  // --- UI と状態管理 ---
+  const MINI_MAP_RECT = { x: 1004, y: 16, w: 158, h: 106 };
+  const COLLECTION_BAR = { x: 46, y: 724, w: 1088, h: 84 };
+  let mapModalOpen = false;
+  let mapModalAnim = 0;
+
+  let worldTime = 0;
+  let phaseSmooth = 0; // 0:朝, 1:昼, 2:夕方, 3:夜
+  let windmillAngle = 0;
+  let waterwheelAngle = 0;
+  let dogIdleTimer = 2.8;
+  let tutorialTimer = 0;
+  let hasDraggedOnce = false;
+
+  // --- 追加仕様：配置が3か所増えるごとに時間段階が1つ確実に進む ---
+  // 0〜2か所 = (1) 朝 (stage 0)
+  // 3〜5か所 = (2) 昼 (stage 1)
+  // 6〜8か所 = (3) 夕方 (stage 2)
+  // 9か所以上 = (4) 夜 (stage 3) → 通常の数分の遊びで確実に到達し、持ち場で小さな明かりを灯して広場がほぼ無人になる
+  function getStageIndex() {
+    return Math.min(3, Math.floor(assignedByObj.size / 3));
+  }
+
+  function getTargetPhase() {
+    const count = assignedByObj.size;
+    const stage = Math.min(3, Math.floor(count / 3));
+    if (stage === 3) return 3.0;
+    const sub = (count % 3) * 0.14; // 同じ段階内でも1人置くごとにほんの少し空が進む手応え
+    return stage + sub;
+  }
+
+  // --- 物を動かす＆効果音（または無音）を発火 ---
+  function triggerSoundObject(obj, isAuto = false) {
+    obj.anim = 1.0;
+    const villager = assignedByObj.get(obj.id);
+    if (villager && !villager.dragging) {
+      speakObjectSound(villager, obj.id, isAuto ? 0.55 : 1.0);
+
+      const idx = SOUND_OBJECTS.indexOf(obj);
+      const badgePos = getBadgeCenter(idx);
+      const prev = collectedSounds.get(obj.id);
+      if (!prev) {
+        collectedSounds.set(obj.id, { count: 1, pulse: 1.2 });
+        flyingNotes.push({
+          x: villager.x,
+          y: villager.y - 54,
+          tx: badgePos.x,
+          ty: badgePos.y,
+          t: 0,
+          objId: obj.id,
+          isNew: true
+        });
+      } else {
+        prev.count++;
+        prev.pulse = 1.0;
+        if (!isAuto) {
+          flyingNotes.push({
+            x: villager.x,
+            y: villager.y - 54,
+            tx: badgePos.x,
+            ty: badgePos.y,
+            t: 0,
+            objId: obj.id,
+            isNew: false
+          });
+        }
+      }
+    } else if (!isAuto) {
+      mutePuffs.push({
+        x: obj.x,
+        y: obj.y - 42,
+        t: 0
+      });
+    }
+  }
+
+  function getBadgeCenter(index) {
+    const padX = 96;
+    const usableW = COLLECTION_BAR.w - padX - 20;
+    const step = usableW / SOUND_OBJECTS.length;
+    return {
+      x: COLLECTION_BAR.x + padX + step * (index + 0.5),
+      y: COLLECTION_BAR.y + COLLECTION_BAR.h * 0.5
+    };
+  }
+
+  // --- ポインター入力処理 (タップ＆ドラッグ) ---
+  let activePointerId = null;
+  let dragVillager = null;
+  let dragStartPos = { x: 0, y: 0 };
+  let dragOffset = { x: 0, y: 0 };
+  let dragMoved = false;
+  let dragPrevObjId = null;
+  let hoveredObj = null;
+
+  function toLogicalCoords(clientX, clientY) {
+    return {
+      x: (clientX - viewOffsetX) / viewScale,
+      y: (clientY - viewOffsetY) / viewScale
+    };
+  }
+
+  function findNearestSlot(x, y, maxDist = 96) {
+    let best = null;
+    let bestD = maxDist;
+    for (const obj of SOUND_OBJECTS) {
+      const dSlot = Math.hypot(x - obj.slotX, y - obj.slotY);
+      const dObj = Math.hypot(x - obj.x, y - obj.y) * 0.90;
+      const d = Math.min(dSlot, dObj);
+      if (d < bestD) {
+        bestD = d;
+        best = obj;
+      }
+    }
+    return best;
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    ensureAudio();
+    if (activePointerId !== null) return;
+
+    const p = toLogicalCoords(e.clientX, e.clientY);
+
+    if (mapModalOpen) {
+      mapModalOpen = false;
+      return;
+    }
+
+    if (
+      p.x >= MINI_MAP_RECT.x && p.x <= MINI_MAP_RECT.x + MINI_MAP_RECT.w &&
+      p.y >= MINI_MAP_RECT.y && p.y <= MINI_MAP_RECT.y + MINI_MAP_RECT.h
+    ) {
+      mapModalOpen = true;
+      return;
+    }
+
+    if (
+      p.x >= COLLECTION_BAR.x && p.x <= COLLECTION_BAR.x + COLLECTION_BAR.w &&
+      p.y >= COLLECTION_BAR.y && p.y <= COLLECTION_BAR.y + COLLECTION_BAR.h
+    ) {
+      for (let i = 0; i < SOUND_OBJECTS.length; i++) {
+        const bc = getBadgeCenter(i);
+        if (Math.hypot(p.x - bc.x, p.y - bc.y) <= 34) {
+          triggerSoundObject(SOUND_OBJECTS[i], false);
+          return;
+        }
+      }
+    }
+
+    const sortedV = [...villagers].sort((a, b) => b.y - a.y);
+    let picked = null;
+    for (const v of sortedV) {
+      const hitX = Math.abs(p.x - v.x);
+      const hitY = p.y - (v.y - 24 * v.scale);
+      if (hitX <= 30 && Math.abs(hitY) <= 38) {
+        picked = v;
+        break;
+      }
+    }
+
+    if (picked) {
+      activePointerId = e.pointerId;
+      canvas.setPointerCapture(e.pointerId);
+      dragVillager = picked;
+      dragStartPos = { x: p.x, y: p.y };
+      dragOffset = { x: picked.x - p.x, y: picked.y - p.y };
+      dragMoved = false;
+      dragPrevObjId = picked.assignedObjId;
+      return;
+    }
+
+    for (const obj of SOUND_OBJECTS) {
+      if (Math.hypot(p.x - obj.x, p.y - obj.y) <= obj.hitR + 10) {
+        triggerSoundObject(obj, false);
+        return;
+      }
+    }
+  }, { passive: false });
+
+  canvas.addEventListener('pointermove', (e) => {
+    if (e.pointerId !== activePointerId || !dragVillager) return;
+    e.preventDefault();
+    const p = toLogicalCoords(e.clientX, e.clientY);
+    const dist = Math.hypot(p.x - dragStartPos.x, p.y - dragStartPos.y);
+
+    if (!dragMoved && dist > 8) {
+      dragMoved = true;
+      hasDraggedOnce = true;
+      dragVillager.dragging = true;
+      releaseVillagerSocialState(dragVillager);
+      if (dragVillager.assignedObjId) {
+        assignedByObj.delete(dragVillager.assignedObjId);
+        dragVillager.assignedObjId = null;
+      }
+      playVillagerReaction(dragVillager, 'pickup');
+    }
+
+    if (dragMoved) {
+      dragVillager.x = clamp(p.x + dragOffset.x, 36, W - 36);
+      dragVillager.y = clamp(p.y + dragOffset.y, 76, H - 110);
+      hoveredObj = findNearestSlot(dragVillager.x, dragVillager.y, 96);
+    }
+  }, { passive: false });
+
+  function sendVillagerBackToPlaza(v) {
+    releaseVillagerSocialState(v);
+    v.assignedObjId = null;
+    v.speechBubble = null;
+    v.activity = 'stroll';
+    const dest = randomPlazaPoint(0.88);
+    v.targetX = dest.x;
+    v.targetY = dest.y;
+    v.stateTimer = 1.5 + rng() * 2.5;
+  }
+
+  function finishDrag(e) {
+    if (e.pointerId !== activePointerId || !dragVillager) return;
+    const v = dragVillager;
+    activePointerId = null;
+    dragVillager = null;
+
+    if (!dragMoved) {
+      if (dragPrevObjId) {
+        const obj = SOUND_OBJECTS.find(o => o.id === dragPrevObjId);
+        if (obj) triggerSoundObject(obj, false);
+      } else {
+        playVillagerReaction(v, 'pickup');
+      }
+      hoveredObj = null;
+      return;
+    }
+
+    v.dragging = false;
+    const targetObj = findNearestSlot(v.x, v.y, 96);
+    hoveredObj = null;
+
+    if (targetObj) {
+      const prevResident = assignedByObj.get(targetObj.id);
+      if (prevResident && prevResident !== v) {
+        sendVillagerBackToPlaza(prevResident);
+      }
+      releaseVillagerSocialState(v);
+      assignedByObj.set(targetObj.id, v);
+      v.assignedObjId = targetObj.id;
+      v.activity = 'assigned';
+      v.x = targetObj.slotX;
+      v.y = targetObj.slotY;
+      v.targetX = targetObj.slotX;
+      v.targetY = targetObj.slotY;
+      v.facing = targetObj.x < targetObj.slotX ? -1 : 1;
+      playVillagerReaction(v, 'assign');
+
+      setTimeout(() => {
+        if (v.assignedObjId === targetObj.id && !v.dragging) {
+          triggerSoundObject(targetObj, false);
+        }
+      }, 160);
+    } else {
+      sendVillagerBackToPlaza(v);
+      playVillagerReaction(v, 'return');
+    }
+  }
+
+  canvas.addEventListener('pointerup', finishDrag);
+  canvas.addEventListener('pointercancel', finishDrag);
+
+  // --- 自由な村人たちの賑やかな広場AI（散歩・2〜3人の立ち話・ベンチ着席） ---
+  let socialOrganizerTimer = 1.4;
+
+  function findFreeBenchSeat() {
+    const seats = [];
+    for (const b of BENCHES) {
+      for (const s of b.seats) {
+        if (!s.occupiedBy) seats.push(s);
+      }
+    }
+    if (seats.length === 0) return null;
+    return seats[Math.floor(rng() * seats.length)];
+  }
+
+  function updatePlazaSocialLife(dt) {
+    // 1. 既存の立ち話サークルの進行・解散
+    for (let i = chatCircles.length - 1; i >= 0; i--) {
+      const g = chatCircles[i];
+      // メンバーがドラッグ等で1人以下になったら解散
+      g.members = g.members.filter(m => !m.assignedObjId && !m.dragging && m.chatGroup === g);
+      g.timer -= dt;
+      g.speakSwitch -= dt;
+      if (g.speakSwitch <= 0 && g.members.length > 0) {
+        g.speakerIdx = (g.speakerIdx + 1) % g.members.length;
+        g.speakSwitch = 0.85 + rng() * 0.7;
+      }
+      if (g.timer <= 0 || g.members.length < 2) {
+        for (const m of g.members) {
+          m.chatGroup = null;
+          m.activity = 'stroll';
+          const pt = randomPlazaPoint(0.92);
+          m.targetX = pt.x;
+          m.targetY = pt.y;
+          m.stateTimer = 1.2 + rng() * 2.2;
+        }
+        chatCircles.splice(i, 1);
+      }
+    }
+
+    // 2. 定期的に近くの散歩中メンバー2〜3人で新しい立ち話サークルを結成（人数が多い朝・昼ほど頻繁に発生）
+    socialOrganizerTimer -= dt;
+    if (socialOrganizerTimer <= 0) {
+      const freeStrollers = villagers.filter(v => !v.assignedObjId && !v.dragging && v.activity === 'stroll');
+      const assignedCount = assignedByObj.size;
+      socialOrganizerTimer = lerp(1.5, 4.2, clamp(assignedCount / 10, 0, 1));
+
+      if (freeStrollers.length >= 2 && chatCircles.length < 3 && rng() < clamp(1.1 - assignedCount / 10, 0.15, 0.95)) {
+        const leader = freeStrollers[Math.floor(rng() * freeStrollers.length)];
+        const candidates = freeStrollers
+          .filter(o => o !== leader && Math.hypot(o.x - leader.x, o.y - leader.y) < 155)
+          .sort((a, b) => Math.hypot(a.x - leader.x, a.y - leader.y) - Math.hypot(b.x - leader.x, b.y - leader.y));
+
+        if (candidates.length >= 1) {
+          const wantThree = candidates.length >= 2 && rng() < 0.55;
+          const members = wantThree ? [leader, candidates[0], candidates[1]] : [leader, candidates[0]];
+          let cx = 0, cy = 0;
+          for (const m of members) { cx += m.x; cy += m.y; }
+          cx = clamp(cx / members.length, PLAZA.x - PLAZA.rx * 0.82, PLAZA.x + PLAZA.rx * 0.82);
+          cy = clamp(cy / members.length, PLAZA.y - PLAZA.ry * 0.78, PLAZA.y + PLAZA.ry * 0.78);
+
+          const group = {
+            cx, cy,
+            timer: 4.0 + rng() * 3.5,
+            members,
+            speakerIdx: 0,
+            speakSwitch: 0.9
+          };
+          chatCircles.push(group);
+
+          const baseAng = rng() * Math.PI * 2;
+          members.forEach((m, idx) => {
+            const ang = baseAng + (idx / members.length) * Math.PI * 2;
+            m.chatGroup = group;
+            m.activity = 'chat';
+            m.targetX = cx + Math.cos(ang) * (members.length === 3 ? 28 : 23);
+            m.targetY = cy + Math.sin(ang) * (members.length === 3 ? 19 : 14);
+            m.chatIcon = Math.floor(rng() * 4);
+          });
+        }
+      }
+    }
+
+    // 3. 各村人の移動と状態遷移（散歩 ↔ ベンチへ歩いて座る ↔ 立ち話）
+    for (const v of villagers) {
+      if (v.dragging) continue;
+
+      if (v.assignedObjId) {
+        // 配置された村人だけが持ち場を離れずじっとする
+        const obj = SOUND_OBJECTS.find(o => o.id === v.assignedObjId);
+        if (obj) {
+          v.x += (obj.slotX - v.x) * Math.min(1, dt * 14);
+          v.y += (obj.slotY - v.y) * Math.min(1, dt * 14);
+          v.facing = obj.x < obj.slotX ? -1 : 1;
+        }
+        continue;
+      }
+
+      if (v.activity === 'sitBench') {
+        v.sitSwingPhase += dt * 3.8;
+        v.stateTimer -= dt;
+        // 隣の席に誰か座っていたらそちらを向いてニコニコする
+        if (v.seatRef) {
+          const bench = BENCHES.find(b => b.seats.includes(v.seatRef));
+          if (bench) {
+            const otherSeat = bench.seats.find(s => s !== v.seatRef);
+            if (otherSeat && otherSeat.occupiedBy) {
+              v.facing = otherSeat.x > v.x ? 1 : -1;
+            }
+          }
+        }
+        if (v.stateTimer <= 0) {
+          releaseVillagerSocialState(v);
+          v.activity = 'stroll';
+          const pt = randomPlazaPoint(0.92);
+          v.targetX = pt.x;
+          v.targetY = pt.y;
+          v.stateTimer = 1.8 + rng() * 2.5;
+        }
+        continue;
+      }
+
+      // 目標地点への歩行
+      const dx = v.targetX - v.x;
+      const dy = v.targetY - v.y;
+      const dist = Math.hypot(dx, dy);
+
+      if (dist > 3.5) {
+        const spd = v.walkSpeed;
+        v.x += (dx / dist) * spd * dt;
+        v.y += (dy / dist) * spd * dt;
+        v.stepPhase += dt * 10.5;
+        if (Math.abs(dx) > 1.2) v.facing = dx > 0 ? 1 : -1;
+      } else {
+        if (v.activity === 'toBench' && v.seatRef) {
+          v.x = v.seatRef.x;
+          v.y = v.seatRef.y;
+          v.activity = 'sitBench';
+          v.stateTimer = 5.5 + rng() * 5.0;
+          v.facing = v.x < PLAZA.x ? 1 : -1;
+        } else if (v.activity === 'chat' && v.chatGroup) {
+          v.facing = v.chatGroup.cx >= v.x ? 1 : -1;
+          v.nodPhase += dt * 7.5;
+        } else {
+          // 散歩の折り返し待機 → 次の目的地または空きベンチへ座りに行く
+          v.stateTimer -= dt;
+          if (v.stateTimer <= 0) {
+            const seat = rng() < 0.30 ? findFreeBenchSeat() : null;
+            if (seat) {
+              seat.occupiedBy = v;
+              v.seatRef = seat;
+              v.activity = 'toBench';
+              v.targetX = seat.x;
+              v.targetY = seat.y;
+            } else {
+              v.activity = 'stroll';
+              // 現在の場所から十分離れた広場内の別の場所を選んで大きく歩き回る
+              let bestPt = randomPlazaPoint(0.95);
+              for (let k = 0; k < 4; k++) {
+                const candidate = randomPlazaPoint(0.95);
+                if (Math.hypot(candidate.x - v.x, candidate.y - v.y) > 95) {
+                  bestPt = candidate;
+                  break;
+                }
+              }
+              v.targetX = bestPt.x;
+              v.targetY = bestPt.y;
+              v.stateTimer = 0.5 + rng() * 1.4;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // --- メイン更新ループ ---
+  let autoSoundCursor = 0;
+  let autoSoundGlobalTimer = 1.6;
+
+  function update(dt) {
+    worldTime += dt;
+    tutorialTimer += dt;
+
+    // 時間帯のなめらか補間（3か所配置ごとに確実に朝→昼→夕方→夜へ進行）
+    const targetPhase = getTargetPhase();
+    phaseSmooth += (targetPhase - phaseSmooth) * Math.min(1, dt * 1.8);
+
+    const modalTarget = mapModalOpen ? 1 : 0;
+    mapModalAnim += (modalTarget - mapModalAnim) * Math.min(1, dt * 12);
+
+    windmillAngle += dt * (0.95 + (assignedByObj.has('windmill') ? 0.45 : 0));
+    waterwheelAngle += dt * (1.2 + (assignedByObj.has('waterwheel') ? 0.5 : 0));
+
+    for (const c of clouds) {
+      c.x += c.speed * dt;
+      if (c.x > W + 110) c.x = -110;
+    }
+
+    // 犬の自律アクション
+    dogIdleTimer -= dt;
+    if (dogIdleTimer <= 0) {
+      dogIdleTimer = 4.2 + rng() * 3.5;
+      const dogObj = SOUND_OBJECTS.find(o => o.id === 'dog');
+      if (dogObj && dogObj.anim <= 0.05) {
+        triggerSoundObject(dogObj, true);
+      }
+    }
+
+    // 担当が付いた物は時々自動でも小さく音を鳴らす
+    autoSoundGlobalTimer -= dt;
+    if (autoSoundGlobalTimer <= 0) {
+      const assignedIds = Array.from(assignedByObj.keys());
+      if (assignedIds.length > 0) {
+        autoSoundCursor = (autoSoundCursor + 1) % assignedIds.length;
+        const oid = assignedIds[autoSoundCursor];
+        const obj = SOUND_OBJECTS.find(o => o.id === oid);
+        if (obj && obj.anim <= 0.1) {
+          triggerSoundObject(obj, true);
+        }
+      }
+      const density = clamp(assignedIds.length / 12, 0.1, 1);
+      autoSoundGlobalTimer = lerp(2.7, 1.0, density) + rng() * 0.55;
+    }
+
+    for (const obj of SOUND_OBJECTS) {
+      if (obj.anim > 0) {
+        obj.anim = Math.max(0, obj.anim - dt * 1.25);
+      }
+    }
+
+    if (!skyBirds.active) {
+      skyBirds.timer -= dt;
+      if (skyBirds.timer <= 0) {
+        skyBirds.active = true;
+        skyBirds.x = -70;
+        skyBirds.y = 65 + rng() * 65;
+      }
+    } else {
+      skyBirds.x += 92 * dt;
+      if (skyBirds.x > W + 90) {
+        skyBirds.active = false;
+        skyBirds.timer = 9 + rng() * 6;
+      }
+    }
+
+    if (phaseSmooth > 2.3) {
+      if (!shootingStar.active) {
+        shootingStar.cooldown -= dt;
+        if (shootingStar.cooldown <= 0) {
+          shootingStar.active = true;
+          shootingStar.x = 180 + rng() * 720;
+          shootingStar.y = 24 + rng() * 55;
+          shootingStar.vx = 240 + rng() * 120;
+          shootingStar.vy = 75 + rng() * 45;
+          shootingStar.life = 0.75;
+        }
+      } else {
+        shootingStar.x += shootingStar.vx * dt;
+        shootingStar.y += shootingStar.vy * dt;
+        shootingStar.life -= dt;
+        if (shootingStar.life <= 0) {
+          shootingStar.active = false;
+          shootingStar.cooldown = 5 + rng() * 5;
+        }
+      }
+    }
+
+    for (const lf of blowingLeaves) {
+      lf.x += lf.speed * dt;
+      lf.y += Math.sin(worldTime * 2.5 + lf.rot) * 10 * dt;
+      lf.rot += dt * 2.2;
+      if (lf.x > W + 40) {
+        lf.x = -40;
+        lf.y = 400 + rng() * 190;
+      }
+    }
+
+    // 口パク・吹き出し更新
+    for (const v of villagers) {
+      if (v.mouthTimeline.length > 0) {
+        v.mouthElapsed += dt;
+        let openVal = 0;
+        let wideVal = false;
+        let anyFuture = false;
+        for (const seg of v.mouthTimeline) {
+          if (v.mouthElapsed < seg.start + seg.dur) anyFuture = true;
+          if (v.mouthElapsed >= seg.start && v.mouthElapsed <= seg.start + seg.dur) {
+            const localT = (v.mouthElapsed - seg.start) / seg.dur;
+            openVal = Math.sin(localT * Math.PI) * seg.open;
+            wideVal = !!seg.wide;
+          }
+        }
+        v.mouthOpen = openVal;
+        v.mouthWide = wideVal;
+        if (!anyFuture) {
+          v.mouthTimeline = [];
+          v.mouthOpen = 0;
+        }
+      } else {
+        v.mouthOpen = Math.max(0, v.mouthOpen - dt * 6);
+      }
+
+      if (v.speechBubble) {
+        v.speechBubble.timer -= dt;
+        v.speechBubble.scale = Math.min(1, v.speechBubble.scale + dt * 9);
+        if (v.speechBubble.timer <= 0) {
+          v.speechBubble = null;
+        }
+      }
+    }
+
+    // 広場の村人たちの賑やか行動更新
+    updatePlazaSocialLife(dt);
+
+    for (let i = flyingNotes.length - 1; i >= 0; i--) {
+      const fn = flyingNotes[i];
+      fn.t += dt * 1.75;
+      if (fn.t >= 1) {
+        const rec = collectedSounds.get(fn.objId);
+        if (rec) rec.pulse = 1.0;
+        flyingNotes.splice(i, 1);
+      }
+    }
+
+    for (const rec of collectedSounds.values()) {
+      if (rec.pulse > 0) rec.pulse = Math.max(0, rec.pulse - dt * 2.0);
+    }
+
+    for (let i = mutePuffs.length - 1; i >= 0; i--) {
+      mutePuffs[i].t += dt * 1.4;
+      if (mutePuffs[i].t >= 1) mutePuffs.splice(i, 1);
+    }
+  }
+
+  // --- 描画ヘルパー ---
+  function drawRoundedRect(x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+
+  // 空と大地の描画（朝→昼→夕方→夜の4段階カラー遷移）
+  function drawSkyAndGround() {
+    const skyTop = multiStageColor(['#8fd3f4', '#4facfe', '#b83b3b', '#0b132b'], phaseSmooth);
+    const skyBot = multiStageColor(['#ffeaa7', '#dff9fb', '#ff9f43', '#1c294a'], phaseSmooth);
+    const skyGrad = ctx.createLinearGradient(0, 0, 0, 220);
+    skyGrad.addColorStop(0, skyTop);
+    skyGrad.addColorStop(1, skyBot);
+    ctx.fillStyle = skyGrad;
+    ctx.fillRect(-300, -200, W + 600, 420);
+
+    const nightAlpha = clamp(phaseSmooth - 1.85, 0, 1);
+    if (nightAlpha > 0.01) {
+      for (const st of stars) {
+        const tw = 0.55 + 0.45 * Math.sin(worldTime * 2.6 + st.twinkle);
+        ctx.fillStyle = `rgba(255, 250, 220, ${nightAlpha * tw})`;
+        ctx.beginPath();
+        ctx.arc(st.x, st.y, st.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      if (shootingStar.active) {
+        ctx.strokeStyle = `rgba(255,255,235,${clamp(shootingStar.life * 1.4, 0, 1)})`;
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.moveTo(shootingStar.x, shootingStar.y);
+        ctx.lineTo(shootingStar.x - shootingStar.vx * 0.14, shootingStar.y - shootingStar.vy * 0.14);
+        ctx.stroke();
+      }
+    }
+
+    const sunArc = clamp(phaseSmooth / 2.4, 0, 1);
+    const sunX = lerp(210, 820, sunArc);
+    const sunY = 72 + Math.pow(sunArc - 0.42, 2) * 260;
+    if (phaseSmooth < 2.55) {
+      const sunAlpha = clamp(2.55 - phaseSmooth, 0, 1);
+      const sunCol = multiStageColor(['#fff3b0', '#fff9d2', '#ff6b35', '#ff4d4d'], phaseSmooth);
+      ctx.save();
+      ctx.globalAlpha = sunAlpha;
+      ctx.fillStyle = sunCol;
+      ctx.beginPath();
+      ctx.arc(sunX, sunY, 27, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = sunAlpha * 0.25;
+      ctx.beginPath();
+      ctx.arc(sunX, sunY, 44 + Math.sin(worldTime * 2) * 3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+    if (nightAlpha > 0.05) {
+      ctx.save();
+      ctx.globalAlpha = nightAlpha;
+      const mx = 240, my = 68;
+      ctx.fillStyle = '#fff5b8';
+      ctx.beginPath();
+      ctx.arc(mx, my, 23, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = skyTop;
+      ctx.beginPath();
+      ctx.arc(mx + 9, my - 5, 20, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    const cloudCol = multiStageColor(['#ffffff', '#ffffff', '#ffd3b6', '#3c4c70'], phaseSmooth);
+    ctx.save();
+    ctx.globalAlpha = 0.82;
+    ctx.fillStyle = cloudCol;
+    for (const c of clouds) {
+      ctx.beginPath();
+      ctx.arc(c.x, c.y, 22 * c.s, 0, Math.PI * 2);
+      ctx.arc(c.x + 20 * c.s, c.y - 7 * c.s, 26 * c.s, 0, Math.PI * 2);
+      ctx.arc(c.x + 44 * c.s, c.y, 20 * c.s, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+
+    if (skyBirds.active) {
+      ctx.strokeStyle = phaseSmooth > 2 ? '#1e272e' : '#3d5a80';
+      ctx.lineWidth = 2;
+      for (let i = 0; i < 3; i++) {
+        const bx = skyBirds.x - i * 18;
+        const by = skyBirds.y + (i % 2) * 9;
+        const flap = Math.sin(worldTime * 11 + i) * 5;
+        ctx.beginPath();
+        ctx.moveTo(bx - 7, by - flap);
+        ctx.quadraticCurveTo(bx - 2, by - 5, bx, by);
+        ctx.quadraticCurveTo(bx + 2, by - 5, bx + 7, by - flap);
+        ctx.stroke();
+      }
+    }
+
+    const hillFar = multiStageColor(['#9adbb3', '#8cd790', '#9c7a54', '#1a2938'], phaseSmooth);
+    const hillMid = multiStageColor(['#81c784', '#76c879', '#886848', '#152331'], phaseSmooth);
+    ctx.fillStyle = hillFar;
+    ctx.beginPath();
+    ctx.moveTo(-200, 230);
+    ctx.quadraticCurveTo(260, 138, 560, 200);
+    ctx.quadraticCurveTo(880, 130, W + 200, 215);
+    ctx.lineTo(W + 200, H + 200);
+    ctx.lineTo(-200, H + 200);
+    ctx.fill();
+
+    ctx.fillStyle = hillMid;
+    ctx.beginPath();
+    ctx.ellipse(494, 240, 122, 44, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    const grassTop = multiStageColor(['#a3de83', '#95d977', '#9b7b4b', '#17262f'], phaseSmooth);
+    const grassBot = multiStageColor(['#7bc67b', '#6ebd6e', '#755a3b', '#101c24'], phaseSmooth);
+    const gGrad = ctx.createLinearGradient(0, 210, 0, H);
+    gGrad.addColorStop(0, grassTop);
+    gGrad.addColorStop(1, grassBot);
+    ctx.fillStyle = gGrad;
+    ctx.fillRect(-300, 220, W + 600, H + 200);
+
+    const riverCol = multiStageColor(['#74b9ff', '#54a0ff', '#c47d5b', '#203657'], phaseSmooth);
+    ctx.strokeStyle = riverCol;
+    ctx.lineWidth = 36;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(1076, 385);
+    ctx.bezierCurveTo(1020, 470, 1040, 560, 968, 695);
+    ctx.lineTo(932, 840);
+    ctx.stroke();
+
+    ctx.strokeStyle = 'rgba(255,255,255,0.35)';
+    ctx.lineWidth = 2.5;
+    for (let i = 0; i < 6; i++) {
+      const wy = 420 + i * 52 + ((worldTime * 22) % 52);
+      const wx = 1046 - (wy - 400) * 0.25;
+      ctx.beginPath();
+      ctx.moveTo(wx - 7, wy);
+      ctx.lineTo(wx + 7, wy + 4);
+      ctx.stroke();
+    }
+
+    const pathCol = multiStageColor(['#ead7b7', '#e5cfa9', '#b8926a', '#2f3545'], phaseSmooth);
+    ctx.strokeStyle = pathCol;
+    ctx.lineWidth = 30;
+    ctx.beginPath();
+    ctx.moveTo(165, 345); ctx.quadraticCurveTo(330, 410, PLAZA.x, PLAZA.y);
+    ctx.moveTo(675, 295); ctx.quadraticCurveTo(640, 390, PLAZA.x, PLAZA.y);
+    ctx.moveTo(905, 275); ctx.quadraticCurveTo(790, 390, PLAZA.x, PLAZA.y);
+    ctx.moveTo(PLAZA.x, PLAZA.y); ctx.quadraticCurveTo(530, 600, 380, 650);
+    ctx.moveTo(PLAZA.x, PLAZA.y); ctx.quadraticCurveTo(690, 600, 960, 625);
+    ctx.stroke();
+
+    // 中央広場の石畳（人が減るほど広々とした静寂が際立つ）
+    const plazaCol = multiStageColor(['#f5e8d2', '#efe0c4', '#c29b70', '#272e3f'], phaseSmooth);
+    const plazaRim = multiStageColor(['#d4bfa0', '#cbb492', '#9c7853', '#1c2231'], phaseSmooth);
+    ctx.fillStyle = plazaRim;
+    ctx.beginPath();
+    ctx.ellipse(PLAZA.x, PLAZA.y + 4, PLAZA.rx + 9, PLAZA.ry + 7, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = plazaCol;
+    ctx.beginPath();
+    ctx.ellipse(PLAZA.x, PLAZA.y, PLAZA.rx, PLAZA.ry, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.strokeStyle = plazaRim;
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.ellipse(PLAZA.x, PLAZA.y, PLAZA.rx * 0.66, PLAZA.ry * 0.66, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.ellipse(PLAZA.x, PLAZA.y, 26, 15, 0, 0, Math.PI * 2);
+    ctx.stroke();
+
+    const freeCount = villagers.filter(v => !v.assignedObjId).length;
+    if (freeCount >= 6 && phaseSmooth < 1.8) {
+      for (const b of plazaBirds) {
+        const hop = Math.abs(Math.sin(worldTime * 4.5 + b.hopPhase)) * 4;
+        ctx.fillStyle = '#fff8e7';
+        ctx.beginPath();
+        ctx.arc(b.x, b.y - hop, 4.8, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#f39c12';
+        ctx.beginPath();
+        ctx.moveTo(b.x + 4, b.y - hop);
+        ctx.lineTo(b.x + 8, b.y - hop + 1.5);
+        ctx.lineTo(b.x + 4, b.y - hop + 3);
+        ctx.fill();
+      }
+    }
+  }
+
+  // 建物描画 (8軒)
+  function drawBuilding(b) {
+    const nightDim = clamp(phaseSmooth - 1.7, 0, 1);
+    const wallCol = lerpColor(b.wall, '#2a3347', nightDim * 0.74);
+    const roofCol = lerpColor(b.roof, '#1d2436', nightDim * 0.64);
+
+    ctx.save();
+    ctx.translate(b.x, b.y);
+
+    ctx.fillStyle = 'rgba(0,0,0,0.15)';
+    ctx.beginPath();
+    ctx.ellipse(0, b.h * 0.45, b.w * 0.56, 13, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (b.chimney) {
+      ctx.fillStyle = lerpColor('#9b6b53', '#2d2936', nightDim * 0.6);
+      ctx.fillRect(b.w * 0.22, -b.h * 0.78, 15, 28);
+      if (phaseSmooth < 2.6) {
+        for (let i = 0; i < 2; i++) {
+          const st = ((worldTime * 0.6 + i * 0.5) % 1);
+          ctx.fillStyle = `rgba(255,255,255,${(1 - st) * 0.35})`;
+          ctx.beginPath();
+          ctx.arc(b.w * 0.29 + st * 12, -b.h * 0.82 - st * 22, 5 + st * 6, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    }
+
+    if (b.kind === 'tower') {
+      ctx.fillStyle = wallCol;
+      ctx.fillRect(-b.w * 0.42, -b.h * 0.5, b.w * 0.84, b.h * 0.95);
+      ctx.fillStyle = 'rgba(25,30,45,0.48)';
+      ctx.beginPath();
+      ctx.arc(0, -b.h * 0.22, 22, Math.PI, 0);
+      ctx.lineTo(22, -b.h * 0.03);
+      ctx.lineTo(-22, -b.h * 0.03);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = roofCol;
+      ctx.beginPath();
+      ctx.moveTo(-b.w * 0.54, -b.h * 0.48);
+      ctx.lineTo(0, -b.h * 0.88);
+      ctx.lineTo(b.w * 0.54, -b.h * 0.48);
+      ctx.closePath();
+      ctx.fill();
+    } else if (b.kind === 'doghouse') {
+      ctx.fillStyle = wallCol;
+      ctx.fillRect(-b.w * 0.45, -b.h * 0.2, b.w * 0.9, b.h * 0.66);
+      ctx.fillStyle = '#3b281e';
+      ctx.beginPath();
+      ctx.arc(0, b.h * 0.45, 16, Math.PI, 0);
+      ctx.fill();
+      ctx.fillStyle = roofCol;
+      ctx.beginPath();
+      ctx.moveTo(-b.w * 0.58, -b.h * 0.16);
+      ctx.lineTo(0, -b.h * 0.64);
+      ctx.lineTo(b.w * 0.58, -b.h * 0.16);
+      ctx.closePath();
+      ctx.fill();
+    } else {
+      ctx.fillStyle = wallCol;
+      drawRoundedRect(-b.w * 0.46, -b.h * 0.35, b.w * 0.92, b.h * 0.8, 6);
+      ctx.fill();
+
+      ctx.fillStyle = roofCol;
+      ctx.beginPath();
+      ctx.moveTo(-b.w * 0.56, -b.h * 0.30);
+      ctx.lineTo(0, -b.h * 0.78);
+      ctx.lineTo(b.w * 0.56, -b.h * 0.30);
+      ctx.closePath();
+      ctx.fill();
+
+      const winCol = phaseSmooth > 2.1 ? 'rgba(120, 140, 175, 0.32)' : '#99d8f2';
+      ctx.fillStyle = winCol;
+      ctx.fillRect(b.w * 0.13, -b.h * 0.12, 20, 20);
+      ctx.strokeStyle = roofCol;
+      ctx.lineWidth = 2;
+      ctx.strokeRect(b.w * 0.13, -b.h * 0.12, 20, 20);
+
+      if (b.kind === 'bakery') {
+        ctx.fillStyle = '#eb4d4b';
+        ctx.fillRect(-b.w * 0.44, -b.h * 0.30, b.w * 0.88, 10);
+        ctx.fillStyle = '#f6b93b';
+        ctx.beginPath();
+        ctx.arc(b.w * 0.22, -b.h * 0.42, 9, 0.3, Math.PI * 1.7);
+        ctx.fill();
+      }
+    }
+
+    ctx.restore();
+  }
+
+  // 飾り描画 (24個)
+  function drawDecoration(d) {
+    const nightDim = clamp(phaseSmooth - 1.7, 0, 1);
+    const sway = Math.sin(worldTime * 1.8 + d.x * 0.05) * 3;
+
+    if (d.kind === 'tree') {
+      const greens = ['#58b368', '#6ab04c', '#4ca173'];
+      const leafCol = lerpColor(greens[d.hue % 3], '#18302e', nightDim * 0.76);
+      ctx.save();
+      ctx.translate(d.x, d.y);
+      ctx.scale(d.s, d.s);
+      ctx.fillStyle = 'rgba(0,0,0,0.13)';
+      ctx.beginPath();
+      ctx.ellipse(0, 16, 26, 9, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = lerpColor('#8c5a3c', '#2e2426', nightDim * 0.65);
+      ctx.fillRect(-6, -16, 12, 32);
+      ctx.fillStyle = leafCol;
+      ctx.beginPath();
+      ctx.arc(sway * 0.5, -36, 26, 0, Math.PI * 2);
+      ctx.arc(-16 + sway * 0.4, -24, 19, 0, Math.PI * 2);
+      ctx.arc(16 + sway * 0.4, -24, 19, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    } else if (d.kind === 'pine') {
+      const leafCol = lerpColor('#3b8d61', '#142929', nightDim * 0.75);
+      ctx.save();
+      ctx.translate(d.x, d.y);
+      ctx.scale(d.s, d.s);
+      ctx.fillStyle = lerpColor('#784b31', '#282022', nightDim * 0.65);
+      ctx.fillRect(-5, -8, 10, 22);
+      ctx.fillStyle = leafCol;
+      for (let i = 0; i < 3; i++) {
+        ctx.beginPath();
+        ctx.moveTo(-22 + i * 3, -6 - i * 16);
+        ctx.lineTo(sway * 0.4, -32 - i * 16);
+        ctx.lineTo(22 - i * 3, -6 - i * 16);
+        ctx.closePath();
+        ctx.fill();
+      }
+      ctx.restore();
+    } else if (d.kind === 'flowerbed') {
+      ctx.save();
+      ctx.translate(d.x, d.y);
+      ctx.fillStyle = lerpColor('#b97a56', '#3a2d2d', nightDim * 0.7);
+      drawRoundedRect(-22, -6, 44, 14, 5);
+      ctx.fill();
+      for (let i = -2; i <= 2; i++) {
+        ctx.fillStyle = lerpColor('#4cd137', '#1e4229', nightDim * 0.7);
+        ctx.fillRect(i * 8 - 1, -13, 2, 8);
+        ctx.fillStyle = lerpColor(i % 2 === 0 ? d.c1 : d.c2, '#4a5568', nightDim * 0.6);
+        ctx.beginPath();
+        ctx.arc(i * 8 + sway * 0.25, -14, 4.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    } else if (d.kind === 'bench') {
+      // 村人が2人並んで腰掛けられる木製ベンチ
+      ctx.save();
+      ctx.translate(d.x, d.y);
+      ctx.fillStyle = 'rgba(0,0,0,0.14)';
+      ctx.beginPath();
+      ctx.ellipse(0, 10, 28, 6, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = lerpColor('#8d5524', '#2e2323', nightDim * 0.7);
+      ctx.fillRect(-23, -15, 4, 24);
+      ctx.fillRect(19, -15, 4, 24);
+      ctx.fillStyle = lerpColor('#c68642', '#3d302f', nightDim * 0.7);
+      drawRoundedRect(-27, -14, 54, 7, 2.5);
+      ctx.fill();
+      drawRoundedRect(-27, -4, 54, 7, 2.5);
+      ctx.fill();
+      ctx.restore();
+    } else if (d.kind === 'lamp') {
+      ctx.save();
+      ctx.translate(d.x, d.y);
+      ctx.strokeStyle = lerpColor('#4b5d67', '#202833', nightDim * 0.6);
+      ctx.lineWidth = 3.5;
+      ctx.beginPath();
+      ctx.moveTo(0, 10);
+      ctx.lineTo(0, -26);
+      ctx.stroke();
+      ctx.fillStyle = phaseSmooth > 1.8 && phaseSmooth < 2.5 ? 'rgba(255,210,130,0.4)' : 'rgba(180,200,215,0.3)';
+      ctx.beginPath();
+      ctx.arc(0, -30, 6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    } else if (d.kind === 'fence') {
+      ctx.save();
+      ctx.translate(d.x, d.y);
+      ctx.fillStyle = lerpColor('#cfa372', '#3d3638', nightDim * 0.7);
+      for (let i = -2; i <= 2; i++) {
+        ctx.fillRect(i * 10 - 2, -12, 4, 18);
+      }
+      ctx.fillRect(-24, -7, 48, 3);
+      ctx.fillRect(-24, 0, 48, 3);
+      ctx.restore();
+    } else if (d.kind === 'bridge') {
+      ctx.save();
+      ctx.translate(d.x, d.y);
+      ctx.fillStyle = lerpColor('#b88b5a', '#3a3235', nightDim * 0.68);
+      drawRoundedRect(-30, -13, 60, 26, 6);
+      ctx.fill();
+      ctx.strokeStyle = lerpColor('#7f5539', '#252024', nightDim * 0.7);
+      ctx.lineWidth = 3;
+      ctx.strokeRect(-28, -12, 56, 24);
+      ctx.restore();
+    } else if (d.kind === 'barrels') {
+      ctx.save();
+      ctx.translate(d.x, d.y);
+      ctx.fillStyle = lerpColor('#9c6644', '#332726', nightDim * 0.7);
+      drawRoundedRect(-14, -8, 14, 18, 4);
+      ctx.fill();
+      drawRoundedRect(2, -5, 13, 16, 4);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  // --- 改善2：大きく脈打つ配置リング（ドラッグ中は全箇所が鮮明に発光）＋ 約1.3倍大きくした物本体 ---
+  function drawSoundObject(obj) {
+    const hasOwner = assignedByObj.has(obj.id);
+    const isDraggingNow = !!(dragVillager && dragVillager.dragging);
+    const isHovered = hoveredObj && hoveredObj.id === obj.id;
+    const nightDim = clamp(phaseSmooth - 1.7, 0, 1);
+    const pulse = 0.5 + 0.5 * Math.sin(worldTime * (isDraggingNow ? 7.2 : 3.6) + obj.x * 0.025);
+
+    // 1. そばの光る持ち場リング
+    ctx.save();
+    ctx.translate(obj.slotX, obj.slotY);
+
+    // 物本体と持ち場リングをつなぐガイド点線
+    ctx.strokeStyle = isHovered
+      ? '#ffffff'
+      : (isDraggingNow
+          ? 'rgba(255, 245, 140, 0.92)'
+          : (hasOwner ? 'rgba(255, 225, 130, 0.6)' : `rgba(255, 250, 190, ${0.48 + pulse * 0.35})`));
+    ctx.lineWidth = isDraggingNow ? 3.5 : 2.5;
+    ctx.setLineDash([6, 5]);
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(obj.x - obj.slotX, obj.y - obj.slotY);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    if (!hasOwner || isDraggingNow || isHovered) {
+      // 大きく脈打つ二重の光輪＋ドラッグ中のビーコン発光
+      const baseScale = isHovered ? 1.38 : (isDraggingNow ? 1.12 + pulse * 0.20 : 0.96 + pulse * 0.16);
+      ctx.save();
+      ctx.scale(baseScale, baseScale);
+
+      // 外側のふんわり光る放射グロー
+      const outerR = isDraggingNow ? 44 : 36;
+      const g = ctx.createRadialGradient(0, 2, 4, 0, 2, outerR);
+      if (isHovered) {
+        g.addColorStop(0, 'rgba(255, 255, 200, 0.95)');
+        g.addColorStop(0.6, 'rgba(255, 230, 60, 0.65)');
+        g.addColorStop(1, 'rgba(255, 200, 0, 0)');
+      } else if (isDraggingNow) {
+        g.addColorStop(0, `rgba(255, 252, 175, ${0.75 + pulse * 0.2})`);
+        g.addColorStop(0.65, `rgba(255, 210, 50, ${0.42 + pulse * 0.2})`);
+        g.addColorStop(1, 'rgba(255, 190, 0, 0)');
+      } else {
+        g.addColorStop(0, `rgba(255, 248, 170, ${0.42 + pulse * 0.25})`);
+        g.addColorStop(0.7, `rgba(255, 220, 80, ${0.20 + pulse * 0.15})`);
+        g.addColorStop(1, 'rgba(255, 200, 0, 0)');
+      }
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.ellipse(0, 2, outerR, outerR * 0.62, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // くっきりしたメイン楕円リング（大きめ 33 x 19）
+      ctx.strokeStyle = isHovered
+        ? '#ffffff'
+        : (isDraggingNow ? '#ffe600' : `rgba(255, 240, 110, ${0.68 + pulse * 0.30})`);
+      ctx.lineWidth = isHovered ? 4.8 : (isDraggingNow ? 4.2 : 3.2);
+      ctx.beginPath();
+      ctx.ellipse(0, 2, 33, 19, 0, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // 内側の白いハイライトリング
+      ctx.strokeStyle = isDraggingNow ? 'rgba(255,255,255,0.9)' : `rgba(255,255,255,${0.4 + pulse * 0.35})`;
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.ellipse(0, 2, 23, 13, 0, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // ドラッグ中は下向きの「ここへ置ける」バウンド矢印を表示して迷わせない
+      if (isDraggingNow && !hasOwner) {
+        const bounceY = -22 - pulse * 9;
+        ctx.fillStyle = isHovered ? '#ffffff' : '#fff200';
+        ctx.strokeStyle = '#d35400';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(0, bounceY + 10);
+        ctx.lineTo(-9, bounceY);
+        ctx.lineTo(-4, bounceY);
+        ctx.lineTo(-4, bounceY - 9);
+        ctx.lineTo(4, bounceY - 9);
+        ctx.lineTo(4, bounceY);
+        ctx.lineTo(9, bounceY);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+      }
+      ctx.restore();
+    } else {
+      // 配置済みの持ち場台座
+      ctx.fillStyle = lerpColor('#d8c3a5', '#4b5568', nightDim * 0.5);
+      ctx.beginPath();
+      ctx.ellipse(0, 4, 24, 13, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#ffd32a';
+      ctx.lineWidth = 2.6;
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // 2. 物本体の描画（初版より約1.3倍スケールアップ＋ドラッグ中は物自体にも明るいハイライト縁取り）
+    const a = obj.anim;
+    ctx.save();
+    ctx.translate(obj.x, obj.y);
+    ctx.scale(1.28, 1.28);
+
+    if (isDraggingNow) {
+      ctx.save();
+      ctx.fillStyle = `rgba(255, 248, 160, ${0.18 + pulse * 0.16})`;
+      ctx.beginPath();
+      ctx.arc(0, -2, 28, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    switch (obj.id) {
+      case 'door1': {
+        ctx.fillStyle = '#4e2f14';
+        drawRoundedRect(-16, -25, 32, 40, 4);
+        ctx.fill();
+        const openW = Math.cos(a * Math.PI * 0.48) * 28;
+        ctx.fillStyle = lerpColor('#c87124', '#6b411b', nightDim * 0.48);
+        ctx.fillRect(-14, -23, Math.max(5, openW), 37);
+        ctx.fillStyle = '#ffeb3b';
+        ctx.beginPath();
+        ctx.arc(-14 + Math.max(4, openW - 5), -4, 3.2, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      }
+      case 'door2': {
+        ctx.fillStyle = '#243447';
+        drawRoundedRect(-16, -23, 32, 38, 4);
+        ctx.fill();
+        const openW = Math.cos(a * Math.PI * 0.48) * 28;
+        ctx.fillStyle = lerpColor('#29b6f6', '#28527a', nightDim * 0.48);
+        ctx.fillRect(-14, -21, Math.max(5, openW), 35);
+        ctx.fillStyle = '#e1f5fe';
+        if (openW > 10) ctx.fillRect(-11, -17, openW * 0.62, 13);
+        ctx.fillStyle = '#ffd54f';
+        ctx.beginPath();
+        ctx.arc(0, -25 - Math.sin(a * Math.PI * 3) * 2.5, 4.6, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      }
+      case 'bell': {
+        const swing = Math.sin(a * Math.PI * 4) * a * 0.55;
+        ctx.rotate(swing);
+        ctx.fillStyle = '#ffd600';
+        ctx.strokeStyle = '#b28900';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.arc(0, -5, 14, Math.PI, 0);
+        ctx.lineTo(18, 13);
+        ctx.lineTo(-18, 13);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#e65100';
+        ctx.beginPath();
+        ctx.arc(Math.sin(swing * 2) * 5, 15, 5, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      }
+      case 'rain': {
+        const puff = 1 + Math.sin(a * Math.PI) * 0.1;
+        ctx.scale(puff, puff);
+        ctx.fillStyle = hasOwner
+          ? lerpColor('#78909c', '#4b6584', nightDim * 0.5)
+          : lerpColor('#dce4ec', '#606b7d', nightDim * 0.55);
+        ctx.beginPath();
+        ctx.arc(-21, 4, 19, 0, Math.PI * 2);
+        ctx.arc(0, -6, 25, 0, Math.PI * 2);
+        ctx.arc(22, 4, 18, 0, Math.PI * 2);
+        ctx.fill();
+        if (a > 0.05 || hasOwner) {
+          const dropAlpha = a > 0.05 ? 0.95 : 0.55;
+          ctx.strokeStyle = `rgba(100, 181, 246, ${dropAlpha})`;
+          ctx.lineWidth = 2.6;
+          for (let i = -2; i <= 2; i++) {
+            const dy = ((worldTime * (a > 0.05 ? 120 : 55) + i * 19) % 46);
+            ctx.beginPath();
+            ctx.moveTo(i * 11, 20 + dy);
+            ctx.lineTo(i * 11 - 2, 29 + dy);
+            ctx.stroke();
+          }
+        }
+        break;
+      }
+      case 'windmill': {
+        const extraSpin = a * 2.2;
+        ctx.rotate(windmillAngle + extraSpin);
+        ctx.strokeStyle = lerpColor('#5c3c24', '#2e221d', nightDim * 0.5);
+        ctx.fillStyle = lerpColor('#fff8eb', '#a6b1c2', nightDim * 0.55);
+        ctx.lineWidth = 3;
+        for (let i = 0; i < 4; i++) {
+          ctx.rotate(Math.PI * 0.5);
+          ctx.beginPath();
+          ctx.moveTo(0, 0);
+          ctx.lineTo(0, -45);
+          ctx.stroke();
+          ctx.fillRect(2, -43, 14, 29);
+          ctx.strokeRect(2, -43, 14, 29);
+        }
+        ctx.fillStyle = '#e67e22';
+        ctx.beginPath();
+        ctx.arc(0, 0, 6.5, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      }
+      case 'dog': {
+        const hop = Math.abs(Math.sin(a * Math.PI * 2)) * 12;
+        const wag = Math.sin(worldTime * (a > 0 ? 18 : 6)) * 6;
+        ctx.translate(6, -hop);
+        ctx.strokeStyle = '#c87f4a';
+        ctx.lineWidth = 4.2;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(-13, 0);
+        ctx.lineTo(-22, -9 + wag);
+        ctx.stroke();
+        ctx.fillStyle = lerpColor('#e09153', '#84593a', nightDim * 0.5);
+        ctx.beginPath();
+        ctx.ellipse(-2, 4, 14, 9.5, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(11, -4, 10, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#8c522b';
+        ctx.beginPath();
+        ctx.ellipse(7, -3, 4.2, 7.5, 0.3, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#2d3436';
+        ctx.beginPath();
+        ctx.arc(14, -6, 2.0, 0, Math.PI * 2);
+        ctx.arc(19, -3, 2.5, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      }
+      case 'faucet': {
+        ctx.fillStyle = lerpColor('#95a5a6', '#4b5563', nightDim * 0.5);
+        drawRoundedRect(-19, 4, 38, 16, 5);
+        ctx.fill();
+        ctx.strokeStyle = lerpColor('#7f8c8d', '#576574', nightDim * 0.45);
+        ctx.lineWidth = 5.2;
+        ctx.beginPath();
+        ctx.moveTo(-10, 4);
+        ctx.lineTo(-10, -16);
+        ctx.arc(-3, -16, 7.5, Math.PI, 0, false);
+        ctx.stroke();
+        ctx.save();
+        ctx.translate(-10, -23);
+        ctx.rotate(a * Math.PI * 2);
+        ctx.fillStyle = '#ff5252';
+        ctx.fillRect(-8, -2.5, 16, 5);
+        ctx.restore();
+        if (a > 0.05) {
+          ctx.fillStyle = '#40c4ff';
+          ctx.fillRect(2, -12, 5.5, 18);
+          ctx.beginPath();
+          ctx.arc(4.5, 6, 6.5 * a, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        break;
+      }
+      case 'swing': {
+        const sw = Math.sin(worldTime * 2.2) * 0.08 + Math.sin(a * Math.PI * 3) * a * 0.45;
+        ctx.translate(0, -27);
+        ctx.rotate(sw);
+        ctx.strokeStyle = '#deb887';
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.moveTo(-10, 0); ctx.lineTo(-10, 33);
+        ctx.moveTo(10, 0);  ctx.lineTo(10, 33);
+        ctx.stroke();
+        ctx.fillStyle = '#d35400';
+        drawRoundedRect(-15, 32, 30, 6.5, 3);
+        ctx.fill();
+        break;
+      }
+      case 'waterwheel': {
+        const rot = waterwheelAngle + a * 2.0;
+        ctx.save();
+        ctx.rotate(rot);
+        ctx.strokeStyle = lerpColor('#8d5b3c', '#453227', nightDim * 0.5);
+        ctx.lineWidth = 4.2;
+        ctx.beginPath();
+        ctx.arc(0, 0, 23, 0, Math.PI * 2);
+        ctx.stroke();
+        for (let i = 0; i < 8; i++) {
+          ctx.rotate(Math.PI / 4);
+          ctx.beginPath();
+          ctx.moveTo(0, 0);
+          ctx.lineTo(0, -26);
+          ctx.stroke();
+        }
+        ctx.restore();
+        if (a > 0.05) {
+          ctx.fillStyle = 'rgba(178, 235, 242, 0.9)';
+          for (let i = 0; i < 4; i++) {
+            ctx.beginPath();
+            ctx.arc(16 + i * 4, 14 - a * 12 + (i % 2) * 6, 3.8, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+        break;
+      }
+      case 'bicycle': {
+        const shake = Math.sin(a * Math.PI * 8) * a * 3;
+        ctx.translate(shake, 0);
+        ctx.strokeStyle = '#2c3e50';
+        ctx.lineWidth = 3.2;
+        ctx.beginPath();
+        ctx.arc(-17, 8, 11.5, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(17, 8, 11.5, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.strokeStyle = '#ff3f34';
+        ctx.lineWidth = 3.5;
+        ctx.beginPath();
+        ctx.moveTo(-17, 8); ctx.lineTo(-2, -7); ctx.lineTo(15, -7); ctx.lineTo(17, 8);
+        ctx.moveTo(-17, 8); ctx.lineTo(2, 8); ctx.lineTo(-2, -7);
+        ctx.moveTo(15, -7); ctx.lineTo(12, -17);
+        ctx.stroke();
+        ctx.fillStyle = '#ffd600';
+        ctx.beginPath();
+        ctx.arc(12, -19, 5 + a * 2, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      }
+      case 'shoes': {
+        ctx.fillStyle = lerpColor('#bdc3c7', '#57606f', nightDim * 0.5);
+        for (let i = -1; i <= 1; i++) {
+          ctx.beginPath();
+          ctx.ellipse(i * 19, 11, 10.5, 5.8, 0, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        const stepL = a > 0 ? Math.max(0, Math.sin(a * Math.PI * 2)) * 11 : 0;
+        const stepR = a > 0 ? Math.max(0, -Math.sin(a * Math.PI * 2)) * 11 : 0;
+        const drawBoot = (bx, by, col) => {
+          ctx.fillStyle = col;
+          ctx.strokeStyle = '#7f5539';
+          ctx.lineWidth = 1.4;
+          drawRoundedRect(bx - 6, by - 13, 11, 14, 3);
+          ctx.fill(); ctx.stroke();
+          drawRoundedRect(bx - 6, by - 4, 16, 7.5, 3);
+          ctx.fill(); ctx.stroke();
+        };
+        drawBoot(-10, 8 - stepL, '#ffd600');
+        drawBoot(10, 8 - stepR, '#ffab00');
+        break;
+      }
+      case 'chest': {
+        const lidOpen = Math.sin(a * Math.PI) * 12;
+        ctx.fillStyle = lerpColor('#8e5a2b', '#4d3219', nightDim * 0.45);
+        drawRoundedRect(-20, -4, 40, 21, 4);
+        ctx.fill();
+        ctx.strokeStyle = '#ffd600';
+        ctx.lineWidth = 3.2;
+        ctx.strokeRect(-19, -3, 38, 19);
+        if (lidOpen > 2) {
+          ctx.fillStyle = '#fff59d';
+          ctx.fillRect(-15, -4 - lidOpen * 0.6, 30, lidOpen * 0.7);
+        }
+        ctx.fillStyle = lerpColor('#a96e38', '#5e3e20', nightDim * 0.45);
+        drawRoundedRect(-21, -17 - lidOpen, 42, 14, 5);
+        ctx.fill();
+        ctx.fillStyle = '#ffd600';
+        ctx.save();
+        ctx.translate(0, -2);
+        ctx.rotate(a * Math.PI * 1.5);
+        ctx.beginPath();
+        ctx.arc(0, 0, 5.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillRect(4, -1.8, 9, 3.6);
+        ctx.restore();
+        break;
+      }
+      case 'well': {
+        ctx.strokeStyle = lerpColor('#7f5539', '#3d2b22', nightDim * 0.5);
+        ctx.lineWidth = 3.8;
+        ctx.beginPath();
+        ctx.moveTo(-16, 2); ctx.lineTo(-16, -25);
+        ctx.moveTo(16, 2);  ctx.lineTo(16, -25);
+        ctx.stroke();
+        ctx.fillStyle = lerpColor('#c0392b', '#5c2323', nightDim * 0.5);
+        ctx.beginPath();
+        ctx.moveTo(-23, -23); ctx.lineTo(0, -37); ctx.lineTo(23, -23);
+        ctx.closePath();
+        ctx.fill();
+        const bucketY = -14 + Math.sin(a * Math.PI) * 14;
+        ctx.strokeStyle = '#ecf0f1';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(0, -23); ctx.lineTo(0, bucketY);
+        ctx.stroke();
+        ctx.fillStyle = '#c68642';
+        ctx.fillRect(-6.5, bucketY, 13, 10.5);
+        ctx.fillStyle = lerpColor('#95a5a6', '#57606f', nightDim * 0.5);
+        drawRoundedRect(-20, 0, 40, 17, 4);
+        ctx.fill();
+        break;
+      }
+    }
+
+    ctx.restore();
+  }
+
+  // --- 改善1：一目で何の音か判別できる、明るく鮮やかな輪郭付き絵アイコン ---
+  function drawSoundSymbol(type, x, y, r) {
+    ctx.save();
+    ctx.translate(x, y);
+    const s = r / 18;
+    ctx.scale(s, s);
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    switch (type) {
+      case 'door1': // 木のドア
+        ctx.fillStyle = '#d35400';
+        ctx.strokeStyle = '#5d2906';
+        ctx.lineWidth = 1.8;
+        drawRoundedRect(-10, -13, 16, 26, 2.5);
+        ctx.fill(); ctx.stroke();
+        ctx.fillStyle = '#ffeb3b';
+        ctx.beginPath(); ctx.arc(2.5, 0, 2.4, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = '#ff9800'; ctx.lineWidth = 2.4;
+        ctx.beginPath(); ctx.arc(8, 0, 6, -0.7, 0.7); ctx.stroke();
+        ctx.beginPath(); ctx.arc(10, 0, 10, -0.6, 0.6); ctx.stroke();
+        break;
+      case 'door2': // 青いお店ドア＋ベル
+        ctx.fillStyle = '#039be5';
+        ctx.strokeStyle = '#01579b';
+        ctx.lineWidth = 1.8;
+        drawRoundedRect(-11, -12, 15, 24, 2.5);
+        ctx.fill(); ctx.stroke();
+        ctx.fillStyle = '#e1f5fe';
+        ctx.fillRect(-8, -9, 9, 8);
+        ctx.fillStyle = '#ffd600';
+        ctx.strokeStyle = '#e65100';
+        ctx.lineWidth = 1.4;
+        ctx.beginPath(); ctx.arc(7, -3, 5.5, Math.PI, 0); ctx.lineTo(13, 6); ctx.lineTo(1, 6); ctx.closePath();
+        ctx.fill(); ctx.stroke();
+        break;
+      case 'shoes': // 黄色い靴ペア
+        ctx.fillStyle = '#ffc107';
+        ctx.strokeStyle = '#795548';
+        ctx.lineWidth = 1.7;
+        drawRoundedRect(-13, -7, 10, 12, 3); ctx.fill(); ctx.stroke();
+        drawRoundedRect(-13, -1, 14, 6, 2.5); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = '#ff9800';
+        drawRoundedRect(1, -1, 10, 12, 3); ctx.fill(); ctx.stroke();
+        drawRoundedRect(1, 5, 14, 6, 2.5); ctx.fill(); ctx.stroke();
+        break;
+      case 'rain': // 水色雲と鮮やかな雨粒
+        ctx.fillStyle = '#ffffff';
+        ctx.strokeStyle = '#0288d1';
+        ctx.lineWidth = 1.8;
+        ctx.beginPath();
+        ctx.arc(-6, -5, 5.5, 0, Math.PI * 2);
+        ctx.arc(1, -8, 7, 0, Math.PI * 2);
+        ctx.arc(8, -5, 5, 0, Math.PI * 2);
+        ctx.fill(); ctx.stroke();
+        ctx.fillStyle = '#00b0ff';
+        for (const [dx, dy] of [[-7, 6], [1, 9], [8, 6]]) {
+          ctx.beginPath();
+          ctx.moveTo(dx, dy - 5);
+          ctx.quadraticCurveTo(dx + 4.5, dy + 2, dx, dy + 4.5);
+          ctx.quadraticCurveTo(dx - 4.5, dy + 2, dx, dy - 5);
+          ctx.fill();
+        }
+        break;
+      case 'bell': // 黄金の鐘
+        ctx.fillStyle = '#ffd600';
+        ctx.strokeStyle = '#bf360c';
+        ctx.lineWidth = 1.8;
+        ctx.beginPath(); ctx.arc(0, -4, 8, Math.PI, 0); ctx.lineTo(11, 7); ctx.lineTo(-11, 7); ctx.closePath();
+        ctx.fill(); ctx.stroke();
+        ctx.fillStyle = '#ff3d00';
+        ctx.beginPath(); ctx.arc(0, 9.5, 3.5, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = '#ff9100'; ctx.lineWidth = 2.2;
+        ctx.beginPath(); ctx.arc(-10, -1, 5, 2.3, 3.9); ctx.stroke();
+        ctx.beginPath(); ctx.arc(10, -1, 5, -0.8, 0.8); ctx.stroke();
+        break;
+      case 'dog': // かわいい子犬の顔
+        ctx.fillStyle = '#f39c12';
+        ctx.strokeStyle = '#6e2c00';
+        ctx.lineWidth = 1.7;
+        ctx.beginPath(); ctx.arc(-1, 1, 9.5, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = '#a04000';
+        ctx.beginPath(); ctx.ellipse(-9, 1, 3.8, 7, 0.3, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = '#1e272e';
+        ctx.beginPath(); ctx.arc(2, -1.5, 1.9, 0, Math.PI * 2); ctx.arc(6.5, 1, 2.4, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = '#ff1744'; ctx.lineWidth = 2.4;
+        ctx.beginPath(); ctx.moveTo(10, -6); ctx.lineTo(14, -10); ctx.moveTo(11, 0); ctx.lineTo(15.5, 0); ctx.stroke();
+        break;
+      case 'faucet': // 赤ハンドル蛇口と水滴
+        ctx.strokeStyle = '#455a64'; ctx.lineWidth = 4.2;
+        ctx.beginPath(); ctx.moveTo(-10, -5); ctx.lineTo(2, -5); ctx.arc(2, 0, 5, -Math.PI * 0.5, 0); ctx.stroke();
+        ctx.fillStyle = '#ff1744';
+        ctx.fillRect(-9, -11, 10, 3.5);
+        ctx.fillStyle = '#00b0ff';
+        ctx.beginPath();
+        ctx.moveTo(7, 4);
+        ctx.quadraticCurveTo(12, 11, 7, 13.5);
+        ctx.quadraticCurveTo(2, 11, 7, 4);
+        ctx.fill();
+        break;
+      case 'windmill': // 風車の4枚羽根
+        ctx.strokeStyle = '#00838f';
+        ctx.fillStyle = '#ffffff';
+        ctx.lineWidth = 1.8;
+        for (let i = 0; i < 4; i++) {
+          ctx.save();
+          ctx.rotate((i * Math.PI) / 2 + 0.4);
+          ctx.fillRect(-2.5, -13, 6, 10);
+          ctx.strokeRect(-2.5, -13, 6, 10);
+          ctx.restore();
+        }
+        ctx.fillStyle = '#ff6f00';
+        ctx.beginPath(); ctx.arc(0, 0, 3.5, 0, Math.PI * 2); ctx.fill();
+        break;
+      case 'chest': // 黄金の鍵
+        ctx.fillStyle = '#ffd600';
+        ctx.strokeStyle = '#8d6e63';
+        ctx.lineWidth = 1.8;
+        ctx.beginPath(); ctx.arc(-6, 0, 6.5, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath(); ctx.arc(-6, 0, 2.3, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#ffd600';
+        drawRoundedRect(-0.5, -2.2, 14, 4.4, 1.5); ctx.fill(); ctx.stroke();
+        ctx.fillRect(6, 2, 3, 4.5); ctx.strokeRect(6, 2, 3, 4.5);
+        ctx.fillRect(10.5, 2, 3, 4.5); ctx.strokeRect(10.5, 2, 3, 4.5);
+        break;
+      case 'bicycle': // 赤い自転車とベル
+        ctx.strokeStyle = '#263238'; ctx.lineWidth = 2.2;
+        ctx.beginPath(); ctx.arc(-8, 5, 5.5, 0, Math.PI * 2); ctx.stroke();
+        ctx.beginPath(); ctx.arc(8, 5, 5.5, 0, Math.PI * 2); ctx.stroke();
+        ctx.strokeStyle = '#ff1744'; ctx.lineWidth = 2.4;
+        ctx.beginPath();
+        ctx.moveTo(-8, 5); ctx.lineTo(-1, -4); ctx.lineTo(7, -4); ctx.lineTo(8, 5);
+        ctx.moveTo(7, -4); ctx.lineTo(5, -10);
+        ctx.stroke();
+        ctx.fillStyle = '#ffd600';
+        ctx.beginPath(); ctx.arc(5, -11, 3.5, 0, Math.PI * 2); ctx.fill();
+        break;
+      case 'well': // 木の釣瓶バケツと水しぶき
+        ctx.fillStyle = '#d35400';
+        ctx.strokeStyle = '#4e342e';
+        ctx.lineWidth = 1.8;
+        ctx.beginPath(); ctx.moveTo(-8, -3); ctx.lineTo(8, -3); ctx.lineTo(6, 10); ctx.lineTo(-6, 10); ctx.closePath();
+        ctx.fill(); ctx.stroke();
+        ctx.strokeStyle = '#00b0ff'; ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.moveTo(-3, -5); ctx.quadraticCurveTo(-8, -12, -11, -8);
+        ctx.moveTo(3, -5);  ctx.quadraticCurveTo(8, -12, 11, -8);
+        ctx.stroke();
+        break;
+      case 'swing': // ブランコ
+        ctx.strokeStyle = '#6d4c41'; ctx.lineWidth = 2.2;
+        ctx.beginPath(); ctx.moveTo(-6, -12); ctx.lineTo(-8, 5); ctx.moveTo(6, -12); ctx.lineTo(4, 5); ctx.stroke();
+        ctx.fillStyle = '#ff5722';
+        ctx.strokeStyle = '#bf360c';
+        ctx.lineWidth = 1.5;
+        drawRoundedRect(-12, 4, 20, 5, 2); ctx.fill(); ctx.stroke();
+        ctx.strokeStyle = '#ec407a'; ctx.lineWidth = 2.2;
+        ctx.beginPath(); ctx.arc(-1, 6, 12, 0.25, 1.15); ctx.stroke();
+        break;
+      case 'waterwheel': // 水車と水飛沫
+        ctx.fillStyle = '#e0f7fa';
+        ctx.strokeStyle = '#0277bd';
+        ctx.lineWidth = 2.4;
+        ctx.beginPath(); ctx.arc(0, 0, 10.5, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+        for (let i = 0; i < 4; i++) {
+          const a = (i * Math.PI) / 4;
+          ctx.beginPath();
+          ctx.moveTo(Math.cos(a) * -10.5, Math.sin(a) * -10.5);
+          ctx.lineTo(Math.cos(a) * 10.5, Math.sin(a) * 10.5);
+          ctx.stroke();
+        }
+        break;
+    }
+
+    ctx.restore();
+  }
+
+  // 村人の描画（散歩・ベンチ着席の足ぶらぶら・2〜3人の立ち話・持ち場の夜のランタン・吹き出し）
+  function drawVillager(v) {
+    const isNightLamp = v.assignedObjId && phaseSmooth > 2.05;
+    const lampAlpha = isNightLamp ? clamp((phaseSmooth - 2.05) * 1.25, 0, 1) : 0;
+    const nightDim = clamp(phaseSmooth - 1.85, 0, 1) * (isNightLamp ? 0.22 : 0.65);
+
+    ctx.save();
+    ctx.translate(v.x, v.y);
+
+    // 夜：持ち場を離れられない担当村人たちが足元に温かな明かりを灯す
+    if (lampAlpha > 0.01) {
+      const flick = 1 + Math.sin(worldTime * 7 + v.id) * 0.05;
+      const radGrad = ctx.createRadialGradient(14 * v.facing, -8, 4, 14 * v.facing, -8, 82 * flick);
+      radGrad.addColorStop(0, `rgba(255, 238, 155, ${0.68 * lampAlpha})`);
+      radGrad.addColorStop(0.5, `rgba(255, 195, 90, ${0.28 * lampAlpha})`);
+      radGrad.addColorStop(1, 'rgba(255, 170, 60, 0)');
+      ctx.fillStyle = radGrad;
+      ctx.beginPath();
+      ctx.arc(14 * v.facing, -8, 82 * flick, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    const isSitting = (!v.assignedObjId && !v.dragging && v.activity === 'sitBench');
+    const isChatting = (!v.assignedObjId && !v.dragging && v.activity === 'chat' && v.chatGroup);
+    const isChatSpeaker = isChatting && v.chatGroup.members[v.chatGroup.speakerIdx] === v;
+    const isWalking = (!v.assignedObjId && !v.dragging && !isSitting && Math.hypot(v.targetX - v.x, v.targetY - v.y) > 4);
+
+    const walkHop = isWalking ? Math.abs(Math.sin(v.stepPhase)) * 5.0 : 0;
+    const chatNod = isChatSpeaker ? Math.abs(Math.sin(worldTime * 9 + v.id)) * 3.0 : 0;
+    const speakBounce = v.mouthOpen > 0.1 ? v.mouthOpen * 3.8 : 0;
+    const liftY = v.dragging ? -15 : (isSitting ? 3 : 0);
+
+    // 足元の影
+    ctx.fillStyle = 'rgba(0,0,0,0.18)';
+    ctx.beginPath();
+    ctx.ellipse(0, 5, 13 * v.scale * v.bodyW, 5.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.translate(0, liftY - walkHop - chatNod - speakBounce);
+    ctx.scale(v.scale, v.scale);
+
+    // 足（ベンチに座っている時は手前にちょこんと出して交互にぶらぶら揺らす）
+    ctx.fillStyle = lerpColor(v.pants, '#1e2433', nightDim);
+    if (isSitting) {
+      const swingL = Math.sin(v.sitSwingPhase) * 2.5;
+      const swingR = -Math.sin(v.sitSwingPhase) * 2.5;
+      drawRoundedRect(-8 * v.bodyW, -5, 6 * v.bodyW, 8 + swingL, 2.5);
+      ctx.fill();
+      drawRoundedRect(2 * v.bodyW, -5, 6 * v.bodyW, 8 + swingR, 2.5);
+      ctx.fill();
+    } else {
+      const stride = isWalking ? Math.sin(v.stepPhase) * 3.2 : 0;
+      ctx.fillRect(-7 * v.bodyW, -7 + stride * 0.5, 5.5 * v.bodyW, 11);
+      ctx.fillRect(1.5 * v.bodyW, -7 - stride * 0.5, 5.5 * v.bodyW, 11);
+    }
+
+    // 胴体
+    ctx.fillStyle = lerpColor(v.shirt, '#252d40', nightDim);
+    drawRoundedRect(-11 * v.bodyW, -27, 22 * v.bodyW, 22, 7);
+    ctx.fill();
+
+    // 腕（発声中は口元メガホン、立ち話中は身振り手振り、散歩中は腕振り）
+    ctx.strokeStyle = lerpColor(v.skin, '#595366', nightDim);
+    ctx.lineWidth = 4.2;
+    ctx.lineCap = 'round';
+    if (v.mouthOpen > 0.08) {
+      ctx.beginPath();
+      ctx.moveTo(-10 * v.bodyW, -22); ctx.lineTo(-9, -34);
+      ctx.moveTo(10 * v.bodyW, -22);  ctx.lineTo(9, -34);
+      ctx.stroke();
+    } else if (isChatSpeaker) {
+      const wave = Math.sin(worldTime * 11 + v.id) * 7;
+      ctx.beginPath();
+      ctx.moveTo(-10 * v.bodyW, -22); ctx.lineTo(-14 * v.bodyW, -13);
+      ctx.moveTo(10 * v.bodyW, -22);  ctx.lineTo(15 * v.bodyW, -16 - wave);
+      ctx.stroke();
+    } else {
+      const armSwing = isWalking ? Math.sin(v.stepPhase) * 4.5 : 0;
+      ctx.beginPath();
+      ctx.moveTo(-10 * v.bodyW, -22); ctx.lineTo(-14 * v.bodyW, -11 + armSwing);
+      ctx.moveTo(10 * v.bodyW, -22);  ctx.lineTo(14 * v.bodyW, -11 - armSwing);
+      ctx.stroke();
+    }
+
+    // 夜の小さな手持ちランタン
+    if (lampAlpha > 0.01) {
+      const lx = 16 * v.facing;
+      const ly = -10;
+      ctx.save();
+      ctx.globalAlpha = lampAlpha;
+      ctx.strokeStyle = '#574b3c';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(lx, ly - 5, 3.5, Math.PI, 0);
+      ctx.stroke();
+      ctx.fillStyle = '#fff3a8';
+      drawRoundedRect(lx - 4.5, ly - 5, 9, 11, 2.5);
+      ctx.fill();
+      ctx.strokeStyle = '#6d4c41';
+      ctx.strokeRect(lx - 4.5, ly - 5, 9, 11);
+      ctx.restore();
+    }
+
+    // 頭
+    drawVillagerHead(v, 0, -37, 1.0, nightDim);
+    ctx.restore();
+
+    // 立ち話サークルで今話している人の頭上に小さな無音談笑フキダシ（音は出ない賑わいの可視化）
+    if (isChatSpeaker) {
+      ctx.save();
+      ctx.translate(v.x + v.facing * 6, v.y - 70 * v.scale);
+      ctx.fillStyle = 'rgba(255,255,255,0.92)';
+      ctx.strokeStyle = '#dfe6e9';
+      ctx.lineWidth = 2;
+      drawRoundedRect(-14, -12, 28, 22, 9);
+      ctx.fill();
+      ctx.stroke();
+      const iconCols = ['#ff7675', '#fdcb6e', '#55efc4', '#74b9ff'];
+      ctx.fillStyle = iconCols[v.chatIcon % 4];
+      ctx.beginPath();
+      ctx.arc(-4, -1, 3.2, 0, Math.PI * 2);
+      ctx.arc(4, -1, 3.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // 効果音を言っているときの大きな絵吹き出し
+    if (v.speechBubble && !v.dragging) {
+      const sb = v.speechBubble;
+      const fade = clamp(sb.timer * 3.5, 0, 1);
+      const wobble = 1 + Math.sin(worldTime * 22) * 0.04 * (v.mouthOpen + 0.2);
+      ctx.save();
+      ctx.translate(v.x + v.facing * 8, v.y - 80 * v.scale);
+      ctx.scale(sb.scale * wobble, sb.scale * wobble);
+      ctx.globalAlpha = fade;
+
+      ctx.fillStyle = '#ffffff';
+      ctx.strokeStyle = '#ff9800';
+      ctx.lineWidth = 3.2;
+      drawRoundedRect(-30, -26, 60, 48, 16);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.moveTo(-6, 21);
+      ctx.lineTo(-2 * v.facing, 31);
+      ctx.lineTo(6, 21);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.strokeStyle = 'rgba(255, 152, 0, 0.6)';
+      ctx.lineWidth = 2.2;
+      const ringR = 25 + ((worldTime * 24) % 10);
+      ctx.beginPath(); ctx.arc(0, -2, ringR, -0.5, 0.5); ctx.stroke();
+      ctx.beginPath(); ctx.arc(0, -2, ringR, Math.PI - 0.5, Math.PI + 0.5); ctx.stroke();
+
+      drawSoundSymbol(sb.type, 0, -2, 17);
+      ctx.restore();
+    }
+  }
+
+  function drawVillagerHead(v, x, y, s = 1.0, nightDim = 0) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(s, s);
+
+    if (v.hat === 'pigtails') {
+      ctx.fillStyle = v.hair;
+      ctx.beginPath();
+      ctx.arc(-13, 2, 5.5, 0, Math.PI * 2);
+      ctx.arc(13, 2, 5.5, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (v.hat === 'afro') {
+      ctx.fillStyle = v.hair;
+      ctx.beginPath();
+      ctx.arc(0, -4, 17, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.fillStyle = lerpColor(v.skin, '#6e6478', nightDim);
+    ctx.beginPath();
+    ctx.arc(0, 0, 12.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = v.mouthOpen > 0.1 ? 'rgba(255, 107, 107, 0.65)' : 'rgba(255, 135, 135, 0.35)';
+    ctx.beginPath();
+    ctx.arc(-7.5, 2.5, 2.8, 0, Math.PI * 2);
+    ctx.arc(7.5, 2.5, 2.8, 0, Math.PI * 2);
+    ctx.fill();
+
+    const lookX = v.facing * 1.4;
+    ctx.fillStyle = '#2d3436';
+    if (v.mouthOpen > 0.65) {
+      ctx.strokeStyle = '#2d3436';
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.moveTo(-6 + lookX, -3.5); ctx.lineTo(-3 + lookX, -1.8); ctx.lineTo(-6 + lookX, 0);
+      ctx.moveTo(6 + lookX, -3.5);  ctx.lineTo(3 + lookX, -1.8);  ctx.lineTo(6 + lookX, 0);
+      ctx.stroke();
+    } else {
+      ctx.beginPath();
+      ctx.arc(-4.2 + lookX, -2, 1.8, 0, Math.PI * 2);
+      ctx.arc(4.2 + lookX, -2, 1.8, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    if (v.mouthOpen > 0.06) {
+      const rx = v.mouthWide ? 5.6 : 4.2 + v.mouthOpen * 1.6;
+      const ry = 1.8 + v.mouthOpen * 5.2;
+      ctx.fillStyle = '#c0392b';
+      ctx.beginPath();
+      ctx.ellipse(lookX * 0.7, 5, rx, ry, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ff7675';
+      ctx.beginPath();
+      ctx.ellipse(lookX * 0.7, 6.4, rx * 0.6, ry * 0.42, 0, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      ctx.strokeStyle = '#6d4c41';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(lookX * 0.6, 3.8, 3.2, 0.15 * Math.PI, 0.85 * Math.PI);
+      ctx.stroke();
+    }
+
+    if (v.hat === 'beardCap') {
+      ctx.fillStyle = '#ecf0f1';
+      ctx.beginPath();
+      ctx.arc(0, 9.5, 7, 0, Math.PI);
+      ctx.fill();
+    }
+
+    switch (v.hat) {
+      case 'beardCap':
+        ctx.fillStyle = v.hatCol;
+        ctx.beginPath(); ctx.arc(0, -7, 12, Math.PI, 0); ctx.fill();
+        ctx.fillRect(-13, -8, 26, 3.5);
+        break;
+      case 'straw':
+        ctx.fillStyle = v.hatCol;
+        ctx.beginPath(); ctx.ellipse(0, -8, 18, 4.5, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.beginPath(); ctx.arc(0, -9, 10.5, Math.PI, 0); ctx.fill();
+        ctx.fillStyle = '#e74c3c'; ctx.fillRect(-10, -11, 20, 2.5);
+        break;
+      case 'beret':
+        ctx.fillStyle = v.hatCol;
+        ctx.beginPath(); ctx.ellipse(-2, -11, 13, 6, -0.15, 0, Math.PI * 2); ctx.fill();
+        break;
+      case 'chef':
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(-9, -15, 18, 7);
+        ctx.beginPath();
+        ctx.arc(-6, -17, 6, 0, Math.PI * 2);
+        ctx.arc(0, -19, 7, 0, Math.PI * 2);
+        ctx.arc(6, -17, 6, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      case 'tophat':
+        ctx.fillStyle = v.hatCol;
+        ctx.fillRect(-14, -10, 28, 3.5);
+        ctx.fillRect(-9, -23, 18, 14);
+        ctx.fillStyle = '#f1c40f'; ctx.fillRect(-9, -13, 18, 2.5);
+        break;
+      case 'bun':
+        ctx.fillStyle = v.hair;
+        ctx.beginPath(); ctx.arc(0, -5, 12.5, Math.PI, 0); ctx.fill();
+        ctx.beginPath(); ctx.arc(0, -17, 6, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = v.hatCol;
+        ctx.beginPath(); ctx.arc(5, -13, 3, 0, Math.PI * 2); ctx.fill();
+        break;
+      case 'bandana':
+        ctx.fillStyle = v.hatCol;
+        ctx.beginPath(); ctx.arc(0, -5, 12.6, Math.PI, 0); ctx.fill();
+        ctx.fillRect(-13, -8, 26, 4);
+        break;
+      case 'afro':
+        ctx.fillStyle = v.hair;
+        ctx.beginPath();
+        ctx.arc(-8, -11, 8, 0, Math.PI * 2);
+        ctx.arc(0, -14, 9, 0, Math.PI * 2);
+        ctx.arc(8, -11, 8, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      case 'hood':
+        ctx.strokeStyle = v.hatCol;
+        ctx.lineWidth = 4.5;
+        ctx.beginPath(); ctx.arc(0, -1, 13, Math.PI * 0.82, Math.PI * 0.18); ctx.stroke();
+        break;
+      case 'flower':
+        ctx.fillStyle = v.hair;
+        ctx.beginPath(); ctx.arc(0, -5, 12.5, Math.PI, 0); ctx.fill();
+        ctx.fillStyle = v.hatCol;
+        ctx.beginPath(); ctx.arc(9, -10, 5, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#ffeaa7';
+        ctx.beginPath(); ctx.arc(9, -10, 2, 0, Math.PI * 2); ctx.fill();
+        break;
+      case 'pigtails':
+        ctx.fillStyle = v.hair;
+        ctx.beginPath(); ctx.arc(0, -5, 12.5, Math.PI, 0); ctx.fill();
+        ctx.fillStyle = v.hatCol;
+        ctx.beginPath(); ctx.arc(-11, -2, 3, 0, Math.PI * 2); ctx.arc(11, -2, 3, 0, Math.PI * 2); ctx.fill();
+        break;
+      case 'beanie':
+        ctx.fillStyle = v.hatCol;
+        ctx.beginPath(); ctx.arc(0, -6, 12.5, Math.PI, 0); ctx.fill();
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath(); ctx.arc(0, -19, 4, 0, Math.PI * 2); ctx.fill();
+        break;
+      case 'pointy':
+        ctx.fillStyle = v.hatCol;
+        ctx.beginPath();
+        ctx.moveTo(-13, -8); ctx.lineTo(0, -26); ctx.lineTo(13, -8);
+        ctx.closePath();
+        ctx.fill();
+        break;
+    }
+
+    ctx.restore();
+  }
+
+  // --- UI描画：(a) 配置した村人の地図 ---
+  function drawMiniMap() {
+    const r = MINI_MAP_RECT;
+    ctx.save();
+
+    ctx.fillStyle = 'rgba(252, 244, 222, 0.95)';
+    ctx.strokeStyle = '#8c6239';
+    ctx.lineWidth = 3.5;
+    drawRoundedRect(r.x, r.y, r.w, r.h, 12);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#bfe3a8';
+    drawRoundedRect(r.x + 6, r.y + 6, r.w - 12, r.h - 12, 8);
+    ctx.fill();
+
+    const mx = (wx) => r.x + 10 + (wx / W) * (r.w - 20);
+    const my = (wy) => r.y + 10 + ((wy - 90) / 620) * (r.h - 20);
+
+    ctx.fillStyle = '#ead7b7';
+    ctx.beginPath();
+    ctx.ellipse(mx(PLAZA.x), my(PLAZA.y), 21, 11, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    for (const v of villagers) {
+      if (!v.assignedObjId) {
+        ctx.fillStyle = 'rgba(90, 75, 60, 0.5)';
+        ctx.beginPath();
+        ctx.arc(mx(v.x), my(v.y), 2.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    for (const obj of SOUND_OBJECTS) {
+      const px = mx(obj.slotX);
+      const py = my(obj.slotY);
+      const owner = assignedByObj.get(obj.id);
+      if (owner) {
+        ctx.fillStyle = '#fff5cc';
+        ctx.beginPath();
+        ctx.arc(px, py, 7.2, 0, Math.PI * 2);
+        ctx.fill();
+        drawVillagerHead(owner, px, py + 1, 0.4, 0);
+      } else {
+        ctx.fillStyle = 'rgba(120, 95, 65, 0.35)';
+        ctx.beginPath();
+        ctx.arc(px, py, 2.8, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    ctx.strokeStyle = '#6d4c41';
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.arc(r.x + r.w - 17, r.y + r.h - 16, 6, 0, Math.PI * 2);
+    ctx.moveTo(r.x + r.w - 12, r.y + r.h - 11);
+    ctx.lineTo(r.x + r.w - 7, r.y + r.h - 6);
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  // 左上の時間帯（3人ごとの段階進行がひと目で分かる4段階アイコン＋ドット）
+  function drawTopLeftStatus() {
+    ctx.save();
+    ctx.fillStyle = 'rgba(253, 247, 232, 0.92)';
+    ctx.strokeStyle = 'rgba(140, 98, 57, 0.8)';
+    ctx.lineWidth = 2.5;
+    drawRoundedRect(18, 16, 224, 50, 23);
+    ctx.fill();
+    ctx.stroke();
+
+    const stage = getStageIndex();
+    const cx = 45, cy = 41;
+    if (stage === 0) {
+      // 朝
+      ctx.fillStyle = '#ffb142';
+      ctx.beginPath(); ctx.arc(cx, cy + 5, 11, Math.PI, 0); ctx.fill();
+      ctx.strokeStyle = '#cc8e35'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(cx - 15, cy + 5); ctx.lineTo(cx + 15, cy + 5); ctx.stroke();
+    } else if (stage === 1) {
+      // 昼
+      ctx.fillStyle = '#f9ca24';
+      ctx.beginPath(); ctx.arc(cx, cy, 10, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = '#f0932b'; ctx.lineWidth = 2;
+      for (let i = 0; i < 8; i++) {
+        const a = (i * Math.PI) / 4;
+        ctx.beginPath();
+        ctx.moveTo(cx + Math.cos(a) * 12, cy + Math.sin(a) * 12);
+        ctx.lineTo(cx + Math.cos(a) * 15, cy + Math.sin(a) * 15);
+        ctx.stroke();
+      }
+    } else if (stage === 2) {
+      // 夕方
+      ctx.fillStyle = '#eb4d4b';
+      ctx.beginPath(); ctx.arc(cx, cy + 3, 11, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = '#ffbe76'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(cx - 15, cy + 8); ctx.lineTo(cx + 15, cy + 8); ctx.stroke();
+    } else {
+      // 夜（三日月）
+      ctx.fillStyle = '#30336b';
+      ctx.beginPath(); ctx.arc(cx, cy, 13, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#f6e58d';
+      ctx.beginPath(); ctx.arc(cx - 1, cy, 9, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#30336b';
+      ctx.beginPath(); ctx.arc(cx + 3, cy - 2, 7.5, 0, Math.PI * 2); ctx.fill();
+    }
+
+    // 3か所ごとの区切りが視覚的に分かる13人の状態ドット
+    const assignedCount = assignedByObj.size;
+    for (let i = 0; i < villagers.length; i++) {
+      const groupGap = Math.floor(i / 3) * 3;
+      const dx = 74 + i * 10.5 + groupGap;
+      const isSound = i < assignedCount;
+      if (isSound) {
+        ctx.fillStyle = '#ff9800';
+        ctx.beginPath(); ctx.arc(dx, 44, 4.2, 0, Math.PI * 2); ctx.fill();
+        ctx.fillRect(dx + 2, 33, 2.2, 11);
+      } else {
+        ctx.fillStyle = '#95a5a6';
+        ctx.beginPath(); ctx.arc(dx, 38, 2.8, 0, Math.PI * 2); ctx.fill();
+        ctx.beginPath(); ctx.arc(dx, 45, 3.6, Math.PI, 0); ctx.fill();
+      }
+    }
+
+    ctx.restore();
+  }
+
+  // --- 改善1：明るく見やすい音コレクション帯（未獲得は薄いパステル絵、鳴った音は鮮やかに発光！） ---
+  function drawCollectionBar() {
+    const b = COLLECTION_BAR;
+    ctx.save();
+
+    // 明るいクリーム木のボード背景にして暗い沈みを解消
+    const barGrad = ctx.createLinearGradient(0, b.y, 0, b.y + b.h);
+    barGrad.addColorStop(0, 'rgba(255, 250, 235, 0.96)');
+    barGrad.addColorStop(1, 'rgba(242, 226, 196, 0.96)');
+    ctx.fillStyle = barGrad;
+    ctx.strokeStyle = '#b07d4b';
+    ctx.lineWidth = 3.5;
+    drawRoundedRect(b.x, b.y, b.w, b.h, 24);
+    ctx.fill();
+    ctx.stroke();
+
+    // 左端の音符エンブレム
+    const ex = b.x + 48, ey = b.y + b.h * 0.5;
+    ctx.fillStyle = '#ff9800';
+    ctx.beginPath();
+    ctx.arc(ex - 8, ey + 6, 7.5, 0, Math.PI * 2);
+    ctx.arc(ex + 9, ey + 3, 6.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#ff9800';
+    ctx.lineWidth = 3.5;
+    ctx.beginPath();
+    ctx.moveTo(ex - 2, ey + 6);
+    ctx.lineTo(ex - 2, ey - 14);
+    ctx.lineTo(ex + 14, ey - 17);
+    ctx.lineTo(ex + 14, ey + 3);
+    ctx.stroke();
+
+    // 13種類の効果音バッジ
+    for (let i = 0; i < SOUND_OBJECTS.length; i++) {
+      const obj = SOUND_OBJECTS[i];
+      const c = getBadgeCenter(i);
+      const rec = collectedSounds.get(obj.id);
+      const hasNow = assignedByObj.has(obj.id);
+
+      ctx.save();
+      ctx.translate(c.x, c.y);
+
+      if (rec) {
+        // 鳴った音：金色の後光＋鮮やかな明るい色のバッジでくっきり光る
+        const sc = 1 + rec.pulse * 0.24;
+        ctx.scale(sc, sc);
+
+        const glowR = 36 + Math.sin(worldTime * 4.5 + i) * 2.5;
+        const glow = ctx.createRadialGradient(0, 0, 14, 0, 0, glowR);
+        glow.addColorStop(0, 'rgba(255, 235, 59, 0.85)');
+        glow.addColorStop(0.65, 'rgba(255, 193, 7, 0.35)');
+        glow.addColorStop(1, 'rgba(255, 193, 7, 0)');
+        ctx.fillStyle = glow;
+        ctx.beginPath();
+        ctx.arc(0, 0, glowR, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = obj.badgeBg;
+        ctx.strokeStyle = hasNow ? '#ff9800' : '#fbc02d';
+        ctx.lineWidth = hasNow ? 4 : 2.8;
+        ctx.beginPath();
+        ctx.arc(0, 0, 27, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        // 内側の白い輝きリング
+        ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+        ctx.lineWidth = 1.8;
+        ctx.beginPath();
+        ctx.arc(0, 0, 23, 0, Math.PI * 2);
+        ctx.stroke();
+
+        // 鮮やかなフルカラー絵アイコン
+        drawSoundSymbol(obj.id, 0, 0, 18.5);
+
+        // 鳴らした回数に応じて上部にきらめく金星
+        const starsN = Math.min(3, Math.ceil(rec.count / 2));
+        for (let s = 0; s < starsN; s++) {
+          ctx.fillStyle = '#ffab00';
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = 1.2;
+          ctx.beginPath();
+          ctx.arc((s - (starsN - 1) * 0.5) * 10, -26, 4.0, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
+      } else {
+        // まだ鳴っていない音：明るい白ベース枠に薄く絵が見えるので「何の音がまだか」一目で判別できる
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.78)';
+        ctx.strokeStyle = 'rgba(180, 155, 125, 0.55)';
+        ctx.lineWidth = 2;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        ctx.arc(0, 0, 26, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        ctx.globalAlpha = 0.36;
+        drawSoundSymbol(obj.id, 0, 0, 17.5);
+      }
+
+      ctx.restore();
+    }
+
+    ctx.restore();
+  }
+
+  // 地図タップ時に大きく見える配置状況モーダル
+  function drawExpandedMapModal() {
+    if (mapModalAnim <= 0.01) return;
+    ctx.save();
+    ctx.globalAlpha = mapModalAnim;
+    ctx.fillStyle = 'rgba(15, 20, 32, 0.62)';
+    ctx.fillRect(-300, -200, W + 600, H + 400);
+
+    const mw = 860, mh = 590;
+    const mx0 = (W - mw) * 0.5;
+    const my0 = (H - mh) * 0.5 - 12;
+
+    ctx.translate(W * 0.5, H * 0.5);
+    const pop = 0.88 + 0.12 * mapModalAnim;
+    ctx.scale(pop, pop);
+    ctx.translate(-W * 0.5, -H * 0.5);
+
+    ctx.fillStyle = '#fbf2d8';
+    ctx.strokeStyle = '#7f5539';
+    ctx.lineWidth = 6;
+    drawRoundedRect(mx0, my0, mw, mh, 24);
+    ctx.fill();
+    ctx.stroke();
+
+    const pad = 28;
+    const fx = mx0 + pad, fy = my0 + pad, fw = mw - pad * 2, fh = mh - pad * 2;
+    ctx.fillStyle = '#c8e9b4';
+    drawRoundedRect(fx, fy, fw, fh, 16);
+    ctx.fill();
+
+    const mapX = (wx) => fx + 24 + (wx / W) * (fw - 48);
+    const mapY = (wy) => fy + 16 + ((wy - 85) / 625) * (fh - 32);
+
+    ctx.strokeStyle = '#74b9ff';
+    ctx.lineWidth = 18;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(mapX(1076), mapY(385));
+    ctx.quadraticCurveTo(mapX(1025), mapY(520), mapX(950), mapY(685));
+    ctx.stroke();
+
+    ctx.strokeStyle = '#e6d0ad';
+    ctx.lineWidth = 16;
+    ctx.beginPath();
+    ctx.moveTo(mapX(165), mapY(345)); ctx.lineTo(mapX(PLAZA.x), mapY(PLAZA.y));
+    ctx.moveTo(mapX(675), mapY(295)); ctx.lineTo(mapX(PLAZA.x), mapY(PLAZA.y));
+    ctx.moveTo(mapX(905), mapY(275)); ctx.lineTo(mapX(PLAZA.x), mapY(PLAZA.y));
+    ctx.moveTo(mapX(PLAZA.x), mapY(PLAZA.y)); ctx.lineTo(mapX(380), mapY(650));
+    ctx.moveTo(mapX(PLAZA.x), mapY(PLAZA.y)); ctx.lineTo(mapX(920), mapY(625));
+    ctx.stroke();
+
+    ctx.fillStyle = '#efe0c4';
+    ctx.strokeStyle = '#cbb492';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.ellipse(mapX(PLAZA.x), mapY(PLAZA.y), 108, 58, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    for (const v of villagers) {
+      if (!v.assignedObjId) {
+        drawVillagerHead(v, mapX(v.x), mapY(v.y), 0.72, 0);
+      }
+    }
+
+    for (const obj of SOUND_OBJECTS) {
+      const ox = mapX(obj.x);
+      const oy = mapY(obj.y);
+      const sx = mapX(obj.slotX);
+      const sy = mapY(obj.slotY);
+      const owner = assignedByObj.get(obj.id);
+
+      ctx.strokeStyle = owner ? '#e67e22' : 'rgba(120,95,65,0.4)';
+      ctx.lineWidth = 2.5;
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      ctx.moveTo(ox, oy);
+      ctx.lineTo(sx, sy);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      ctx.fillStyle = obj.badgeBg;
+      ctx.strokeStyle = owner ? '#ff9800' : '#b2bec3';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.arc(ox, oy, 20, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      drawSoundSymbol(obj.id, ox, oy, 13.5);
+
+      if (owner) {
+        ctx.fillStyle = '#fff5bd';
+        ctx.strokeStyle = '#f39c12';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.arc(sx, sy, 21, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        drawVillagerHead(owner, sx, sy + 3, 1.0, 0);
+      } else {
+        ctx.fillStyle = 'rgba(255,255,255,0.55)';
+        ctx.strokeStyle = 'rgba(130,105,75,0.55)';
+        ctx.setLineDash([4, 3]);
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(sx, sy, 16, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+    }
+
+    const bx = mx0 + mw - 28, by = my0 + 28;
+    ctx.fillStyle = '#eb4d4b';
+    ctx.beginPath();
+    ctx.arc(bx, by, 20, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 3.5;
+    ctx.beginPath();
+    ctx.moveTo(bx - 7, by - 7); ctx.lineTo(bx + 7, by + 7);
+    ctx.moveTo(bx + 7, by - 7); ctx.lineTo(bx - 7, by + 7);
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  function drawGentleHandHint() {
+    if (hasDraggedOnce || tutorialTimer > 12) return;
+    const v0 = villagers[0];
+    const obj0 = SOUND_OBJECTS[6];
+    const cycle = (tutorialTimer % 2.6) / 2.6;
+    const alpha = Math.sin(cycle * Math.PI) * 0.85;
+    const hx = lerp(v0.x, obj0.slotX, clamp(cycle * 1.25, 0, 1));
+    const hy = lerp(v0.y - 12, obj0.slotY - 12, clamp(cycle * 1.25, 0, 1));
+
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.translate(hx, hy);
+    ctx.fillStyle = '#ffffff';
+    ctx.strokeStyle = '#576574';
+    ctx.lineWidth = 2.5;
+    drawRoundedRect(-5, -14, 10, 20, 5);
+    ctx.fill(); ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(3, 6, 11, 0, Math.PI * 2);
+    ctx.fill(); ctx.stroke();
+    ctx.restore();
+  }
+
+  // --- 全体レンダリング ---
+  function render() {
+    ctx.save();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, canvas.width / dpr, canvas.height / dpr);
+
+    ctx.translate(viewOffsetX, viewOffsetY);
+    ctx.scale(viewScale, viewScale);
+
+    drawSkyAndGround();
+
+    const drawList = [];
+    for (const b of BUILDINGS) {
+      drawList.push({ y: b.y + b.h * 0.4, fn: () => drawBuilding(b) });
+    }
+    for (const d of DECORATIONS) {
+      // ベンチに座った村人がベンチのすぐ手前に描画されるようベンチのソートYを微調整
+      const sortOffset = d.kind === 'bench' ? 0 : 8;
+      drawList.push({ y: d.y + sortOffset, fn: () => drawDecoration(d) });
+    }
+    for (const obj of SOUND_OBJECTS) {
+      const sortY = obj.id === 'rain' ? 160 : obj.y + 10;
+      drawList.push({ y: sortY, fn: () => drawSoundObject(obj) });
+    }
+    for (const v of villagers) {
+      if (!v.dragging) {
+        drawList.push({ y: v.y + 14, fn: () => drawVillager(v) });
+      }
+    }
+    drawList.sort((a, b) => a.y - b.y);
+    for (const item of drawList) item.fn();
+
+    if (phaseSmooth < 1.8) {
+      for (const bf of butterflies) {
+        const bx = bf.x + Math.sin(worldTime * 1.4 + bf.phase) * 32;
+        const by = bf.y + Math.cos(worldTime * 2.1 + bf.phase) * 18;
+        const wing = Math.abs(Math.sin(worldTime * 12 + bf.phase)) * 5 + 1.5;
+        ctx.fillStyle = bf.col;
+        ctx.beginPath();
+        ctx.ellipse(bx - 3, by, wing, 4, -0.3, 0, Math.PI * 2);
+        ctx.ellipse(bx + 3, by, wing, 4, 0.3, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    if (assignedByObj.size >= 5) {
+      const leafAlpha = clamp((assignedByObj.size - 4) / 5, 0, 0.88);
+      ctx.fillStyle = `rgba(211, 84, 0, ${leafAlpha})`;
+      for (const lf of blowingLeaves) {
+        ctx.save();
+        ctx.translate(lf.x, lf.y);
+        ctx.rotate(lf.rot);
+        ctx.beginPath();
+        ctx.ellipse(0, 0, 5.5, 3, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+    if (phaseSmooth > 2.15) {
+      const ffAlpha = clamp(phaseSmooth - 2.15, 0, 1);
+      for (const ff of fireflies) {
+        const glow = 0.35 + 0.65 * Math.sin(worldTime * 3.2 + ff.phase);
+        const fx = ff.x + Math.sin(worldTime * 0.9 + ff.phase) * 18;
+        const fy = ff.y + Math.cos(worldTime * 1.1 + ff.phase) * 14;
+        ctx.fillStyle = `rgba(220, 255, 150, ${ffAlpha * glow * 0.88})`;
+        ctx.beginPath();
+        ctx.arc(fx, fy, 3.0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    for (const mp of mutePuffs) {
+      ctx.save();
+      ctx.globalAlpha = 1 - mp.t;
+      ctx.translate(mp.x, mp.y - mp.t * 22);
+      ctx.strokeStyle = 'rgba(255,255,255,0.88)';
+      ctx.setLineDash([4, 3]);
+      ctx.lineWidth = 2;
+      drawRoundedRect(-20, -13, 40, 24, 10);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = 'rgba(255,255,255,0.92)';
+      for (let i = -1; i <= 1; i++) {
+        ctx.beginPath();
+        ctx.arc(i * 8, -1, 2.3, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    if (dragVillager && dragVillager.dragging) {
+      drawVillager(dragVillager);
+    }
+
+    for (const fn of flyingNotes) {
+      const t = fn.t;
+      const cx = lerp(fn.x, fn.tx, t);
+      const cy = lerp(fn.y, fn.ty, t) - Math.sin(t * Math.PI) * 95;
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.fillStyle = fn.isNew ? '#fff200' : '#ffeaa7';
+      ctx.beginPath();
+      ctx.arc(0, 0, fn.isNew ? 15 : 9, 0, Math.PI * 2);
+      ctx.fill();
+      if (fn.isNew) drawSoundSymbol(fn.objId, 0, 0, 11);
+      ctx.restore();
+    }
+
+    drawGentleHandHint();
+    drawTopLeftStatus();
+    drawMiniMap();
+    drawCollectionBar();
+    drawExpandedMapModal();
+
+    ctx.restore();
+  }
+
+  // --- アニメーションループ (dt >= 0 クランプ保証) ---
+  let lastTime = performance.now();
+  function frame(now) {
+    const rawDt = (now - lastTime) / 1000;
+    lastTime = now;
+    const dt = Math.max(0, Math.min(0.05, rawDt));
+    update(dt);
+    render();
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
