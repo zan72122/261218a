@@ -1,0 +1,2969 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>終わらないハンコ押し、ルールが毎日変わる</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #2b211b;
+    touch-action: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  canvas {
+    display: block;
+    touch-action: none;
+    box-shadow: 0 12px 40px rgba(0, 0, 0, 0.45);
+    border-radius: 8px;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const W = 1180;
+  const H = 820;
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+
+  let dpr = Math.min(2, window.devicePixelRatio || 1);
+  let viewScale = 1;
+
+  function resize() {
+    dpr = Math.min(2, window.devicePixelRatio || 1);
+    const winW = window.innerWidth;
+    const winH = window.innerHeight;
+    viewScale = Math.min(winW / W, winH / H);
+    const cssW = Math.floor(W * viewScale);
+    const cssH = Math.floor(H * viewScale);
+    canvas.style.width = cssW + 'px';
+    canvas.style.height = cssH + 'px';
+    canvas.width = Math.floor(W * dpr);
+    canvas.height = Math.floor(H * dpr);
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // ---------------- WebAudio Procedural Sound Engine ----------------
+  let audioCtx = null;
+  let masterGain = null;
+
+  function ensureAudio() {
+    if (!audioCtx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      audioCtx = new AC();
+      masterGain = audioCtx.createGain();
+      masterGain.gain.value = 0.22;
+      masterGain.connect(audioCtx.destination);
+    }
+    if (audioCtx && audioCtx.state === 'suspended') {
+      audioCtx.resume();
+    }
+  }
+
+  function playTone(freq, endFreq, dur, type = 'sine', vol = 0.35, delay = 0) {
+    if (!audioCtx) return;
+    const t0 = audioCtx.currentTime + delay;
+    const osc = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, t0);
+    if (endFreq !== freq) {
+      osc.frequency.exponentialRampToValueAtTime(Math.max(20, endFreq), t0 + dur);
+    }
+    g.gain.setValueAtTime(0.001, t0);
+    g.gain.linearRampToValueAtTime(vol, t0 + Math.min(0.015, dur * 0.25));
+    g.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
+    osc.connect(g);
+    g.connect(masterGain);
+    osc.start(t0);
+    osc.stop(t0 + dur + 0.02);
+  }
+
+  function playNoise(dur, filterFreq = 900, vol = 0.16, delay = 0) {
+    if (!audioCtx) return;
+    const t0 = audioCtx.currentTime + delay;
+    const len = Math.max(1, Math.floor(audioCtx.sampleRate * dur));
+    const buf = audioCtx.createBuffer(1, len, audioCtx.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) {
+      data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (len * 0.45));
+    }
+    const src = audioCtx.createBufferSource();
+    src.buffer = buf;
+    const flt = audioCtx.createBiquadFilter();
+    flt.type = 'bandpass';
+    flt.frequency.value = filterFreq;
+    flt.Q.value = 1.2;
+    const g = audioCtx.createGain();
+    g.gain.setValueAtTime(vol, t0);
+    g.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
+    src.connect(flt);
+    flt.connect(g);
+    g.connect(masterGain);
+    src.start(t0);
+  }
+
+  function sfxPickup() {
+    playTone(340, 460, 0.07, 'triangle', 0.22);
+  }
+
+  function sfxStampThud() {
+    playTone(185, 78, 0.085, 'sine', 0.45);
+    playTone(290, 140, 0.05, 'triangle', 0.22);
+    playNoise(0.045, 650, 0.18);
+  }
+
+  const PENTA = [523.25, 587.33, 659.25, 783.99, 880.0, 1046.5, 1174.66, 1318.5];
+  function sfxCorrect(combo) {
+    const idx = Math.min(PENTA.length - 1, Math.max(0, combo - 1));
+    const f = PENTA[idx];
+    playTone(f, f * 1.005, 0.24, 'sine', 0.32, 0.03);
+    playTone(f * 1.5, f * 1.5, 0.22, 'triangle', 0.16, 0.07);
+    playNoise(0.11, 1600, 0.12, 0.04);
+  }
+
+  function sfxFirework() {
+    playNoise(0.12, 2200, 0.14, 0.08);
+    playTone(987.77, 1318.5, 0.18, 'sine', 0.18, 0.08);
+    playTone(1174.66, 1567.98, 0.2, 'sine', 0.15, 0.14);
+  }
+
+  function sfxViolation() {
+    // Gentle soft paper flutter & warm wooden marimba, never harsh
+    playTone(310, 235, 0.14, 'triangle', 0.22, 0.03);
+    playTone(245, 205, 0.16, 'sine', 0.18, 0.11);
+    playNoise(0.18, 780, 0.15, 0.05);
+  }
+
+  function sfxViolationLand() {
+    playTone(195, 145, 0.09, 'triangle', 0.16);
+    playNoise(0.09, 620, 0.12);
+  }
+
+  function sfxDayChange() {
+    // Sign flip clack + bright bell + distinct wooden rattle of shivering outcast stamp
+    playTone(240, 180, 0.06, 'triangle', 0.26, 0);
+    playTone(310, 225, 0.06, 'triangle', 0.26, 0.08);
+    playTone(659.25, 659.25, 0.32, 'sine', 0.26, 0.14);
+    playTone(880.0, 880.0, 0.38, 'sine', 0.24, 0.24);
+    for (let i = 0; i < 6; i++) {
+      playTone(430 + (i % 2) * 65, 385, 0.048, 'triangle', 0.15, 0.22 + i * 0.052);
+    }
+  }
+
+  function sfxSignSwap() {
+    playTone(280, 210, 0.055, 'triangle', 0.22, 0);
+    playTone(740, 740, 0.22, 'sine', 0.2, 0.07);
+    for (let i = 0; i < 3; i++) {
+      playTone(420 + i * 35, 380, 0.04, 'triangle', 0.12, 0.12 + i * 0.045);
+    }
+  }
+
+  function sfxBellProp() {
+    playTone(1046.5, 1046.5, 0.42, 'sine', 0.28);
+    playTone(2093.0, 2093.0, 0.25, 'sine', 0.1);
+  }
+
+  function sfxBreakMedal() {
+    const notes = [523.25, 659.25, 783.99, 1046.5];
+    notes.forEach((n, i) => {
+      playTone(n, n, 0.38, 'sine', 0.24, i * 0.11);
+      playTone(n * 0.5, n * 0.5, 0.35, 'triangle', 0.12, i * 0.11);
+    });
+  }
+
+  // ---------------- 8 Motifs Definition ----------------
+  const MOTIFS = [
+    { id: 0, key: 'apple',    color: '#e34234', light: '#ffdeda', wood: '#d96b59' },
+    { id: 1, key: 'fish',     color: '#2b8cbe', light: '#d7f0fa', wood: '#5ca3c9' },
+    { id: 2, key: 'star',     color: '#e59a10', light: '#fff2cc', wood: '#e2a93b' },
+    { id: 3, key: 'moon',     color: '#7a63c9', light: '#ebe5ff', wood: '#8d79cf' },
+    { id: 4, key: 'flower',   color: '#e55b8f', light: '#ffe0ec', wood: '#df789f' },
+    { id: 5, key: 'car',      color: '#3ba35c', light: '#dcf7e4', wood: '#5ab376' },
+    { id: 6, key: 'bird',     color: '#ef7d22', light: '#ffe8d4', wood: '#e58e45' },
+    { id: 7, key: 'umbrella', color: '#9c4dcc', light: '#f3e0ff', wood: '#aa6bd1' }
+  ];
+
+  function drawMotif(c, id, x, y, r, alpha = 1) {
+    c.save();
+    c.translate(x, y);
+    c.globalAlpha *= alpha;
+    const m = MOTIFS[id];
+
+    switch (id) {
+      case 0: { // Apple (りんご)
+        c.fillStyle = m.color;
+        c.beginPath();
+        c.moveTo(0, -r * 0.52);
+        c.bezierCurveTo(r * 0.55, -r * 0.85, r * 0.95, -r * 0.1, r * 0.72, r * 0.48);
+        c.bezierCurveTo(r * 0.5, r * 0.9, r * 0.12, r * 0.82, 0, r * 0.68);
+        c.bezierCurveTo(-r * 0.12, r * 0.82, -r * 0.5, r * 0.9, -r * 0.72, r * 0.48);
+        c.bezierCurveTo(-r * 0.95, -r * 0.1, -r * 0.55, -r * 0.85, 0, -r * 0.52);
+        c.fill();
+        c.fillStyle = 'rgba(255,255,255,0.45)';
+        c.beginPath();
+        c.ellipse(-r * 0.32, -r * 0.16, r * 0.13, r * 0.25, 0.35, 0, Math.PI * 2);
+        c.fill();
+        c.strokeStyle = '#6d4323';
+        c.lineWidth = Math.max(2, r * 0.12);
+        c.lineCap = 'round';
+        c.beginPath();
+        c.moveTo(0, -r * 0.48);
+        c.quadraticCurveTo(r * 0.06, -r * 0.82, r * 0.16, -r * 0.88);
+        c.stroke();
+        c.fillStyle = '#4cb050';
+        c.beginPath();
+        c.ellipse(r * 0.32, -r * 0.68, r * 0.28, r * 0.14, -0.35, 0, Math.PI * 2);
+        c.fill();
+        break;
+      }
+      case 1: { // Fish (魚)
+        c.fillStyle = m.color;
+        c.beginPath();
+        c.moveTo(r * 0.42, 0);
+        c.lineTo(r * 0.92, -r * 0.45);
+        c.quadraticCurveTo(r * 0.76, 0, r * 0.92, r * 0.45);
+        c.closePath();
+        c.fill();
+        c.fillStyle = '#53b3e3';
+        c.beginPath();
+        c.ellipse(0, -r * 0.42, r * 0.28, r * 0.18, -0.2, 0, Math.PI * 2);
+        c.fill();
+        c.fillStyle = m.color;
+        c.beginPath();
+        c.ellipse(-r * 0.12, 0, r * 0.68, r * 0.46, 0, 0, Math.PI * 2);
+        c.fill();
+        c.strokeStyle = 'rgba(255,255,255,0.55)';
+        c.lineWidth = Math.max(1.8, r * 0.09);
+        c.beginPath();
+        c.arc(-r * 0.24, 0, r * 0.28, -0.8, 0.8);
+        c.stroke();
+        c.fillStyle = '#fff';
+        c.beginPath();
+        c.arc(-r * 0.44, -r * 0.1, r * 0.14, 0, Math.PI * 2);
+        c.fill();
+        c.fillStyle = '#1f2c38';
+        c.beginPath();
+        c.arc(-r * 0.46, -r * 0.1, r * 0.07, 0, Math.PI * 2);
+        c.fill();
+        break;
+      }
+      case 2: { // Star (星)
+        c.fillStyle = '#f6b41a';
+        c.strokeStyle = '#d98809';
+        c.lineWidth = Math.max(1.5, r * 0.08);
+        c.lineJoin = 'round';
+        c.beginPath();
+        for (let i = 0; i < 10; i++) {
+          const ang = -Math.PI / 2 + (i * Math.PI) / 5;
+          const rad = i % 2 === 0 ? r * 0.88 : r * 0.44;
+          const px = Math.cos(ang) * rad;
+          const py = Math.sin(ang) * rad;
+          if (i === 0) c.moveTo(px, py);
+          else c.lineTo(px, py);
+        }
+        c.closePath();
+        c.fill();
+        c.stroke();
+        c.fillStyle = 'rgba(255,255,255,0.5)';
+        c.beginPath();
+        c.arc(-r * 0.16, -r * 0.16, r * 0.16, 0, Math.PI * 2);
+        c.fill();
+        break;
+      }
+      case 3: { // Moon (月)
+        c.fillStyle = m.color;
+        c.beginPath();
+        c.arc(r * 0.05, 0, r * 0.78, -Math.PI * 0.72, Math.PI * 0.72, false);
+        c.arc(r * 0.44, -r * 0.08, r * 0.62, Math.PI * 0.63, -Math.PI * 0.63, true);
+        c.closePath();
+        c.fill();
+        c.fillStyle = 'rgba(255,255,255,0.38)';
+        c.beginPath();
+        c.arc(-r * 0.25, -r * 0.12, r * 0.12, 0, Math.PI * 2);
+        c.fill();
+        break;
+      }
+      case 4: { // Flower (花)
+        c.fillStyle = m.color;
+        for (let i = 0; i < 5; i++) {
+          const ang = -Math.PI / 2 + (i * Math.PI * 2) / 5;
+          c.beginPath();
+          c.arc(Math.cos(ang) * r * 0.44, Math.sin(ang) * r * 0.44, r * 0.36, 0, Math.PI * 2);
+          c.fill();
+        }
+        c.fillStyle = '#ffd23f';
+        c.beginPath();
+        c.arc(0, 0, r * 0.31, 0, Math.PI * 2);
+        c.fill();
+        break;
+      }
+      case 5: { // Car (車)
+        c.fillStyle = m.color;
+        c.beginPath();
+        c.roundRect(-r * 0.85, -r * 0.08, r * 1.7, r * 0.56, r * 0.22);
+        c.fill();
+        c.beginPath();
+        c.moveTo(-r * 0.54, -r * 0.05);
+        c.quadraticCurveTo(-r * 0.4, -r * 0.62, 0, -r * 0.62);
+        c.quadraticCurveTo(r * 0.42, -r * 0.62, r * 0.56, -r * 0.05);
+        c.closePath();
+        c.fill();
+        c.fillStyle = '#d9f4ff';
+        c.beginPath();
+        c.moveTo(-r * 0.38, -r * 0.08);
+        c.quadraticCurveTo(-r * 0.28, -r * 0.46, 0, -r * 0.46);
+        c.quadraticCurveTo(r * 0.28, -r * 0.46, r * 0.38, -r * 0.08);
+        c.closePath();
+        c.fill();
+        [-r * 0.46, r * 0.46].forEach(wx => {
+          c.fillStyle = '#2d3138';
+          c.beginPath();
+          c.arc(wx, r * 0.48, r * 0.25, 0, Math.PI * 2);
+          c.fill();
+          c.fillStyle = '#e8ecf2';
+          c.beginPath();
+          c.arc(wx, r * 0.48, r * 0.11, 0, Math.PI * 2);
+          c.fill();
+        });
+        break;
+      }
+      case 6: { // Bird (鳥)
+        c.fillStyle = '#d96416';
+        c.beginPath();
+        c.moveTo(r * 0.35, r * 0.08);
+        c.lineTo(r * 0.88, -r * 0.22);
+        c.lineTo(r * 0.82, r * 0.2);
+        c.closePath();
+        c.fill();
+        c.fillStyle = '#ffb703';
+        c.beginPath();
+        c.moveTo(-r * 0.58, -r * 0.12);
+        c.lineTo(-r * 0.94, -r * 0.02);
+        c.lineTo(-r * 0.58, r * 0.1);
+        c.closePath();
+        c.fill();
+        c.fillStyle = m.color;
+        c.beginPath();
+        c.ellipse(-r * 0.06, r * 0.06, r * 0.62, r * 0.52, -0.1, 0, Math.PI * 2);
+        c.fill();
+        c.fillStyle = '#ffa64d';
+        c.beginPath();
+        c.ellipse(r * 0.08, r * 0.12, r * 0.35, r * 0.22, 0.25, 0, Math.PI * 2);
+        c.fill();
+        c.fillStyle = '#241b15';
+        c.beginPath();
+        c.arc(-r * 0.34, -r * 0.12, r * 0.09, 0, Math.PI * 2);
+        c.fill();
+        break;
+      }
+      case 7: { // Umbrella (傘)
+        c.strokeStyle = '#7a4e2d';
+        c.lineWidth = Math.max(2.2, r * 0.13);
+        c.lineCap = 'round';
+        c.beginPath();
+        c.moveTo(0, -r * 0.78);
+        c.lineTo(0, r * 0.52);
+        c.arc(-r * 0.17, r * 0.52, r * 0.17, 0, Math.PI, false);
+        c.stroke();
+        c.fillStyle = m.color;
+        c.beginPath();
+        c.arc(0, -r * 0.02, r * 0.82, Math.PI, 0, false);
+        c.quadraticCurveTo(r * 0.55, -r * 0.18, r * 0.27, -r * 0.02);
+        c.quadraticCurveTo(0, -r * 0.18, -r * 0.27, -r * 0.02);
+        c.quadraticCurveTo(-r * 0.55, -r * 0.18, -r * 0.82, -r * 0.02);
+        c.closePath();
+        c.fill();
+        c.fillStyle = 'rgba(255,255,255,0.28)';
+        c.beginPath();
+        c.moveTo(0, -r * 0.84);
+        c.quadraticCurveTo(r * 0.3, -r * 0.45, r * 0.27, -r * 0.02);
+        c.quadraticCurveTo(0, -r * 0.16, -r * 0.27, -r * 0.02);
+        c.quadraticCurveTo(-r * 0.3, -r * 0.45, 0, -r * 0.84);
+        c.closePath();
+        c.fill();
+        break;
+      }
+    }
+    c.restore();
+  }
+
+  // ---------------- Game State ----------------
+  // Brisk 15-second day cycle:
+  // Day 1 (0..15s) -> Day 2 (15..30s) -> Day 3 (30..45s, 2 rules!) -> Day 4 (45..60s, full morning/evening/night!) -> Day 5 + Break Medal at ~75s!
+  // Easily reaches Day 5+ within 1 to 2 minutes of normal play.
+  const DAY_DURATION = 15.0;
+  let worldTime = 0;
+  let day = 1;
+  let dayTimer = 0;
+  let isBreak = false;
+  let breakTimer = 0;
+
+  let activeRules = [0]; // Day 1 starts with Apple (0)
+  let yesterdayRules = []; // Track yesterday's outcasts so we mix tempting traps & shiver clearly
+  let signDisplayRules = [0]; // What is shown on the board (lags slightly until mid-flip for dramatic reveal!)
+  let pendingSignRules = null;
+  let signFlipAnim = 0;  // 0..1 dramatic flip & zoom bounce
+  let signBounceAnim = 0;
+  let midDaySwapTimer = 0;
+
+  let combo = 0;
+  let beltPauseTimer = 0;
+  let beltRollerPhase = 0;
+
+  // Violation Tray Layout Constants (Large, unmistakable Wooden Basket Platform on right of desk)
+  const TRAY_CX = 1044;
+  const TRAY_BASE_Y = 646;
+  const TRAY_W = 192;
+  let trayLandingBounce = 0;
+
+  // Dynamic Bottom Collection Strip Height (Half-height slim bar when empty, smoothly expands when first bundle/medal arrives!)
+  const STRIP_EMPTY_H = 38;
+  const STRIP_FULL_H = 92;
+  let currentStripH = STRIP_EMPTY_H;
+  let collectionItems = []; // Starts completely empty so strip is slim until earned!
+
+  // Stamps on the 2x4 wooden shelf
+  const stamps = MOTIFS.map((m, i) => {
+    const col = i % 4;
+    const row = Math.floor(i / 4);
+    const homeX = 556 + col * 138;
+    const homeY = 258 + row * 94;
+    return {
+      id: i,
+      homeX,
+      homeY,
+      x: homeX,
+      y: homeY,
+      pressAnim: 0,
+      shiverTimer: 0,
+      fadedYesterday: false,
+      highlightNew: i === 0 ? 1.8 : 0
+    };
+  });
+
+  let draggedStamp = null;
+  let selectedStamp = null;
+  let activePointerId = null;
+
+  // Conveyor belt documents
+  const BELT_LEFT = 86;
+  const BELT_RIGHT = 760;
+  const BELT_Y = 552;
+  let beltDocs = [];
+  let docSeq = 1;
+  let spawnCooldown = 0;
+
+  // Non-active motif deck ensures ALL 8 motifs mix evenly over time without clumping
+  let nonRuleBag = [];
+
+  // Flying / transitioning papers
+  let flyingDocs = [];
+  // Two major desk mountains
+  let unfinishedPile = []; // Unstamped papers sliding off end of belt onto desk center-right
+  let violationPile = [];  // Wrongly stamped papers flying onto the big right Violation Platform
+  let overflowFloorPile = []; // Extra tumbled sheets spilling over front/right desk edge when Violation Mountain gets high!
+
+  // Particles & Fireworks & Rule-Change Shockwaves
+  let particles = [];
+  let fireworks = [];
+  let shockwaves = [];
+
+  // Interactive prop feedback states
+  let bellShake = 0;
+  let plantWiggle = 0;
+  let candySparkle = 0;
+  let lampManualBoost = false;
+
+  // Receptionist Animal (Cozy Postal Bear)
+  const clerk = {
+    x: 256,
+    y: 358,
+    blinkTimer: 2.4,
+    blinkDur: 0,
+    yawnTimer: 8.5,
+    yawnDur: 0,
+    happyTimer: 0,
+    curiousTimer: 0,
+    lookX: 0,
+    lookY: 0
+  };
+
+  // Outdoor Scenery Entities (13+ items)
+  const clouds = [
+    { x: 75,  y: 78,  s: 0.9,  v: 11 },
+    { x: 215, y: 62,  s: 0.72, v: 8 },
+    { x: 350, y: 92,  s: 0.82, v: 13 },
+    { x: 455, y: 68,  s: 0.65, v: 9 }
+  ];
+  const skyBirds = [
+    { x: 110, y: 112, v: 24, phase: 0.2 },
+    { x: 145, y: 124, v: 24, phase: 1.4 },
+    { x: 310, y: 98,  v: 19, phase: 2.7 }
+  ];
+  let balloonX = 155;
+  let trainX = -180;
+  let trainCooldown = 3.5;
+
+  // ---------------- Motif Diversity & Strict <= 50% Active-Rule Ratio ----------------
+  function pickNewRules(dayNum, oldRules) {
+    const pool = [];
+    for (let i = 0; i < 8; i++) {
+      if (!oldRules.includes(i)) pool.push(i);
+    }
+    const pick1 = pool[Math.floor(Math.random() * pool.length)];
+    if (dayNum <= 2) {
+      return [pick1];
+    }
+    const pool2 = pool.filter(x => x !== pick1);
+    const pick2 = pool2[Math.floor(Math.random() * pool2.length)];
+    return [pick1, pick2];
+  }
+
+  function drawFromNonRuleBag() {
+    // Filter out any motif that became an active rule today
+    nonRuleBag = nonRuleBag.filter(id => !activeRules.includes(id));
+    if (nonRuleBag.length === 0) {
+      const fresh = [];
+      for (let i = 0; i < 8; i++) {
+        if (!activeRules.includes(i)) fresh.push(i);
+      }
+      // Include one extra copy of yesterday's outcast motif so yesterday's habit stays tempting, while cycling all 8 motifs!
+      yesterdayRules.forEach(yr => {
+        if (!activeRules.includes(yr)) fresh.push(yr);
+      });
+      // Fisher-Yates shuffle
+      for (let i = fresh.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        const tmp = fresh[i];
+        fresh[i] = fresh[j];
+        fresh[j] = tmp;
+      }
+      nonRuleBag = fresh;
+    }
+    return nonRuleBag.pop();
+  }
+
+  function countValidOnBelt(docsList) {
+    let valid = 0;
+    for (const d of docsList) {
+      if (activeRules.includes(d.motif)) valid++;
+    }
+    return valid;
+  }
+
+  function chooseIncomingMotif() {
+    // HARD GUARANTEE: Valid documents on the belt NEVER exceed 50% of total belt documents!
+    // Target ~35-42% valid documents and ~58-65% mixed other motifs from all 8 types.
+    const nextTotal = beltDocs.length + 1;
+    const currentValid = countValidOnBelt(beltDocs);
+    const maxAllowedValid = Math.floor(nextTotal * 0.5);
+
+    // Avoid spawning the exact same motif twice in a row on the left entrance
+    const leftmost = beltDocs.length > 0
+      ? beltDocs.reduce((minD, d) => (d.x < minD.x ? d : minD), beltDocs[0])
+      : null;
+
+    const mustSpawnValid = currentValid === 0 && beltDocs.length >= 3;
+    const canSpawnValid = currentValid + 1 <= maxAllowedValid;
+
+    if (mustSpawnValid || (canSpawnValid && Math.random() < 0.38)) {
+      if (activeRules.length === 1) return activeRules[0];
+      // Pick one of the 2 active rules, preferring one different from leftmost
+      const candidates = activeRules.filter(id => !leftmost || id !== leftmost.motif);
+      const list = candidates.length > 0 ? candidates : activeRules;
+      return list[Math.floor(Math.random() * list.length)];
+    }
+
+    // Pick a diverse non-rule motif from the shuffled 8-motif bag
+    let pick = drawFromNonRuleBag();
+    if (leftmost && pick === leftmost.motif && nonRuleBag.length > 0) {
+      const alt = nonRuleBag.pop();
+      nonRuleBag.unshift(pick);
+      pick = alt;
+    }
+    return pick;
+  }
+
+  // Whenever rules change, enforce on existing belt documents too so valid <= 50% always holds
+  function rebalanceBeltMotifsIfNeeded() {
+    if (beltDocs.length === 0) return;
+    const maxValid = Math.floor(beltDocs.length * 0.5);
+    let currentValid = countValidOnBelt(beltDocs);
+    for (let i = 0; i < beltDocs.length && currentValid > maxValid; i++) {
+      if (activeRules.includes(beltDocs[i].motif)) {
+        beltDocs[i].motif = drawFromNonRuleBag();
+        currentValid--;
+      }
+    }
+  }
+
+  function makeBeltDoc(startX, forcedMotif = null) {
+    const lines = [];
+    for (let i = 0; i < 3; i++) {
+      lines.push(0.45 + Math.random() * 0.42);
+    }
+    return {
+      uid: docSeq++,
+      motif: forcedMotif !== null ? forcedMotif : chooseIncomingMotif(),
+      x: startX,
+      y: BELT_Y + (Math.random() * 10 - 5),
+      rot: (Math.random() - 0.5) * 0.08,
+      waitAtEnd: 0,
+      stampedMotif: -1,
+      stampX: 0,
+      stampY: 0,
+      lines,
+      hoverScale: 1
+    };
+  }
+
+  // Pre-populate 5 documents on belt from frame 0: exactly 2 valid (40% <= 50%) and 3 distinct other motifs!
+  function initBelt() {
+    beltDocs = [];
+    const initialMotifs = [1, activeRules[0], 4, 2, activeRules[0]]; // Fish, Apple, Flower, Star, Apple (2/5 = 40% valid)
+    for (let i = 0; i < 5; i++) {
+      beltDocs.push(makeBeltDoc(142 + i * 132, initialMotifs[i]));
+    }
+  }
+  initBelt();
+
+  // ---------------- Particles, Fireworks & Shockwaves ----------------
+  function spawnParticles(x, y, color, count = 12, speed = 130) {
+    for (let i = 0; i < count; i++) {
+      const ang = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.4;
+      const spd = speed * (0.45 + Math.random() * 0.75);
+      particles.push({
+        x,
+        y,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 35,
+        r: 3.5 + Math.random() * 4.5,
+        color,
+        life: 0.55 + Math.random() * 0.35,
+        maxLife: 0.9,
+        star: i % 2 === 0
+      });
+    }
+  }
+
+  function spawnShockwave(x, y, color, maxR = 85) {
+    shockwaves.push({ x, y, color, maxR, t: 0, dur: 0.65 });
+  }
+
+  function launchComboFirework(comboCount) {
+    const fx = 240 + Math.random() * 680;
+    const fy = 95 + Math.random() * 135;
+    const palette = ['#ff6b8b', '#ffd166', '#4ecdc4', '#a78bfa', '#6ee7b7', '#ff9f43'];
+    const col = palette[comboCount % palette.length];
+    fireworks.push({ x: fx, y: fy, color: col, timer: 0 });
+    sfxFirework();
+    const sparks = Math.min(26, 14 + comboCount * 2);
+    for (let i = 0; i < sparks; i++) {
+      const ang = (Math.PI * 2 * i) / sparks;
+      const spd = 90 + Math.random() * 120;
+      particles.push({
+        x: fx,
+        y: fy,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 20,
+        r: 4 + Math.random() * 4,
+        color: i % 3 === 0 ? '#fff5cc' : col,
+        life: 0.75 + Math.random() * 0.35,
+        maxLife: 1.1,
+        star: true
+      });
+    }
+  }
+
+  // ---------------- Violation Mountain & Unfinished Pile Geometry ----------------
+  function getViolationTopTarget(index) {
+    // Stacks directly inside the large Right Desk Violation Tray (TRAY_CX = 1044, TRAY_BASE_Y = 646).
+    // As the mountain rises higher, papers lean wider, tilt over the wooden rails, and spill beyond the right/front edge of the desk!
+    if (index < 10) {
+      // Neat base stack filling the wide wooden tray basket
+      const sway = Math.sin(index * 0.85) * (8 + index * 1.1);
+      return {
+        x: TRAY_CX + sway,
+        y: TRAY_BASE_Y - 10 - index * 12.5,
+        rot: Math.sin(index * 0.9) * 0.14,
+        spilled: false
+      };
+    } else if (index < 24) {
+      // Leaning, morphing double-crest mountain rising high and overhanging the right desk margin
+      const k = index - 10;
+      const leanRight = k * 2.4; // leans outward toward right edge of screen!
+      const wave = Math.sin(index * 1.15) * (24 + k * 1.3);
+      return {
+        x: Math.min(1148, TRAY_CX + leanRight + wave),
+        y: Math.max(125, TRAY_BASE_Y - 135 - k * 15.5),
+        rot: 0.12 + Math.sin(index * 0.8) * 0.26,
+        spilled: k > 8
+      };
+    } else {
+      // Overflowing Avalanche! Every 3rd sheet tumbles down off the front/right edge of the desk!
+      const k = index - 24;
+      if (k % 3 === 0) {
+        const spillSlot = Math.floor(k / 3) % 12;
+        const overRight = spillSlot % 2 === 0;
+        return {
+          x: overRight ? (1112 + (spillSlot % 4) * 14) : (982 + (spillSlot % 5) * 28),
+          y: Math.min(726, 668 + (spillSlot % 6) * 9),
+          rot: (overRight ? 0.48 : -0.32) + Math.sin(k * 1.7) * 0.25,
+          spilled: true
+        };
+      }
+      const spireIdx = k % 28;
+      return {
+        x: Math.min(1154, TRAY_CX + 18 + Math.sin(k * 0.92) * 48),
+        y: Math.max(88, 560 - spireIdx * 16.5),
+        rot: Math.sin(k * 1.3) * 0.36,
+        spilled: true
+      };
+    }
+  }
+
+  function getUnfinishedTarget(index) {
+    // Unfinished unstamped backlog pile between outgoing chute and violation tray (x: 878..930)
+    const baseX = 898;
+    const baseY = 656;
+    if (index < 16) {
+      return {
+        x: baseX + Math.sin(index * 0.9) * 11,
+        y: baseY - index * 7.5,
+        rot: Math.cos(index * 0.8) * 0.14
+      };
+    }
+    const k = index - 16;
+    const spill = k % 16;
+    return {
+      x: baseX - 12 + (k % 3) * 14 + Math.sin(k) * 8,
+      y: k % 2 === 0 ? Math.min(705, 658 + spill * 3.5) : Math.max(290, 535 - spill * 12),
+      rot: Math.sin(k * 1.4) * 0.24
+    };
+  }
+
+  // ---------------- Stamping Logic ----------------
+  function applyStampToDoc(stamp, doc, fromPile = false) {
+    sfxStampThud();
+    stamp.pressAnim = 1.0;
+
+    const isDocMatchingStamp = stamp.id === doc.motif;
+    const isStampAllowedToday = activeRules.includes(stamp.id);
+    const isCorrect = isDocMatchingStamp && isStampAllowedToday;
+
+    doc.stampedMotif = stamp.id;
+    doc.stampX = (Math.random() - 0.5) * 14;
+    doc.stampY = 12 + (Math.random() - 0.5) * 10;
+
+    if (!fromPile) {
+      beltDocs = beltDocs.filter(d => d !== doc);
+    }
+
+    if (isCorrect) {
+      combo++;
+      clerk.happyTimer = 1.1;
+      sfxCorrect(combo);
+      spawnParticles(doc.x, doc.y, MOTIFS[stamp.id].color, 14, 150);
+
+      if (combo >= 2) {
+        launchComboFirework(combo);
+        if (combo >= 5) launchComboFirework(combo + 1);
+      }
+
+      // Fly through outgoing emerald arch, then create/grow bundle in bottom strip
+      flyingDocs.push({
+        type: 'correct',
+        motif: doc.motif,
+        stampedMotif: doc.stampedMotif,
+        lines: doc.lines,
+        x: doc.x,
+        y: doc.y,
+        sx: doc.x,
+        sy: doc.y,
+        tx: 816,
+        ty: 530,
+        rot: doc.rot,
+        t: 0,
+        dur: 0.42,
+        dayStamped: day
+      });
+    } else {
+      // Gentle violation: pause belt slightly, reset combo, soar high in a visible arc onto the Right Violation Platform!
+      combo = 0;
+      beltPauseTimer = 0.50;
+      clerk.curiousTimer = 0.95;
+      sfxViolation();
+      spawnParticles(doc.x, doc.y, '#e8cfa8', 8, 75);
+
+      const totalViol = violationPile.length + overflowFloorPile.length;
+      const targetPos = getViolationTopTarget(totalViol);
+      flyingDocs.push({
+        type: 'violation',
+        motif: doc.motif,
+        stampedMotif: doc.stampedMotif,
+        lines: doc.lines,
+        x: doc.x,
+        y: doc.y,
+        sx: doc.x,
+        sy: doc.y,
+        tx: targetPos.x,
+        ty: targetPos.y,
+        tRot: targetPos.rot,
+        spilled: targetPos.spilled,
+        rot: doc.rot,
+        t: 0,
+        dur: 0.72,
+        trailTimer: 0
+      });
+    }
+  }
+
+  function addBundleCount(motifId) {
+    let bundle = null;
+    for (let i = collectionItems.length - 1; i >= 0; i--) {
+      const it = collectionItems[i];
+      if (it.type === 'bundle' && it.day === day && it.motif === motifId) {
+        bundle = it;
+        break;
+      }
+    }
+    if (!bundle) {
+      bundle = { type: 'bundle', day, motif: motifId, count: 0, pop: 1.2 };
+      collectionItems.push(bundle);
+    }
+    bundle.count++;
+    bundle.pop = 1.0;
+  }
+
+  // ---------------- Day Progression & Dramatic Rule Transitions ----------------
+  function startSignBoardFlip(newRules) {
+    pendingSignRules = [...newRules];
+    signFlipAnim = 1.0;
+    signBounceAnim = 1.0;
+    spawnShockwave(710, 100, MOTIFS[newRules[0]].color, 155);
+  }
+
+  function triggerOutcastStampDrama(outcastIds, newRuleIds) {
+    stamps.forEach(s => {
+      if (outcastIds.includes(s.id) && !newRuleIds.includes(s.id)) {
+        // Dramatic, unmistakable shiver & color transformation on the shelf!
+        s.shiverTimer = 4.0;
+        s.fadedYesterday = true;
+        s.highlightNew = 0;
+        spawnShockwave(s.homeX, s.homeY - 6, '#6d7899', 68);
+        spawnParticles(s.homeX, s.homeY - 10, '#8d99ba', 14, 95);
+      } else if (newRuleIds.includes(s.id)) {
+        s.fadedYesterday = false;
+        s.shiverTimer = 0;
+        s.highlightNew = 2.6;
+        spawnShockwave(s.homeX, s.homeY - 6, '#ffbe3b', 72);
+        spawnParticles(s.homeX, s.homeY - 10, '#ffd166', 14, 110);
+      } else {
+        s.fadedYesterday = false;
+      }
+    });
+  }
+
+  function triggerDayAdvance() {
+    // Every 5th completed day triggers a cozy mini break & awards a big shiny Medal!
+    if (day % 5 === 0 && !isBreak) {
+      isBreak = true;
+      breakTimer = 3.8;
+      sfxBreakMedal();
+      clerk.happyTimer = 3.8;
+
+      // Tidy part of the piles during the break
+      const clearViol = Math.floor(violationPile.length * 0.45);
+      if (clearViol > 0) {
+        violationPile.splice(violationPile.length - clearViol, clearViol);
+      }
+      overflowFloorPile = [];
+      const clearUnf = Math.floor(unfinishedPile.length * 0.5);
+      if (clearUnf > 0) {
+        unfinishedPile.splice(unfinishedPile.length - clearUnf, clearUnf);
+      }
+
+      // Award large shiny medal to bottom collection strip
+      collectionItems.push({
+        type: 'medal',
+        day,
+        pop: 1.5
+      });
+      launchComboFirework(3);
+      launchComboFirework(5);
+      return;
+    }
+
+    const prevRules = [...activeRules];
+    yesterdayRules = [...prevRules];
+    day++;
+    dayTimer = 0;
+    midDaySwapTimer = 0;
+    activeRules = pickNewRules(day, prevRules);
+    rebalanceBeltMotifsIfNeeded();
+
+    startSignBoardFlip(activeRules);
+    clerk.curiousTimer = 1.6;
+    sfxDayChange();
+    triggerOutcastStampDrama(prevRules, activeRules);
+  }
+
+  function triggerMidDaySignSwap() {
+    // Day 3+: swap one of the 2 signboard motifs mid-day!
+    if (activeRules.length < 2) return;
+    const slotToSwap = Math.random() < 0.5 ? 0 : 1;
+    const oldId = activeRules[slotToSwap];
+    const pool = [];
+    for (let i = 0; i < 8; i++) {
+      if (!activeRules.includes(i)) pool.push(i);
+    }
+    const newId = pool[Math.floor(Math.random() * pool.length)];
+    activeRules[slotToSwap] = newId;
+    yesterdayRules = [oldId];
+    rebalanceBeltMotifsIfNeeded();
+
+    startSignBoardFlip(activeRules);
+    sfxSignSwap();
+    triggerOutcastStampDrama([oldId], [newId]);
+  }
+
+  // ---------------- Pointer / Touch Controls ----------------
+  function toLogical(clientX, clientY) {
+    const rect = canvas.getBoundingClientRect();
+    return {
+      x: ((clientX - rect.left) / rect.width) * W,
+      y: ((clientY - rect.top) / rect.height) * H
+    };
+  }
+
+  function findDocAt(px, py) {
+    for (let i = beltDocs.length - 1; i >= 0; i--) {
+      const d = beltDocs[i];
+      if (Math.abs(px - d.x) <= 58 && Math.abs(py - d.y) <= 68) {
+        return { doc: d, fromPile: false };
+      }
+    }
+    if (unfinishedPile.length > 0) {
+      const top = unfinishedPile[unfinishedPile.length - 1];
+      if (Math.abs(px - top.x) <= 56 && Math.abs(py - top.y) <= 66) {
+        return { doc: top, fromPile: true };
+      }
+    }
+    return null;
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    ensureAudio();
+    if (activePointerId !== null) return;
+
+    const p = toLogical(e.clientX, e.clientY);
+    clerk.lookX = Math.max(-1, Math.min(1, (p.x - clerk.x) / 350));
+    clerk.lookY = Math.max(-1, Math.min(1, (p.y - clerk.y) / 250));
+
+    // Check shelf stamps first
+    let hitStamp = null;
+    let bestDist = 66;
+    for (const s of stamps) {
+      const dist = Math.hypot(p.x - s.homeX, p.y - s.homeY);
+      if (dist < bestDist) {
+        bestDist = dist;
+        hitStamp = s;
+      }
+    }
+
+    if (hitStamp) {
+      activePointerId = e.pointerId;
+      canvas.setPointerCapture(e.pointerId);
+      draggedStamp = hitStamp;
+      selectedStamp = hitStamp;
+      draggedStamp.x = p.x;
+      draggedStamp.y = p.y - 24;
+      sfxPickup();
+      return;
+    }
+
+    // Fallback tap-to-stamp if a stamp was selected
+    if (selectedStamp) {
+      const target = findDocAt(p.x, p.y);
+      if (target) {
+        if (target.fromPile) unfinishedPile.pop();
+        selectedStamp.x = target.doc.x;
+        selectedStamp.y = target.doc.y - 18;
+        applyStampToDoc(selectedStamp, target.doc, target.fromPile);
+        return;
+      }
+    }
+
+    // Interactive desk props & clerk taps
+    if (Math.hypot(p.x - 138, p.y - 446) < 42) {
+      bellShake = 1.0;
+      clerk.happyTimer = 0.8;
+      sfxBellProp();
+      spawnParticles(138, 435, '#ffd166', 8, 80);
+      return;
+    }
+    if (Math.hypot(p.x - 56, p.y - 410) < 48) {
+      plantWiggle = 1.0;
+      playTone(480, 620, 0.1, 'sine', 0.16);
+      return;
+    }
+    if (Math.hypot(p.x - 472, p.y - 375) < 48) {
+      lampManualBoost = !lampManualBoost;
+      playTone(520, lampManualBoost ? 720 : 400, 0.08, 'triangle', 0.18);
+      return;
+    }
+    if (Math.hypot(p.x - 1126, p.y - 388) < 44) {
+      candySparkle = 1.0;
+      playTone(880, 1174, 0.12, 'sine', 0.2);
+      spawnParticles(1126, 378, '#ff9ebb', 9, 75);
+      return;
+    }
+    if (Math.hypot(p.x - clerk.x, p.y - 325) < 75) {
+      clerk.happyTimer = 1.0;
+      playTone(392, 523.25, 0.14, 'triangle', 0.2);
+      spawnParticles(clerk.x, 265, '#ffcad4', 7, 65);
+    }
+  });
+
+  canvas.addEventListener('pointermove', (e) => {
+    if (e.pointerId !== activePointerId || !draggedStamp) return;
+    e.preventDefault();
+    const p = toLogical(e.clientX, e.clientY);
+    draggedStamp.x = p.x;
+    draggedStamp.y = p.y - 26;
+    clerk.lookX = Math.max(-1, Math.min(1, (p.x - clerk.x) / 350));
+    clerk.lookY = Math.max(-1, Math.min(1, (p.y - clerk.y) / 250));
+  });
+
+  function finishDrag(e) {
+    if (e.pointerId !== activePointerId) return;
+    const p = toLogical(e.clientX, e.clientY);
+    if (draggedStamp) {
+      const target = findDocAt(draggedStamp.x, draggedStamp.y + 22) || findDocAt(p.x, p.y);
+      if (target) {
+        if (target.fromPile) unfinishedPile.pop();
+        applyStampToDoc(draggedStamp, target.doc, target.fromPile);
+        selectedStamp = null;
+      }
+      draggedStamp = null;
+    }
+    activePointerId = null;
+  }
+
+  canvas.addEventListener('pointerup', finishDrag);
+  canvas.addEventListener('pointercancel', finishDrag);
+
+  // ---------------- Simulation Update ----------------
+  function getBeltSpeed() {
+    if (isBreak) return 22;
+    let base = 54;
+    if (day === 2) base = 70;
+    else if (day === 3) base = 80;
+    else if (day >= 4) base = Math.min(106, 86 + (day - 4) * 3.5);
+    const comboBoost = Math.min(46, combo * 5.5);
+    return base + comboBoost;
+  }
+
+  function update(dt) {
+    worldTime += dt;
+
+    // Smoothly animate Bottom Collection Strip height: half-height when empty, expands once first item is collected!
+    const targetStripH = collectionItems.length === 0 ? STRIP_EMPTY_H : STRIP_FULL_H;
+    currentStripH += (targetStripH - currentStripH) * Math.min(1, dt * 10);
+
+    // Day / Break Timer
+    if (isBreak) {
+      breakTimer -= dt;
+      if (breakTimer <= 0) {
+        isBreak = false;
+        triggerDayAdvance();
+      }
+    } else {
+      dayTimer += dt;
+      if (day >= 3) {
+        midDaySwapTimer += dt;
+        const swapInterval = day === 3 ? 6.2 : 5.2;
+        if (midDaySwapTimer >= swapInterval && dayTimer < DAY_DURATION - 2.2) {
+          midDaySwapTimer = 0;
+          triggerMidDaySignSwap();
+        }
+      }
+      if (dayTimer >= DAY_DURATION) {
+        triggerDayAdvance();
+      }
+    }
+
+    // Signboard dramatic flip & swap at midpoint (signFlipAnim crosses 0.5)
+    if (signFlipAnim > 0) {
+      const prev = signFlipAnim;
+      signFlipAnim = Math.max(0, signFlipAnim - dt * 2.1);
+      if (prev >= 0.5 && signFlipAnim < 0.5 && pendingSignRules) {
+        signDisplayRules = [...pendingSignRules];
+        pendingSignRules = null;
+      }
+    } else if (pendingSignRules) {
+      signDisplayRules = [...pendingSignRules];
+      pendingSignRules = null;
+    }
+    if (signBounceAnim > 0) signBounceAnim = Math.max(0, signBounceAnim - dt * 1.6);
+    if (trayLandingBounce > 0) trayLandingBounce = Math.max(0, trayLandingBounce - dt * 4.2);
+
+    if (bellShake > 0) bellShake = Math.max(0, bellShake - dt * 2.5);
+    if (plantWiggle > 0) plantWiggle = Math.max(0, plantWiggle - dt * 2.0);
+    if (candySparkle > 0) candySparkle = Math.max(0, candySparkle - dt * 2.0);
+
+    // Outdoor Scenery Motion (never stops even if idle 30s+)
+    for (const cl of clouds) {
+      cl.x += cl.v * dt;
+      if (cl.x > 505) cl.x = -30;
+    }
+    for (const b of skyBirds) {
+      b.x += b.v * dt;
+      b.phase += dt * 7;
+      if (b.x > 500) b.x = -25;
+    }
+    balloonX += 6.5 * dt;
+    if (balloonX > 495) balloonX = -20;
+
+    if (trainCooldown > 0) {
+      trainCooldown -= dt;
+      if (trainCooldown <= 0) trainX = -140;
+    } else {
+      trainX += 62 * dt;
+      if (trainX > 520) trainCooldown = 7.5;
+    }
+
+    // Receptionist Animal Idle Life (blinking & yawning)
+    if (clerk.happyTimer > 0) clerk.happyTimer -= dt;
+    if (clerk.curiousTimer > 0) clerk.curiousTimer -= dt;
+
+    clerk.blinkTimer -= dt;
+    if (clerk.blinkTimer <= 0) {
+      clerk.blinkDur = 0.16;
+      clerk.blinkTimer = 2.2 + Math.random() * 2.8;
+    }
+    if (clerk.blinkDur > 0) clerk.blinkDur -= dt;
+
+    clerk.yawnTimer -= dt;
+    if (clerk.yawnTimer <= 0 && clerk.happyTimer <= 0) {
+      clerk.yawnDur = 1.85;
+      clerk.yawnTimer = 9.0 + Math.random() * 5.0;
+    }
+    if (clerk.yawnDur > 0) clerk.yawnDur -= dt;
+
+    if (!draggedStamp) {
+      clerk.lookX += (Math.sin(worldTime * 0.7) * 0.35 - clerk.lookX) * dt * 2.2;
+      clerk.lookY += (0.15 - clerk.lookY) * dt * 2.2;
+    }
+
+    // Stamps spring & shiver update
+    for (const s of stamps) {
+      if (s !== draggedStamp) {
+        s.x += (s.homeX - s.x) * Math.min(1, dt * 15);
+        s.y += (s.homeY - s.y) * Math.min(1, dt * 15);
+      }
+      if (s.pressAnim > 0) s.pressAnim = Math.max(0, s.pressAnim - dt * 4.5);
+      if (s.shiverTimer > 0) s.shiverTimer = Math.max(0, s.shiverTimer - dt);
+      if (s.highlightNew > 0) s.highlightNew = Math.max(0, s.highlightNew - dt);
+    }
+
+    // Conveyor Belt & Documents Flow (Always keep >= 4 documents visible, and never let unstamped non-matching docs clog the belt!)
+    if (beltPauseTimer > 0) {
+      beltPauseTimer = Math.max(0, beltPauseTimer - dt);
+    } else {
+      const spd = getBeltSpeed();
+      beltRollerPhase += spd * dt * 0.05;
+
+      beltDocs.sort((a, b) => a.x - b.x);
+      const STOPPER_X = 708;
+      const MIN_GAP = 104;
+
+      for (let i = beltDocs.length - 1; i >= 0; i--) {
+        const d = beltDocs[i];
+        let limitX = STOPPER_X;
+        if (i < beltDocs.length - 1) {
+          limitX = Math.min(STOPPER_X, beltDocs[i + 1].x - MIN_GAP);
+        }
+        if (d.x < limitX) {
+          d.x = Math.min(limitX, d.x + spd * dt);
+          d.waitAtEnd = 0;
+        } else if (d.x >= STOPPER_X - 4) {
+          d.waitAtEnd += dt;
+        }
+      }
+
+      // Slide front waiting sheet off the belt onto the Unfinished Backlog Pile so all 8 motifs keep circulating smoothly!
+      if (beltDocs.length > 0) {
+        const front = beltDocs[beltDocs.length - 1];
+        const isFrontNonValid = !activeRules.includes(front.motif);
+        const waitThreshold = isFrontNonValid ? 0.85 : (day >= 4 ? 1.15 : 1.55);
+        if (front.x >= STOPPER_X - 4 && (front.waitAtEnd >= waitThreshold || beltDocs.length >= 6)) {
+          beltDocs.pop();
+          const target = getUnfinishedTarget(unfinishedPile.length);
+          flyingDocs.push({
+            type: 'unfinished',
+            motif: front.motif,
+            stampedMotif: -1,
+            lines: front.lines,
+            x: front.x,
+            y: front.y,
+            sx: front.x,
+            sy: front.y,
+            tx: target.x,
+            ty: target.y,
+            tRot: target.rot,
+            rot: front.rot,
+            t: 0,
+            dur: 0.50
+          });
+        }
+      }
+    }
+
+    // Spawn new documents so there are ALWAYS 4 to 6 documents on the belt, strictly maintaining <= 50% valid ratio
+    spawnCooldown -= dt;
+    const leftmostX = beltDocs.length > 0 ? Math.min(...beltDocs.map(d => d.x)) : 999;
+    const desiredMin = day >= 4 ? 5 : 4;
+    if ((beltDocs.length < desiredMin && leftmostX > 148) || (beltDocs.length < 6 && leftmostX > 218 && spawnCooldown <= 0)) {
+      beltDocs.unshift(makeBeltDoc(86));
+      rebalanceBeltMotifsIfNeeded();
+      spawnCooldown = day >= 4 ? 0.52 : 0.78;
+    }
+
+    // Hover feedback for dragged stamp
+    const hoverTarget = draggedStamp ? findDocAt(draggedStamp.x, draggedStamp.y + 22) : null;
+    for (const d of beltDocs) {
+      const want = hoverTarget && hoverTarget.doc === d ? 1.08 : 1.0;
+      d.hoverScale += (want - d.hoverScale) * Math.min(1, dt * 14);
+    }
+
+    // Update Flying Documents
+    for (let i = flyingDocs.length - 1; i >= 0; i--) {
+      const fd = flyingDocs[i];
+      fd.t += dt / fd.dur;
+
+      // Trailing paper puffs along the flight trajectory to the Violation Tray!
+      if (fd.type === 'violation') {
+        fd.trailTimer = (fd.trailTimer || 0) + dt;
+        if (fd.trailTimer >= 0.06) {
+          fd.trailTimer = 0;
+          particles.push({
+            x: fd.x,
+            y: fd.y,
+            vx: (Math.random() - 0.5) * 20,
+            vy: -10 + Math.random() * 20,
+            r: 4.5,
+            color: '#f5dec0',
+            life: 0.32,
+            maxLife: 0.32,
+            star: false
+          });
+        }
+      }
+
+      if (fd.t >= 1) {
+        if (fd.type === 'correct') {
+          addBundleCount(fd.motif);
+          spawnParticles(818, 515, '#6ee7b7', 10, 110);
+        } else if (fd.type === 'violation') {
+          const sheet = {
+            motif: fd.motif,
+            stampedMotif: fd.stampedMotif,
+            lines: fd.lines,
+            x: fd.tx,
+            y: fd.ty,
+            rot: fd.tRot
+          };
+          if (fd.spilled && fd.ty > 652) {
+            overflowFloorPile.push(sheet);
+            if (overflowFloorPile.length > 40) overflowFloorPile.shift();
+          } else {
+            violationPile.push(sheet);
+            if (violationPile.length > 110) violationPile.shift();
+          }
+          trayLandingBounce = 1.0;
+          sfxViolationLand();
+          spawnParticles(fd.tx, fd.ty, '#f2d3ab', 8, 85);
+        } else if (fd.type === 'unfinished') {
+          unfinishedPile.push({
+            motif: fd.motif,
+            stampedMotif: -1,
+            lines: fd.lines,
+            x: fd.tx,
+            y: fd.ty,
+            rot: fd.tRot
+          });
+          if (unfinishedPile.length > 95) unfinishedPile.shift();
+        }
+        flyingDocs.splice(i, 1);
+      } else {
+        const u = fd.t;
+        const ease = 1 - Math.pow(1 - u, 2.3);
+        const arc = fd.type === 'correct' ? -55 : (fd.type === 'violation' ? -145 : -75);
+        fd.x = fd.sx + (fd.tx - fd.sx) * ease;
+        fd.y = fd.sy + (fd.ty - fd.sy) * ease + Math.sin(u * Math.PI) * arc;
+        if (fd.type === 'violation') {
+          fd.rot = fd.rot * (1 - ease) + (fd.tRot + Math.sin(u * Math.PI * 2) * 0.25) * ease;
+        } else if (fd.type === 'unfinished') {
+          fd.rot += Math.sin(u * Math.PI * 3) * 0.04;
+        } else {
+          fd.rot += dt * 4.5;
+        }
+      }
+    }
+
+    // Collection pop decay
+    for (const it of collectionItems) {
+      if (it.pop > 0) it.pop = Math.max(0, it.pop - dt * 2.5);
+    }
+
+    // Shockwaves
+    for (let i = shockwaves.length - 1; i >= 0; i--) {
+      shockwaves[i].t += dt / shockwaves[i].dur;
+      if (shockwaves[i].t >= 1) shockwaves.splice(i, 1);
+    }
+
+    // Particles
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.life -= dt;
+      if (p.life <= 0) {
+        particles.splice(i, 1);
+      } else {
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        p.vy += 180 * dt;
+      }
+    }
+    for (let i = fireworks.length - 1; i >= 0; i--) {
+      fireworks[i].timer += dt;
+      if (fireworks[i].timer > 0.6) fireworks.splice(i, 1);
+    }
+  }
+
+  // ---------------- Sky & Time-of-Day Color Helpers ----------------
+  function lerpColor(hexA, hexB, t) {
+    const a = parseInt(hexA.slice(1), 16);
+    const b = parseInt(hexB.slice(1), 16);
+    const ar = (a >> 16) & 255, ag = (a >> 8) & 255, ab = a & 255;
+    const br = (b >> 16) & 255, bg = (b >> 8) & 255, bb = b & 255;
+    const r = Math.round(ar + (br - ar) * t);
+    const g = Math.round(ag + (bg - ag) * t);
+    const bl = Math.round(ab + (bb - ab) * t);
+    return `rgb(${r},${g},${bl})`;
+  }
+
+  function getSkyState() {
+    const progress = Math.min(1, dayTimer / DAY_DURATION);
+    if (day < 4) {
+      const warm = progress * 0.35;
+      return {
+        top: lerpColor('#7cc8f8', '#9ab8f5', warm),
+        bot: lerpColor('#d8f3ff', '#ffe6c7', warm),
+        phase: progress * 0.35,
+        nightFactor: 0
+      };
+    }
+    if (progress < 0.45) {
+      const t = progress / 0.45;
+      return {
+        top: lerpColor('#6ec3f7', '#e87a5d', t),
+        bot: lerpColor('#dff5ff', '#ffd194', t),
+        phase: t * 0.5,
+        nightFactor: t * 0.25
+      };
+    } else if (progress < 0.72) {
+      const t = (progress - 0.45) / 0.27;
+      return {
+        top: lerpColor('#e87a5d', '#1f295c', t),
+        bot: lerpColor('#ffd194', '#4b3b75', t),
+        phase: 0.5 + t * 0.5,
+        nightFactor: 0.25 + t * 0.75
+      };
+    } else {
+      const t = (progress - 0.72) / 0.28;
+      return {
+        top: lerpColor('#1f295c', '#334d8f', t * 0.35),
+        bot: lerpColor('#4b3b75', '#7c6b9e', t * 0.35),
+        phase: 1.0,
+        nightFactor: 1.0 - t * 0.15
+      };
+    }
+  }
+
+  // ---------------- Rendering ----------------
+  function drawOutdoorWindow(sky) {
+    const wx = 34, wy = 32, ww = 412, wh = 326;
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.roundRect(wx, wy, ww, wh, [28, 28, 8, 8]);
+    ctx.clip();
+
+    // 1. Sky gradient
+    const grad = ctx.createLinearGradient(wx, wy, wx, wy + wh);
+    grad.addColorStop(0, sky.top);
+    grad.addColorStop(1, sky.bot);
+    ctx.fillStyle = grad;
+    ctx.fillRect(wx, wy, ww, wh);
+
+    // 2. Sun or Crescent Moon & Stars
+    const sunAngle = sky.phase * Math.PI;
+    if (sky.nightFactor < 0.65) {
+      const sx = wx + 70 + sky.phase * 280;
+      const sy = wy + 68 + Math.sin(sunAngle) * -22 + sky.phase * 65;
+      ctx.fillStyle = 'rgba(255, 238, 155, 0.32)';
+      ctx.beginPath();
+      ctx.arc(sx, sy, 34, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = sky.phase > 0.35 ? '#ff9e5e' : '#ffe066';
+      ctx.beginPath();
+      ctx.arc(sx, sy, 21, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    if (sky.nightFactor > 0.35) {
+      const na = Math.min(1, (sky.nightFactor - 0.35) / 0.5);
+      ctx.save();
+      ctx.globalAlpha = na;
+      const starCoords = [
+        [75, 58], [135, 82], [198, 52], [260, 74], [330, 56], [395, 88], [105, 112], [368, 118]
+      ];
+      starCoords.forEach(([sx, sy], idx) => {
+        const tw = 0.55 + 0.45 * Math.sin(worldTime * 3.5 + idx * 1.7);
+        ctx.fillStyle = `rgba(255,250,210,${tw})`;
+        ctx.beginPath();
+        ctx.arc(sx, sy, 2.2 + (idx % 2), 0, Math.PI * 2);
+        ctx.fill();
+      });
+      drawMotif(ctx, 3, wx + 335, wy + 72, 22, 0.95);
+      ctx.fillStyle = '#fff5bd';
+      ctx.beginPath();
+      ctx.arc(wx + 333, wy + 72, 16, -2.1, 2.1, false);
+      ctx.arc(wx + 342, wy + 69, 13, 1.9, -1.9, true);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // 3. Clouds
+    clouds.forEach(cl => {
+      ctx.fillStyle = sky.nightFactor > 0.5 ? 'rgba(195, 200, 235, 0.35)' : 'rgba(255, 255, 255, 0.85)';
+      ctx.beginPath();
+      ctx.arc(cl.x, cl.y, 18 * cl.s, 0, Math.PI * 2);
+      ctx.arc(cl.x + 16 * cl.s, cl.y - 5 * cl.s, 15 * cl.s, 0, Math.PI * 2);
+      ctx.arc(cl.x + 30 * cl.s, cl.y + 1 * cl.s, 13 * cl.s, 0, Math.PI * 2);
+      ctx.fill();
+    });
+
+    // 4. Hot Air Balloon
+    const by = wy + 86 + Math.sin(worldTime * 1.3) * 6;
+    ctx.fillStyle = '#ff7b89';
+    ctx.beginPath();
+    ctx.arc(balloonX, by, 14, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#ffd166';
+    ctx.beginPath();
+    ctx.ellipse(balloonX, by, 7, 14, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#8d5b3c';
+    ctx.fillRect(balloonX - 4, by + 17, 8, 6);
+
+    // 5. Flying Birds
+    ctx.strokeStyle = sky.nightFactor > 0.6 ? '#d8e2ff' : '#4a607a';
+    ctx.lineWidth = 2;
+    skyBirds.forEach(b => {
+      const wingY = Math.sin(b.phase) * 4.5;
+      ctx.beginPath();
+      ctx.moveTo(b.x - 7, b.y + wingY);
+      ctx.quadraticCurveTo(b.x - 3, b.y - 4, b.x, b.y);
+      ctx.quadraticCurveTo(b.x + 3, b.y - 4, b.x + 7, b.y + wingY);
+      ctx.stroke();
+    });
+
+    // 6. Distant Mountains
+    ctx.fillStyle = lerpColor('#8fb8d6', '#353d6b', sky.nightFactor);
+    ctx.beginPath();
+    ctx.moveTo(wx, wy + 245);
+    ctx.lineTo(wx + 95, wy + 152);
+    ctx.lineTo(wx + 205, wy + 220);
+    ctx.lineTo(wx + 320, wy + 142);
+    ctx.lineTo(wx + 430, wy + 245);
+    ctx.closePath();
+    ctx.fill();
+
+    // Rolling Hills
+    ctx.fillStyle = lerpColor('#8fd175', '#2d4f48', sky.nightFactor);
+    ctx.beginPath();
+    ctx.moveTo(wx, wy + wh);
+    ctx.lineTo(wx, wy + 236);
+    ctx.quadraticCurveTo(wx + 120, wy + 198, wx + 250, wy + 232);
+    ctx.quadraticCurveTo(wx + 350, wy + 252, wx + ww, wy + 216);
+    ctx.lineTo(wx + ww, wy + wh);
+    ctx.closePath();
+    ctx.fill();
+
+    // 7. Viaduct & Mini Train
+    ctx.fillStyle = lerpColor('#d8cfc2', '#64627a', sky.nightFactor);
+    ctx.fillRect(wx, wy + 228, ww, 7);
+    for (let ax = wx + 12; ax < wx + ww; ax += 36) {
+      ctx.fillRect(ax, wy + 234, 8, 16);
+    }
+    if (trainCooldown <= 0) {
+      for (let c = 0; c < 3; c++) {
+        const cx = wx + trainX - c * 32;
+        ctx.fillStyle = c === 0 ? '#ef6461' : '#f4b942';
+        ctx.beginPath();
+        ctx.roundRect(cx, wy + 215, 28, 13, 3);
+        ctx.fill();
+        ctx.fillStyle = sky.nightFactor > 0.4 ? '#fff3a1' : '#dff6ff';
+        ctx.fillRect(cx + 5, wy + 218, 7, 5);
+        ctx.fillRect(cx + 16, wy + 218, 7, 5);
+      }
+    }
+
+    // 8. Hilltop Windmill
+    const wmx = wx + 368, wmy = wy + 195;
+    ctx.fillStyle = lerpColor('#f2eadf', '#8e8ba3', sky.nightFactor);
+    ctx.beginPath();
+    ctx.moveTo(wmx - 11, wmy + 36);
+    ctx.lineTo(wmx - 6, wmy);
+    ctx.lineTo(wmx + 6, wmy);
+    ctx.lineTo(wmx + 11, wmy + 36);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#d15a47';
+    ctx.beginPath();
+    ctx.arc(wmx, wmy, 7, Math.PI, 0);
+    ctx.fill();
+    ctx.save();
+    ctx.translate(wmx, wmy + 4);
+    ctx.rotate(worldTime * 0.95);
+    ctx.strokeStyle = '#734b32';
+    ctx.lineWidth = 2.5;
+    for (let s = 0; s < 4; s++) {
+      ctx.rotate(Math.PI / 2);
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(0, -24);
+      ctx.stroke();
+      ctx.fillStyle = 'rgba(255,248,235,0.82)';
+      ctx.fillRect(1, -22, 6, 14);
+    }
+    ctx.restore();
+
+    // Foreground Lawn
+    ctx.fillStyle = lerpColor('#6dbb58', '#223b38', sky.nightFactor);
+    ctx.fillRect(wx, wy + 266, ww, wh - 266);
+
+    // 9. Cozy Houses
+    const houses = [
+      { x: wx + 46,  y: wy + 250, w: 42, h: 32, roof: '#e05a47', wall: '#fff5e4' },
+      { x: wx + 104, y: wy + 256, w: 36, h: 28, roof: '#4a8fe7', wall: '#fef9ef' },
+      { x: wx + 292, y: wy + 252, w: 44, h: 30, roof: '#e58f35', wall: '#fff3e0' }
+    ];
+    houses.forEach(hs => {
+      ctx.fillStyle = sky.nightFactor > 0.5 ? '#8f8c9e' : hs.wall;
+      ctx.fillRect(hs.x, hs.y, hs.w, hs.h);
+      ctx.fillStyle = hs.roof;
+      ctx.beginPath();
+      ctx.moveTo(hs.x - 5, hs.y);
+      ctx.lineTo(hs.x + hs.w / 2, hs.y - 18);
+      ctx.lineTo(hs.x + hs.w + 5, hs.y);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = sky.nightFactor > 0.35 ? '#ffe169' : '#8ecae6';
+      ctx.fillRect(hs.x + 7, hs.y + 8, 9, 9);
+      ctx.fillRect(hs.x + hs.w - 16, hs.y + 8, 9, 9);
+    });
+
+    // 10. Swaying Trees
+    const treeXs = [wx + 24, wx + 154, wx + 268, wx + 354];
+    treeXs.forEach((tx, idx) => {
+      const sway = Math.sin(worldTime * 1.8 + idx) * 3;
+      ctx.fillStyle = '#6d4c3d';
+      ctx.fillRect(tx - 3, wy + 266, 6, 20);
+      ctx.fillStyle = lerpColor('#4ea84a', '#1e463a', sky.nightFactor);
+      ctx.beginPath();
+      ctx.arc(tx + sway, wy + 256, 15, 0, Math.PI * 2);
+      ctx.fill();
+    });
+
+    // 11. Park Fountain
+    const fx = wx + 208, fy = wy + 286;
+    ctx.fillStyle = '#d4cdc3';
+    ctx.beginPath();
+    ctx.ellipse(fx, fy, 24, 7, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(195, 240, 255, 0.85)';
+    ctx.lineWidth = 2;
+    [-1, 1].forEach(dir => {
+      const drop = (worldTime * 2.5) % 1;
+      ctx.beginPath();
+      ctx.moveTo(fx, fy - 2);
+      ctx.quadraticCurveTo(fx + dir * 10, fy - 20 - Math.sin(worldTime * 6) * 2, fx + dir * (16 + drop * 3), fy - 1);
+      ctx.stroke();
+    });
+
+    // 12. Streetlamps
+    [wx + 174, wx + 244, wx + 388].forEach(lx => {
+      ctx.strokeStyle = '#3b4252';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(lx, wy + 294);
+      ctx.lineTo(lx, wy + 256);
+      ctx.stroke();
+      if (sky.nightFactor > 0.35) {
+        ctx.fillStyle = 'rgba(255, 228, 130, 0.35)';
+        ctx.beginPath();
+        ctx.arc(lx, wy + 254, 15, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = sky.nightFactor > 0.35 ? '#fff099' : '#d8e2ec';
+      ctx.beginPath();
+      ctx.arc(lx, wy + 254, 5, 0, Math.PI * 2);
+      ctx.fill();
+    });
+
+    // 13. Red Postbox & Flowerbox + Butterfly
+    ctx.fillStyle = '#d93829';
+    ctx.beginPath();
+    ctx.roundRect(wx + 66, wy + 286, 16, 24, [8, 8, 2, 2]);
+    ctx.fill();
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(wx + 70, wy + 293, 8, 3);
+
+    ctx.fillStyle = '#9c6644';
+    ctx.fillRect(wx + 12, wy + wh - 20, 145, 20);
+    for (let i = 0; i < 5; i++) {
+      drawMotif(ctx, 4, wx + 28 + i * 27, wy + wh - 24, 9);
+    }
+    const bfx = wx + 85 + Math.sin(worldTime * 1.7) * 42;
+    const bfy = wy + wh - 36 + Math.cos(worldTime * 3.1) * 8;
+    const wingScale = 0.5 + 0.5 * Math.abs(Math.sin(worldTime * 11));
+    ctx.fillStyle = '#ffd166';
+    ctx.beginPath();
+    ctx.ellipse(bfx - 4 * wingScale, bfy, 5 * wingScale, 4, -0.3, 0, Math.PI * 2);
+    ctx.ellipse(bfx + 4 * wingScale, bfy, 5 * wingScale, 4, 0.3, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.restore();
+
+    // Wooden Window Frame & Mullions
+    ctx.save();
+    ctx.strokeStyle = '#7c4f2b';
+    ctx.lineWidth = 10;
+    ctx.beginPath();
+    ctx.roundRect(wx, wy, ww, wh, [28, 28, 8, 8]);
+    ctx.stroke();
+    ctx.lineWidth = 5;
+    ctx.beginPath();
+    ctx.moveTo(wx + ww / 2, wy);
+    ctx.lineTo(wx + ww / 2, wy + wh);
+    ctx.moveTo(wx, wy + 165);
+    ctx.lineTo(wx + ww, wy + 165);
+    ctx.stroke();
+    ctx.fillStyle = '#8f5b34';
+    ctx.beginPath();
+    ctx.roundRect(wx - 10, wy + wh - 4, ww + 20, 14, 5);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawClerkBear() {
+    ctx.save();
+    const breathe = Math.sin(worldTime * 2.2) * 2.5;
+    const hop = clerk.happyTimer > 0 ? Math.abs(Math.sin(worldTime * 12)) * -7 : 0;
+    const tilt = clerk.curiousTimer > 0 ? Math.sin(worldTime * 8) * 0.08 : 0;
+    ctx.translate(clerk.x, clerk.y + breathe + hop);
+    ctx.rotate(tilt);
+
+    // Torso & Green Postal Uniform Vest
+    ctx.fillStyle = '#a46b42';
+    ctx.beginPath();
+    ctx.ellipse(0, 42, 62, 54, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#3b7a57';
+    ctx.beginPath();
+    ctx.ellipse(0, 48, 56, 46, 0, 0, Math.PI * 2);
+    ctx.fill();
+    // Red bowtie
+    ctx.fillStyle = '#e04f4f';
+    ctx.beginPath();
+    ctx.moveTo(0, 8);
+    ctx.lineTo(-15, 0);
+    ctx.lineTo(-15, 16);
+    ctx.closePath();
+    ctx.moveTo(0, 8);
+    ctx.lineTo(15, 0);
+    ctx.lineTo(15, 16);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#ffd166';
+    ctx.beginPath();
+    ctx.arc(0, 8, 4.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Ears
+    const earWiggle = clerk.happyTimer > 0 ? Math.sin(worldTime * 16) * 4 : 0;
+    [-38, 38].forEach((ex, idx) => {
+      ctx.fillStyle = '#a46b42';
+      ctx.beginPath();
+      ctx.arc(ex, -64 + (idx === 0 ? earWiggle : -earWiggle), 18, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#e3b590';
+      ctx.beginPath();
+      ctx.arc(ex, -64 + (idx === 0 ? earWiggle : -earWiggle), 10, 0, Math.PI * 2);
+      ctx.fill();
+    });
+
+    // Head
+    ctx.fillStyle = '#b3764b';
+    ctx.beginPath();
+    ctx.ellipse(0, -34, 52, 46, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Postal Cap
+    ctx.fillStyle = '#3b7a57';
+    ctx.beginPath();
+    ctx.ellipse(0, -74, 34, 15, 0, Math.PI, 0);
+    ctx.fill();
+    ctx.fillStyle = '#263238';
+    ctx.beginPath();
+    ctx.ellipse(2, -73, 35, 6, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#ffd166';
+    ctx.beginPath();
+    ctx.arc(0, -81, 4, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Cream Snout
+    ctx.fillStyle = '#f5dec9';
+    ctx.beginPath();
+    ctx.ellipse(0, -24, 22, 17, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Rosy Cheeks
+    ctx.fillStyle = 'rgba(240, 120, 125, 0.45)';
+    ctx.beginPath();
+    ctx.ellipse(-30, -26, 9, 6, 0, 0, Math.PI * 2);
+    ctx.ellipse(30, -26, 9, 6, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Eyes
+    const lx = clerk.lookX * 3.5;
+    const ly = clerk.lookY * 2.5;
+    ctx.strokeStyle = '#2d1e15';
+    ctx.fillStyle = '#2d1e15';
+    ctx.lineWidth = 3;
+    ctx.lineCap = 'round';
+    if (clerk.blinkDur > 0 || clerk.yawnDur > 0.3) {
+      [-19, 19].forEach(ex => {
+        ctx.beginPath();
+        ctx.moveTo(ex - 6, -40);
+        ctx.quadraticCurveTo(ex, -36, ex + 6, -40);
+        ctx.stroke();
+      });
+    } else if (clerk.happyTimer > 0) {
+      [-19, 19].forEach(ex => {
+        ctx.beginPath();
+        ctx.moveTo(ex - 6, -38);
+        ctx.quadraticCurveTo(ex, -46, ex + 6, -38);
+        ctx.stroke();
+      });
+    } else {
+      [-19, 19].forEach(ex => {
+        ctx.beginPath();
+        ctx.arc(ex + lx, -41 + ly, 5.2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#fff';
+        ctx.beginPath();
+        ctx.arc(ex + lx - 1.5, -42.8 + ly, 1.8, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#2d1e15';
+      });
+    }
+
+    // Nose & Mouth
+    ctx.fillStyle = '#3b2416';
+    ctx.beginPath();
+    ctx.ellipse(0, -30, 6.5, 4.8, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (clerk.yawnDur > 0) {
+      const open = Math.sin(Math.min(1, clerk.yawnDur / 1.85) * Math.PI);
+      ctx.fillStyle = '#cc5a62';
+      ctx.beginPath();
+      ctx.ellipse(0, -18, 6 + open * 4, 3 + open * 8, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(200, 235, 255, 0.75)';
+      ctx.fillStyle = 'rgba(220, 245, 255, 0.35)';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(26 + open * 8, -48 - open * 10, 5 + open * 5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    } else {
+      ctx.strokeStyle = '#3b2416';
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      ctx.moveTo(0, -26);
+      ctx.lineTo(0, -21);
+      ctx.moveTo(-7, -19);
+      ctx.quadraticCurveTo(0, clerk.happyTimer > 0 ? -12 : -15, 7, -19);
+      ctx.stroke();
+    }
+
+    // Paws
+    [-42, 42].forEach((px, idx) => {
+      const lift = clerk.yawnDur > 0 && idx === 1 ? -34 : (clerk.happyTimer > 0 ? -14 : 0);
+      ctx.fillStyle = '#b3764b';
+      ctx.beginPath();
+      ctx.ellipse(px, 52 + lift, 15, 12, 0, 0, Math.PI * 2);
+      ctx.fill();
+    });
+
+    ctx.restore();
+  }
+
+  function drawOverheadSignboard() {
+    const sx = 540, sy = 14, sw = 340, sh = 174;
+
+    // Hanging Brass Chains
+    ctx.strokeStyle = '#c89b4f';
+    ctx.lineWidth = 5;
+    [sx + 52, sx + sw - 52].forEach(cx => {
+      ctx.beginPath();
+      ctx.moveTo(cx, 0);
+      ctx.lineTo(cx, sy + 10);
+      ctx.stroke();
+    });
+
+    ctx.save();
+    ctx.translate(sx + sw / 2, sy + sh / 2);
+
+    // Big dramatic flip & zoom pulse when rules change!
+    const flipScaleY = signFlipAnim > 0 ? Math.max(0.08, Math.abs(Math.cos(signFlipAnim * Math.PI))) : 1;
+    const zoomScale = 1 + Math.sin(signBounceAnim * Math.PI) * 0.16;
+    ctx.scale(zoomScale, zoomScale * flipScaleY);
+
+    // Golden halo behind signboard during rule swap
+    if (signBounceAnim > 0) {
+      ctx.fillStyle = `rgba(255, 214, 90, ${signBounceAnim * 0.45})`;
+      ctx.beginPath();
+      ctx.roundRect(-sw / 2 - 14, -sh / 2 - 14, sw + 28, sh + 28, 26);
+      ctx.fill();
+    }
+
+    // Outer wooden board
+    ctx.fillStyle = '#6d4425';
+    ctx.beginPath();
+    ctx.roundRect(-sw / 2, -sh / 2, sw, sh, 20);
+    ctx.fill();
+
+    // Gold inner trim
+    ctx.strokeStyle = '#f0c463';
+    ctx.lineWidth = 4.5;
+    ctx.beginPath();
+    ctx.roundRect(-sw / 2 + 8, -sh / 2 + 8, sw - 16, sh - 16, 15);
+    ctx.stroke();
+
+    // Cream face plate
+    ctx.fillStyle = isBreak ? '#eef9f0' : '#fffaf0';
+    ctx.beginPath();
+    ctx.roundRect(-sw / 2 + 14, -sh / 2 + 14, sw - 28, sh - 28, 12);
+    ctx.fill();
+
+    const shownRules = signDisplayRules.length > 0 ? signDisplayRules : activeRules;
+
+    if (isBreak) {
+      // Cozy Break Visual: Steaming teacup & shiny star medal!
+      drawMotif(ctx, 2, -46, -6, 42);
+      ctx.fillStyle = '#65b891';
+      ctx.beginPath();
+      ctx.roundRect(14, -12, 48, 34, [4, 4, 16, 16]);
+      ctx.fill();
+      ctx.strokeStyle = '#65b891';
+      ctx.lineWidth = 5;
+      ctx.beginPath();
+      ctx.arc(62, 4, 10, -1.3, 1.3);
+      ctx.stroke();
+      ctx.strokeStyle = 'rgba(180, 150, 130, 0.6)';
+      ctx.lineWidth = 3;
+      for (let i = 0; i < 2; i++) {
+        ctx.beginPath();
+        ctx.moveTo(30 + i * 16, -20);
+        ctx.quadraticCurveTo(24 + i * 16, -32, 33 + i * 16, -42);
+        ctx.stroke();
+      }
+    } else if (shownRules.length === 1) {
+      const m = MOTIFS[shownRules[0]];
+      const popR = 57 + Math.sin(signBounceAnim * Math.PI) * 6;
+      ctx.fillStyle = m.light;
+      ctx.beginPath();
+      ctx.arc(0, -8, popR, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = m.color;
+      ctx.lineWidth = 4.5;
+      ctx.stroke();
+      drawMotif(ctx, shownRules[0], 0, -8, 44);
+    } else {
+      [-76, 76].forEach((ox, idx) => {
+        const rId = shownRules[idx];
+        const m = MOTIFS[rId];
+        ctx.fillStyle = m.light;
+        ctx.beginPath();
+        ctx.arc(ox, -8, 51, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = m.color;
+        ctx.lineWidth = 4;
+        ctx.stroke();
+        drawMotif(ctx, rId, ox, -8, 39);
+      });
+    }
+
+    // Clear, lively Day Progress Bar at the bottom of the Signboard (with moving sun/clock bead!)
+    const pct = isBreak ? 1 : Math.min(1, dayTimer / DAY_DURATION);
+    const barW = sw - 74;
+    const barY = sh / 2 - 27;
+    ctx.fillStyle = '#e7d6be';
+    ctx.strokeStyle = '#c5ad8d';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.roundRect(-barW / 2, barY, barW, 11, 5.5);
+    ctx.fill();
+    ctx.stroke();
+
+    // Pulsing warning glow right before the day flips!
+    const nearEnd = !isBreak && pct > 0.80;
+    const barColor = nearEnd
+      ? (Math.sin(worldTime * 18) > 0 ? '#ff6b4a' : '#ffa62b')
+      : '#52b765';
+    ctx.fillStyle = barColor;
+    ctx.beginPath();
+    ctx.roundRect(-barW / 2, barY, Math.max(11, barW * pct), 11, 5.5);
+    ctx.fill();
+
+    // Little sun knob riding along the progress bar tip
+    const knobX = -barW / 2 + barW * pct;
+    ctx.fillStyle = nearEnd ? '#ff5733' : '#ffd15c';
+    ctx.strokeStyle = '#8c5820';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(knobX, barY + 5.5, 8, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  function drawStampShelfAndProps(sky) {
+    // 1. Wall Clock at x: 492, y: 92
+    const cx = 492, cy = 92, cr = 35;
+    const pendAng = Math.sin(worldTime * 4.5) * 0.26;
+    ctx.save();
+    ctx.translate(cx, cy + cr - 4);
+    ctx.rotate(pendAng);
+    ctx.strokeStyle = '#9c6b3b';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(0, 26);
+    ctx.stroke();
+    ctx.fillStyle = '#e5b85b';
+    ctx.beginPath();
+    ctx.arc(0, 28, 7, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    ctx.fillStyle = '#7c4f2b';
+    ctx.beginPath();
+    ctx.arc(cx, cy, cr + 6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#fff9ef';
+    ctx.beginPath();
+    ctx.arc(cx, cy, cr, 0, Math.PI * 2);
+    ctx.fill();
+    for (let i = 0; i < 12; i++) {
+      const a = (i * Math.PI) / 6;
+      ctx.fillStyle = i % 3 === 0 ? '#7c4f2b' : '#cbb9a4';
+      ctx.beginPath();
+      ctx.arc(cx + Math.cos(a) * (cr - 6), cy + Math.sin(a) * (cr - 6), i % 3 === 0 ? 2.5 : 1.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    const dayAng = -Math.PI / 2 + (dayTimer / DAY_DURATION) * Math.PI * 2;
+    const fastAng = -Math.PI / 2 + worldTime * 1.8;
+    ctx.strokeStyle = '#4a321f';
+    ctx.lineWidth = 3.2;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(cx, cy);
+    ctx.lineTo(cx + Math.cos(dayAng) * 19, cy + Math.sin(dayAng) * 19);
+    ctx.stroke();
+    ctx.strokeStyle = '#d9534f';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(cx, cy);
+    ctx.lineTo(cx + Math.cos(fastAng) * 25, cy + Math.sin(fastAng) * 25);
+    ctx.stroke();
+
+    // Upper Right Mini Shelf (`x: 896..1148, y: 126`)
+    ctx.fillStyle = '#734827';
+    ctx.beginPath();
+    ctx.roundRect(896, 126, 250, 12, 5);
+    ctx.fill();
+
+    // 2. Pictorial Dot Flip Block (1..5 dots showing progress toward 5-day medal break!)
+    ctx.fillStyle = '#5c3a21';
+    ctx.fillRect(914, 78, 52, 48);
+    ctx.fillStyle = '#fff8eb';
+    ctx.fillRect(918, 84, 44, 38);
+    const dotCount = ((day - 1) % 5) + 1;
+    ctx.fillStyle = MOTIFS[activeRules[0]].color;
+    for (let d = 0; d < dotCount; d++) {
+      const dx = 928 + (d % 3) * 12;
+      const dy = 97 + Math.floor(d / 3) * 13;
+      ctx.beginPath();
+      ctx.arc(dx, dy, 4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // 3. Hourglass
+    const sandPct = 1 - Math.min(1, dayTimer / DAY_DURATION);
+    ctx.fillStyle = '#8b5a2b';
+    ctx.fillRect(988, 76, 32, 5);
+    ctx.fillRect(988, 121, 32, 5);
+    ctx.fillStyle = 'rgba(220, 245, 255, 0.55)';
+    ctx.beginPath();
+    ctx.moveTo(991, 81);
+    ctx.lineTo(1017, 81);
+    ctx.lineTo(1004, 101);
+    ctx.lineTo(1017, 121);
+    ctx.lineTo(991, 121);
+    ctx.lineTo(1004, 101);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#f4b942';
+    ctx.beginPath();
+    ctx.arc(1004, 96, 8 * sandPct, 0, Math.PI, true);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(1004, 120, 10 * (1 - sandPct * 0.8), Math.PI, 0, false);
+    ctx.fill();
+
+    // 4. Pencil Cup
+    ctx.fillStyle = '#e05a47';
+    ctx.fillRect(1056, 62, 5, 28);
+    ctx.fillStyle = '#3b82f6';
+    ctx.fillRect(1065, 58, 5, 32);
+    ctx.fillStyle = '#eab308';
+    ctx.fillRect(1074, 65, 5, 25);
+    ctx.fillStyle = '#c98a5b';
+    ctx.beginPath();
+    ctx.roundRect(1051, 86, 34, 40, 4);
+    ctx.fill();
+
+    // 5. Little Brass Bird Figurine
+    ctx.fillStyle = '#e5b85b';
+    ctx.beginPath();
+    ctx.ellipse(1118, 114, 14, 11, -0.1, 0, Math.PI * 2);
+    ctx.arc(1108, 104, 7, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Wooden Stamp Rack (`x: 492..1040, y: 198..394`)
+    ctx.fillStyle = '#683f22';
+    ctx.beginPath();
+    ctx.roundRect(492, 198, 548, 196, 16);
+    ctx.fill();
+    ctx.fillStyle = '#82522e';
+    ctx.beginPath();
+    ctx.roundRect(502, 206, 528, 180, 12);
+    ctx.fill();
+    [290, 382].forEach(ly => {
+      ctx.fillStyle = '#59341b';
+      ctx.fillRect(504, ly, 524, 10);
+    });
+
+    // Draw shelf coasters & resting stamps
+    stamps.forEach(s => {
+      const isRule = activeRules.includes(s.id);
+      const isOutcast = s.fadedYesterday && s.shiverTimer > 0;
+      if (isOutcast) {
+        ctx.fillStyle = 'rgba(95, 110, 160, 0.45)';
+      } else if (isRule) {
+        ctx.fillStyle = 'rgba(255, 224, 110, 0.42)';
+      } else {
+        ctx.fillStyle = 'rgba(55, 30, 15, 0.32)';
+      }
+      ctx.beginPath();
+      ctx.ellipse(s.homeX, s.homeY + 26, 36, 9, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      if (s !== draggedStamp) {
+        drawSingleStamp(s, false);
+      }
+    });
+
+    // Counter Desk Surface — drawn with a clear right-hand edge at x = 1138 so overflowing Violation Mountain visibly spills BEYOND the desk!
+    const deskBottomY = H - currentStripH;
+    // Darker floor/wall gap on the far right (x: 1138..1180) so spilling off the desk is unmistakable!
+    ctx.fillStyle = '#3a271c';
+    ctx.fillRect(1134, 416, W - 1134, deskBottomY - 416);
+
+    const deskGrad = ctx.createLinearGradient(0, 416, 0, deskBottomY);
+    deskGrad.addColorStop(0, '#cfa06d');
+    deskGrad.addColorStop(0.86, '#b07a47');
+    deskGrad.addColorStop(1, '#82552c');
+    ctx.fillStyle = deskGrad;
+    ctx.beginPath();
+    ctx.roundRect(-16, 416, 1156, deskBottomY - 416, [0, 18, 10, 0]);
+    ctx.fill();
+
+    // Front & right wooden desk trim bevel
+    ctx.fillStyle = '#6b4220';
+    ctx.fillRect(0, deskBottomY - 12, 1138, 12);
+    ctx.fillRect(1130, 424, 10, deskBottomY - 424);
+
+    // Desk Props (6..13)
+    // 6. Potted Houseplant
+    ctx.save();
+    ctx.translate(56, 424);
+    ctx.rotate(Math.sin(worldTime * 1.6) * 0.03 + Math.sin(plantWiggle * Math.PI * 4) * plantWiggle * 0.14);
+    [-0.55, -0.15, 0.25, 0.62].forEach((ang, idx) => {
+      ctx.save();
+      ctx.rotate(ang);
+      ctx.fillStyle = idx % 2 === 0 ? '#3da35d' : '#52b76e';
+      ctx.beginPath();
+      ctx.ellipse(0, -34, 12, 24, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    });
+    ctx.fillStyle = '#c96a4b';
+    ctx.beginPath();
+    ctx.moveTo(-20, -10);
+    ctx.lineTo(20, -10);
+    ctx.lineTo(15, 18);
+    ctx.lineTo(-15, 18);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+
+    // 7. Service Bell
+    ctx.save();
+    ctx.translate(138, 446);
+    ctx.rotate(Math.sin(bellShake * Math.PI * 7) * bellShake * 0.22);
+    ctx.fillStyle = '#4a3b32';
+    ctx.beginPath();
+    ctx.ellipse(0, 6, 24, 6, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#f2c14e';
+    ctx.beginPath();
+    ctx.arc(0, 4, 20, Math.PI, 0);
+    ctx.fill();
+    ctx.fillStyle = '#fff3b0';
+    ctx.beginPath();
+    ctx.arc(-6, -5, 4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#d49b27';
+    ctx.fillRect(-3, -20, 6, 5);
+    ctx.restore();
+
+    // 8. Steaming Teacup
+    ctx.fillStyle = '#e6d5c3';
+    ctx.beginPath();
+    ctx.ellipse(214, 452, 20, 5, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#f7ede2';
+    ctx.beginPath();
+    ctx.roundRect(199, 428, 28, 23, [3, 3, 11, 11]);
+    ctx.fill();
+    ctx.strokeStyle = '#f7ede2';
+    ctx.lineWidth = 3.5;
+    ctx.beginPath();
+    ctx.arc(228, 439, 6, -1.3, 1.3);
+    ctx.stroke();
+    ctx.strokeStyle = 'rgba(255,255,255,0.52)';
+    ctx.lineWidth = 2;
+    for (let s = 0; s < 2; s++) {
+      const syOff = (worldTime * 16 + s * 11) % 22;
+      ctx.beginPath();
+      ctx.arc(209 + s * 9 + Math.sin(worldTime * 3 + s) * 3, 422 - syOff, 3, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    // 9. Paperclip Dish
+    ctx.fillStyle = '#f2e8dc';
+    ctx.beginPath();
+    ctx.ellipse(285, 448, 22, 8, 0, 0, Math.PI * 2);
+    ctx.fill();
+    [['#ef476f', -7, -1], ['#118ab2', 3, 1], ['#06d6a0', 0, -3]].forEach(([col, ox, oy]) => {
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.ellipse(285 + ox, 448 + oy, 6, 2.5, ox * 0.2, 0, Math.PI * 2);
+      ctx.stroke();
+    });
+
+    // 10. Vermilion Stamp Ink Pad
+    ctx.fillStyle = '#3d2622';
+    ctx.beginPath();
+    ctx.ellipse(358, 447, 26, 11, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#e04836';
+    ctx.beginPath();
+    ctx.ellipse(358, 445, 20, 8, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 11. Magnifying Glass
+    ctx.strokeStyle = '#6d4425';
+    ctx.lineWidth = 5;
+    ctx.beginPath();
+    ctx.moveTo(432, 452);
+    ctx.lineTo(448, 460);
+    ctx.stroke();
+    ctx.fillStyle = 'rgba(215, 245, 255, 0.65)';
+    ctx.strokeStyle = '#d4a359';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(418, 447, 14, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // 12. Brass Banker's Desk Lamp
+    const lampOn = sky.nightFactor > 0.3 || lampManualBoost;
+    if (lampOn) {
+      const glow = ctx.createRadialGradient(474, 392, 8, 474, 438, 125);
+      glow.addColorStop(0, 'rgba(255, 238, 150, 0.48)');
+      glow.addColorStop(1, 'rgba(255, 238, 150, 0)');
+      ctx.fillStyle = glow;
+      ctx.beginPath();
+      ctx.arc(474, 430, 125, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.fillStyle = '#c89b4f';
+    ctx.beginPath();
+    ctx.ellipse(474, 435, 18, 6, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillRect(471, 386, 6, 48);
+    ctx.fillStyle = lampOn ? '#38b06f' : '#2b7a4f';
+    ctx.beginPath();
+    ctx.arc(474, 388, 22, Math.PI, 0);
+    ctx.fill();
+
+    // 13. Glass Candy Jar (perched on upper counter corner above the Violation Tray)
+    ctx.fillStyle = 'rgba(235, 248, 255, 0.6)';
+    ctx.strokeStyle = '#b7d3e0';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.roundRect(1088, 366, 44, 52, 12);
+    ctx.fill();
+    ctx.stroke();
+    const candyCols = ['#ff6b8b', '#ffd166', '#4ecdc4', '#a78bfa', '#ff9f43', '#6ee7b7'];
+    candyCols.forEach((cc, idx) => {
+      ctx.fillStyle = cc;
+      ctx.beginPath();
+      ctx.arc(1099 + (idx % 3) * 11, 406 - Math.floor(idx / 3) * 12, 5.5, 0, Math.PI * 2);
+      ctx.fill();
+    });
+    ctx.fillStyle = '#c89b4f';
+    ctx.beginPath();
+    ctx.roundRect(1092, 359, 36, 8, 4);
+    ctx.fill();
+  }
+
+  function drawSingleStamp(s, isDragged) {
+    ctx.save();
+    // Big, unmistakable shiver & color transformation when yesterday's rule becomes today's violation!
+    const isShivering = s.shiverTimer > 0;
+    const shiverIntensity = isShivering ? (0.45 + 0.55 * Math.min(1, s.shiverTimer / 1.5)) : 0;
+    const shiverX = isShivering ? Math.sin(worldTime * 58) * 7.5 * shiverIntensity : 0;
+    const shiverY = isShivering ? Math.cos(worldTime * 74) * 2.2 * shiverIntensity : 0;
+    const shiverRot = isShivering ? Math.cos(worldTime * 48) * 0.16 * shiverIntensity : 0;
+    const pressOffset = s.pressAnim * 12;
+    const newBounce = s.highlightNew > 0 ? Math.sin(s.highlightNew * Math.PI * 3) * 0.08 : 0;
+    const scale = isDragged ? 1.15 : (selectedStamp === s ? 1.07 : 1.0 + newBounce);
+
+    ctx.translate(s.x + shiverX, s.y + shiverY + pressOffset);
+    ctx.rotate(shiverRot);
+    ctx.scale(scale, scale);
+
+    // Shadow
+    ctx.fillStyle = isDragged ? 'rgba(0,0,0,0.24)' : 'rgba(0,0,0,0.18)';
+    ctx.beginPath();
+    ctx.ellipse(0, isDragged ? 46 : 27, 30, 8, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Cool blue-indigo shiver aura for yesterday's expired stamp
+    if (s.fadedYesterday && !isDragged) {
+      ctx.fillStyle = isShivering ? 'rgba(110, 128, 185, 0.42)' : 'rgba(110, 128, 175, 0.22)';
+      ctx.beginPath();
+      ctx.arc(0, -4, 42, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Bright golden aura for today's active rule stamp(s)
+    if (s.highlightNew > 0 || (activeRules.includes(s.id) && !isDragged)) {
+      const pulse = 0.28 + 0.14 * Math.sin(worldTime * 5.5);
+      ctx.fillStyle = `rgba(255, 218, 85, ${s.highlightNew > 0 ? 0.62 : pulse})`;
+      ctx.beginPath();
+      ctx.arc(0, -2, 43, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Distinct cool slate-indigo tint when expired vs warm honey wood normally
+    const handleColor = s.fadedYesterday ? '#6e7b9e' : '#d69e66';
+    const baseColor = s.fadedYesterday ? '#525d7d' : '#b57b45';
+
+    // Rubber pad bottom
+    ctx.fillStyle = s.fadedYesterday ? '#7d88a8' : MOTIFS[s.id].color;
+    ctx.beginPath();
+    ctx.roundRect(-27, 17, 54, 8, 3);
+    ctx.fill();
+
+    // Wooden block base
+    ctx.fillStyle = baseColor;
+    ctx.beginPath();
+    ctx.roundRect(-31, 4, 62, 16, 6);
+    ctx.fill();
+
+    // Knob stem & round face cap
+    ctx.fillStyle = handleColor;
+    ctx.fillRect(-10, -14, 20, 20);
+
+    ctx.fillStyle = s.fadedYesterday ? '#cfd7ec' : '#fff9ee';
+    ctx.strokeStyle = s.fadedYesterday ? '#5c688c' : MOTIFS[s.id].wood;
+    ctx.lineWidth = 3.8;
+    ctx.beginPath();
+    ctx.arc(0, -14, 26, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    drawMotif(ctx, s.id, 0, -14, 18, s.fadedYesterday ? 0.58 : 1);
+
+    // Double vibration lines & little sweat drop when yesterday's stamp shivers!
+    if (isShivering) {
+      ctx.strokeStyle = '#55638f';
+      ctx.lineWidth = 2.6;
+      [-37, -43, 37, 43].forEach((sx) => {
+        const dir = sx < 0 ? -1 : 1;
+        const rArc = Math.abs(sx) > 40 ? 11 : 8;
+        ctx.beginPath();
+        ctx.arc(sx < 0 ? -31 : 31, -12, rArc, dir > 0 ? -0.75 : 2.39, dir > 0 ? 0.75 : 3.89);
+        ctx.stroke();
+      });
+      // Little blue sweat droplet on shivering stamp
+      ctx.fillStyle = '#7cc6fe';
+      ctx.beginPath();
+      ctx.moveTo(22, -36);
+      ctx.quadraticCurveTo(28, -28, 22, -25);
+      ctx.quadraticCurveTo(16, -28, 22, -36);
+      ctx.fill();
+    }
+
+    ctx.restore();
+  }
+
+  function drawConveyorAndChutes() {
+    // Belt Housing (shifted slightly left to leave generous, unmistakable room on the right for the big Violation Platform!)
+    ctx.fillStyle = '#4e3629';
+    ctx.beginPath();
+    ctx.roundRect(74, 480, 704, 148, 18);
+    ctx.fill();
+
+    // Moving Belt Surface
+    ctx.fillStyle = '#5c6670';
+    ctx.beginPath();
+    ctx.roundRect(84, 490, 684, 128, 12);
+    ctx.fill();
+
+    // Moving Belt Ribs
+    ctx.save();
+    ctx.beginPath();
+    ctx.roundRect(84, 490, 684, 128, 12);
+    ctx.clip();
+    ctx.strokeStyle = 'rgba(255,255,255,0.14)';
+    ctx.lineWidth = 4;
+    const offset = (beltRollerPhase * 28) % 38;
+    for (let rx = 76 + offset; rx < 780; rx += 38) {
+      ctx.beginPath();
+      ctx.moveTo(rx, 490);
+      ctx.lineTo(rx, 618);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // Side Rollers
+    for (let i = 0; i < 6; i++) {
+      const rx = 122 + i * 118;
+      ctx.fillStyle = '#9aa5b1';
+      ctx.beginPath();
+      ctx.arc(rx, 627, 8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#3e4c59';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(rx, 627);
+      ctx.lineTo(rx + Math.cos(beltRollerPhase * 2) * 7, 627 + Math.sin(beltRollerPhase * 2) * 7);
+      ctx.stroke();
+    }
+
+    // Left Incoming Mail Slot
+    ctx.fillStyle = '#734827';
+    ctx.beginPath();
+    ctx.roundRect(0, 464, 94, 178, [0, 16, 16, 0]);
+    ctx.fill();
+    ctx.fillStyle = '#2d1e14';
+    ctx.fillRect(68, 484, 22, 138);
+    ctx.fillStyle = '#d4a359';
+    ctx.fillRect(62, 474, 10, 158);
+
+    // Outgoing Emerald Mail Chute (x: 762..850)
+    ctx.fillStyle = '#2f6f55';
+    ctx.beginPath();
+    ctx.roundRect(762, 464, 88, 178, 16);
+    ctx.fill();
+    ctx.strokeStyle = '#e5b85b';
+    ctx.lineWidth = 5;
+    ctx.stroke();
+    ctx.fillStyle = '#183a2c';
+    ctx.beginPath();
+    ctx.roundRect(774, 486, 64, 134, 12);
+    ctx.fill();
+    // Friendly outgoing arrow icon
+    ctx.fillStyle = '#7bf1a8';
+    ctx.beginPath();
+    ctx.moveTo(790, 552);
+    ctx.lineTo(811, 534);
+    ctx.lineTo(811, 544);
+    ctx.lineTo(826, 544);
+    ctx.lineTo(826, 560);
+    ctx.lineTo(811, 560);
+    ctx.lineTo(811, 570);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  function drawPaperSheet(doc, scale = 1, isHighlighted = false) {
+    ctx.save();
+    ctx.translate(doc.x, doc.y);
+    ctx.rotate(doc.rot || 0);
+    ctx.scale(scale, scale);
+
+    const pw = 90, ph = 112;
+    // Shadow
+    ctx.fillStyle = isHighlighted ? 'rgba(255, 215, 90, 0.48)' : 'rgba(40, 24, 12, 0.22)';
+    ctx.beginPath();
+    ctx.roundRect(-pw / 2 + 3, -ph / 2 + 5, pw, ph, 8);
+    ctx.fill();
+
+    // Cream paper card
+    ctx.fillStyle = '#fffdf7';
+    ctx.strokeStyle = isHighlighted ? '#f4b942' : '#dfd3c3';
+    ctx.lineWidth = isHighlighted ? 3.5 : 1.8;
+    ctx.beginPath();
+    ctx.roundRect(-pw / 2, -ph / 2, pw, ph, 8);
+    ctx.fill();
+    ctx.stroke();
+
+    // Decorative squiggle lines
+    ctx.strokeStyle = '#e2d8c9';
+    ctx.lineWidth = 3;
+    ctx.lineCap = 'round';
+    const lines = doc.lines || [0.7, 0.5, 0.6];
+    lines.forEach((len, idx) => {
+      const ly = -ph / 2 + 13 + idx * 7;
+      ctx.beginPath();
+      ctx.moveTo(-pw / 2 + 12, ly);
+      ctx.lineTo(-pw / 2 + 12 + (pw - 24) * len, ly);
+      ctx.stroke();
+    });
+
+    // Document's Big Motif Illustration
+    drawMotif(ctx, doc.motif, 0, -2, 25);
+
+    // Dotted Stamp Box or Stamped Seal
+    if (doc.stampedMotif < 0) {
+      ctx.save();
+      ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = '#d4c3b0';
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.arc(18, 33, 15.5, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    } else {
+      const sm = MOTIFS[doc.stampedMotif];
+      const sx = doc.stampX || 12;
+      const sy = doc.stampY || 26;
+      ctx.save();
+      ctx.translate(sx, sy);
+      ctx.rotate(-0.14);
+      ctx.strokeStyle = sm.color;
+      ctx.fillStyle = sm.light;
+      ctx.globalAlpha = 0.92;
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(0, 0, 20.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      drawMotif(ctx, doc.stampedMotif, 0, 0, 14);
+      ctx.restore();
+    }
+
+    ctx.restore();
+  }
+
+  function drawViolationTrayBack() {
+    // Large, unmistakable Raised Wooden Document Tray / Basket on the right side of the desk!
+    // Center: TRAY_CX = 1044, Base Y = 646, Width = 192 (spans x: 948..1140 right up to the desk edge!)
+    ctx.save();
+    const bounceY = Math.sin(trayLandingBounce * Math.PI) * 4;
+    ctx.translate(TRAY_CX, TRAY_BASE_Y + bounceY);
+
+    // Ground shadow on desk
+    ctx.fillStyle = 'rgba(45, 25, 10, 0.28)';
+    ctx.beginPath();
+    ctx.ellipse(0, 22, TRAY_W * 0.54, 24, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Wooden platform pedestal legs
+    ctx.fillStyle = '#5c361a';
+    ctx.beginPath();
+    ctx.roundRect(-TRAY_W / 2 + 14, 14, 22, 16, 4);
+    ctx.roundRect(TRAY_W / 2 - 36, 14, 22, 16, 4);
+    ctx.fill();
+
+    // Back wooden rail & side posts of the tray
+    ctx.fillStyle = '#754624';
+    ctx.strokeStyle = '#4e2d15';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.roundRect(-TRAY_W / 2, -46, TRAY_W, 56, 10);
+    ctx.fill();
+    ctx.stroke();
+
+    // Warm crimson/terracotta felt liner inside the Violation Tray so even when empty its purpose & spot stand out clearly!
+    ctx.fillStyle = '#c45b4b';
+    ctx.beginPath();
+    ctx.roundRect(-TRAY_W / 2 + 10, -34, TRAY_W - 20, 44, 7);
+    ctx.fill();
+
+    // Subtle stitched paper-stack outline & tilted cross badge on the felt floor (visible before papers bury it)
+    ctx.save();
+    ctx.strokeStyle = 'rgba(255, 235, 220, 0.55)';
+    ctx.lineWidth = 2;
+    ctx.setLineDash([5, 4]);
+    ctx.beginPath();
+    ctx.roundRect(-36, -28, 72, 32, 5);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.strokeStyle = 'rgba(255, 230, 215, 0.7)';
+    ctx.lineWidth = 3.5;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(-9, -18);
+    ctx.lineTo(9, -6);
+    ctx.moveTo(9, -18);
+    ctx.lineTo(-9, -6);
+    ctx.stroke();
+    ctx.restore();
+
+    ctx.restore();
+  }
+
+  function drawViolationTrayFrontLip() {
+    // Front wooden lip & brass emblem plate drawn OVER the bottom base of the stacked violation papers so they sit visibly INSIDE the tray!
+    ctx.save();
+    const bounceY = Math.sin(trayLandingBounce * Math.PI) * 4;
+    ctx.translate(TRAY_CX, TRAY_BASE_Y + bounceY);
+
+    // Slanted side arms
+    ctx.fillStyle = '#8c552d';
+    ctx.strokeStyle = '#573318';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.moveTo(-TRAY_W / 2 - 4, -22);
+    ctx.lineTo(-TRAY_W / 2 + 10, -22);
+    ctx.lineTo(-TRAY_W / 2 + 14, 18);
+    ctx.lineTo(-TRAY_W / 2 - 2, 18);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.moveTo(TRAY_W / 2 + 4, -22);
+    ctx.lineTo(TRAY_W / 2 - 10, -22);
+    ctx.lineTo(TRAY_W / 2 - 14, 18);
+    ctx.lineTo(TRAY_W / 2 + 2, 18);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Front wooden retaining wall with center cutout notch
+    ctx.fillStyle = '#995e33';
+    ctx.beginPath();
+    ctx.moveTo(-TRAY_W / 2 - 2, -2);
+    ctx.lineTo(-34, -2);
+    ctx.lineTo(-26, 6);
+    ctx.lineTo(26, 6);
+    ctx.lineTo(34, -2);
+    ctx.lineTo(TRAY_W / 2 + 2, -2);
+    ctx.lineTo(TRAY_W / 2 - 2, 22);
+    ctx.lineTo(-TRAY_W / 2 + 2, 22);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Brass pictogram plaque on front of tray (tilted stamped-sheet & cross emblem, zero text)
+    ctx.fillStyle = '#f0c463';
+    ctx.strokeStyle = '#a67628';
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    ctx.roundRect(-24, 5, 48, 15, 4);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.strokeStyle = '#c0392b';
+    ctx.lineWidth = 2.6;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(-5, 9);
+    ctx.lineTo(5, 16);
+    ctx.moveTo(5, 9);
+    ctx.lineTo(-5, 16);
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  function drawMountains() {
+    // 1. Unfinished Desk Backlog Pile (between emerald chute and right Violation Tray)
+    if (unfinishedPile.length > 0) {
+      unfinishedPile.forEach((p) => {
+        drawPaperSheet(p, 0.76, false);
+      });
+    }
+
+    // 2. Large Right Violation Platform (Back Basket)
+    drawViolationTrayBack();
+
+    // Stacked Violation Mountain rising inside and overhanging the Tray
+    violationPile.forEach((p) => {
+      drawPaperSheet(p, 0.82, false);
+    });
+
+    // Front retaining lip of the Violation Platform
+    drawViolationTrayFrontLip();
+
+    // Overflowing sheets that tumbled over the front lip & off the right edge of the desk!
+    overflowFloorPile.forEach((p) => {
+      drawPaperSheet(p, 0.82, false);
+    });
+
+    // Cute folded paper-airplane flag perched atop tall Violation Mountain
+    if (violationPile.length >= 12) {
+      const top = violationPile[violationPile.length - 1];
+      ctx.save();
+      ctx.translate(top.x, top.y - 46 + Math.sin(worldTime * 3) * 3);
+      ctx.fillStyle = '#fff5e4';
+      ctx.strokeStyle = '#d9b99b';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(-18, 4);
+      ctx.lineTo(18, -6);
+      ctx.lineTo(-4, 12);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  function drawCollectionStrip() {
+    // Slim, bright, warm honey-cream display ribbon at the very bottom!
+    // Half height (38px) when empty; smoothly grows to 92px so bundles & medals look big, crisp, and celebratory!
+    const h = currentStripH;
+    const topY = H - h;
+
+    const stripGrad = ctx.createLinearGradient(0, topY, 0, H);
+    stripGrad.addColorStop(0, '#fff7e2');
+    stripGrad.addColorStop(1, '#f7e2b8');
+    ctx.fillStyle = stripGrad;
+    ctx.fillRect(0, topY, W, h);
+
+    // Bright golden top border & inner stitched trim
+    ctx.fillStyle = '#e6b34b';
+    ctx.fillRect(0, topY, W, 4);
+
+    ctx.strokeStyle = 'rgba(212, 155, 56, 0.45)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.roundRect(14, topY + 7, W - 28, Math.max(18, h - 13), 10);
+    ctx.stroke();
+
+    if (collectionItems.length === 0) {
+      // Subtle twinkling star silhouettes on the slim bright ribbon before the first bundle lands
+      for (let i = 0; i < 5; i++) {
+        const sx = 86 + i * 74;
+        const sy = topY + h * 0.52;
+        ctx.fillStyle = 'rgba(218, 168, 75, 0.28)';
+        ctx.beginPath();
+        ctx.arc(sx, sy, 6, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      return;
+    }
+
+    const maxWidth = W - 110;
+    const step = Math.min(92, maxWidth / Math.max(1, collectionItems.length));
+
+    collectionItems.forEach((it, idx) => {
+      const ix = 68 + idx * step;
+      const iy = topY + h * 0.54;
+      const popScale = 1 + it.pop * 0.28;
+
+      ctx.save();
+      ctx.translate(ix, iy);
+      ctx.scale(popScale, popScale);
+
+      if (it.type === 'bundle') {
+        const layers = Math.min(7, 2 + Math.floor(it.count / 2));
+        // Soft drop shadow on bright strip
+        ctx.fillStyle = 'rgba(140, 95, 35, 0.18)';
+        ctx.beginPath();
+        ctx.ellipse(0, 22, 32, 8, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Large, chunky tied paper bundle
+        for (let l = 0; l < layers; l++) {
+          ctx.fillStyle = l % 2 === 0 ? '#ffffff' : '#fff3de';
+          ctx.strokeStyle = '#c9b18c';
+          ctx.lineWidth = 1.4;
+          ctx.beginPath();
+          ctx.roundRect(-29, 8 - l * 4.2, 58, 22, 5);
+          ctx.fill();
+          ctx.stroke();
+        }
+        const bundleTopY = 8 - (layers - 1) * 4.2;
+        const m = MOTIFS[it.motif];
+
+        // Crisp colored ribbon band wrapping the bundle
+        ctx.fillStyle = m.color;
+        ctx.fillRect(-7, bundleTopY, 14, 22 + (layers - 1) * 4.2);
+
+        // Large Motif Seal Badge prominently displayed on the bundle!
+        ctx.fillStyle = m.light;
+        ctx.strokeStyle = m.color;
+        ctx.lineWidth = 2.8;
+        ctx.beginPath();
+        ctx.arc(0, bundleTopY - 2, 20, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        drawMotif(ctx, it.motif, 0, bundleTopY - 2, 14.5);
+      } else if (it.type === 'medal') {
+        // Large, gleaming 5-Day Ribbon Medal (勲章)
+        ctx.fillStyle = 'rgba(140, 95, 35, 0.2)';
+        ctx.beginPath();
+        ctx.ellipse(0, 26, 26, 7, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = '#e04f5f';
+        ctx.beginPath();
+        ctx.moveTo(-13, 2);
+        ctx.lineTo(-21, 32);
+        ctx.lineTo(-6, 25);
+        ctx.lineTo(0, 32);
+        ctx.lineTo(0, 2);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = '#3b82f6';
+        ctx.beginPath();
+        ctx.moveTo(13, 2);
+        ctx.lineTo(21, 32);
+        ctx.lineTo(6, 25);
+        ctx.lineTo(0, 32);
+        ctx.lineTo(0, 2);
+        ctx.closePath();
+        ctx.fill();
+
+        // Big scalloped gold medal
+        ctx.fillStyle = '#ffd154';
+        ctx.strokeStyle = '#d4880c';
+        ctx.lineWidth = 2.8;
+        ctx.beginPath();
+        for (let p = 0; p < 16; p++) {
+          const a = (p * Math.PI) / 8;
+          const rad = p % 2 === 0 ? 26 : 21.5;
+          if (p === 0) ctx.moveTo(Math.cos(a) * rad, -6 + Math.sin(a) * rad);
+          else ctx.lineTo(Math.cos(a) * rad, -6 + Math.sin(a) * rad);
+        }
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        drawMotif(ctx, 2, 0, -6, 16);
+      }
+
+      ctx.restore();
+    });
+  }
+
+  function drawParticlesAndEffects() {
+    // Rule-change & stamp-shiver shockwaves
+    shockwaves.forEach(sw => {
+      ctx.save();
+      ctx.strokeStyle = sw.color;
+      ctx.globalAlpha = Math.max(0, (1 - sw.t) * 0.75);
+      ctx.lineWidth = 5 * (1 - sw.t * 0.6);
+      ctx.beginPath();
+      ctx.arc(sw.x, sw.y, 16 + sw.t * sw.maxR, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    });
+
+    // Expanding firework rings
+    fireworks.forEach(fw => {
+      const p = fw.timer / 0.6;
+      ctx.save();
+      ctx.strokeStyle = fw.color;
+      ctx.globalAlpha = Math.max(0, 1 - p);
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(fw.x, fw.y, 12 + p * 68, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    });
+
+    // Sparkles & confetti
+    particles.forEach(p => {
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, p.life / p.maxLife);
+      ctx.fillStyle = p.color;
+      ctx.translate(p.x, p.y);
+      if (p.star) {
+        ctx.rotate(p.life * 6);
+        ctx.beginPath();
+        for (let i = 0; i < 8; i++) {
+          const a = (i * Math.PI) / 4;
+          const r = i % 2 === 0 ? p.r : p.r * 0.42;
+          if (i === 0) ctx.moveTo(Math.cos(a) * r, Math.sin(a) * r);
+          else ctx.lineTo(Math.cos(a) * r, Math.sin(a) * r);
+        }
+        ctx.closePath();
+        ctx.fill();
+      } else {
+        ctx.beginPath();
+        ctx.arc(0, 0, p.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    });
+  }
+
+  function render() {
+    ctx.save();
+    ctx.scale(dpr, dpr);
+
+    const sky = getSkyState();
+
+    // Warm Wooden Wall Backdrop
+    const wallGrad = ctx.createLinearGradient(0, 0, 0, 420);
+    wallGrad.addColorStop(0, lerpColor('#f5e6cf', '#9c8576', sky.nightFactor * 0.45));
+    wallGrad.addColorStop(1, lerpColor('#e5cca9', '#7d6658', sky.nightFactor * 0.45));
+    ctx.fillStyle = wallGrad;
+    ctx.fillRect(0, 0, W, 420);
+
+    ctx.fillStyle = 'rgba(160, 115, 75, 0.08)';
+    for (let wx = 0; wx < W; wx += 48) {
+      ctx.fillRect(wx, 0, 20, 420);
+    }
+
+    // 1. Outdoor Window & 13+ Moving Scenery Items
+    drawOutdoorWindow(sky);
+
+    // 2. Receptionist Postal Bear
+    drawClerkBear();
+
+    // 3. Overhead Signboard with fast progress bar & dramatic flip
+    drawOverheadSignboard();
+
+    // 4. Stamp Shelf, Counter Surface (with visible right edge) & 13 Props
+    drawStampShelfAndProps(sky);
+
+    // 5. Conveyor Belt & Incoming/Outgoing Chutes
+    drawConveyorAndChutes();
+
+    // 6. Belt Documents (always 4+, mixed 8 motifs, valid <= 50%)
+    const hoverTarget = draggedStamp ? findDocAt(draggedStamp.x, draggedStamp.y + 22) : null;
+    for (const d of beltDocs) {
+      const hi = Boolean(hoverTarget && hoverTarget.doc === d);
+      drawPaperSheet(d, d.hoverScale, hi);
+    }
+
+    // 7. Unfinished Pile & Big Right Violation Platform + Overflowing Mountain
+    drawMountains();
+
+    // 8. Flying / Stamped Documents in Motion (arcing clearly onto the Violation Tray or Outgoing Chute)
+    for (const fd of flyingDocs) {
+      const sc = fd.type === 'correct' ? 1 - fd.t * 0.35 : 1 - fd.t * 0.16;
+      drawPaperSheet(fd, sc, false);
+    }
+
+    // 9. Slim, Bright Bottom Collection Strip (half-height when empty, expands with large bundles & medals)
+    drawCollectionStrip();
+
+    // 10. Dragged Stamp Aiming Ring & Lifted Stamp on Top
+    if (draggedStamp) {
+      const m = MOTIFS[draggedStamp.id];
+      ctx.save();
+      ctx.strokeStyle = m.color;
+      ctx.fillStyle = m.light;
+      ctx.globalAlpha = 0.35;
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(draggedStamp.x, draggedStamp.y + 26, 26, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+
+      drawSingleStamp(draggedStamp, true);
+    }
+
+    // 11. Shockwaves, Combo Fireworks & Sparkles
+    drawParticlesAndEffects();
+
+    ctx.restore();
+  }
+
+  // ---------------- Main Loop ----------------
+  let lastTime = performance.now();
+  function loop(now) {
+    const rawDt = (now - lastTime) / 1000;
+    lastTime = now;
+    const dt = Math.max(0, Math.min(0.05, rawDt));
+    update(dt);
+    render();
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
