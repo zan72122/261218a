@@ -1,0 +1,931 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<title>42回折れば月まで届く紙</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #1e293b; touch-action: none; font-family: "Hiragino Maru Gothic ProN", "Rounded Mplus 1c", sans-serif; }
+  canvas { display: block; width: 100vw; height: 100vh; touch-action: none; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+(() => {
+  'use strict';
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const LW = 1200, LH = 800, CX = 630;
+  let scale = 1, offX = 0, offY = 0;
+
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = window.innerWidth, h = window.innerHeight;
+    canvas.width = Math.floor(w * dpr);
+    canvas.height = Math.floor(h * dpr);
+    scale = Math.min(w / LW, h / LH);
+    offX = (w - LW * scale) * 0.5;
+    offY = (h - LH * scale) * 0.5;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // --- WebAudio 手続き合成サウンド（優しい音＋倍増の「ドン！」実感音） ---
+  const sound = {
+    ctx: null, muted: false, noise: null,
+    init() {
+      if (!this.ctx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return;
+        this.ctx = new AC();
+        const len = this.ctx.sampleRate * 0.35;
+        this.noise = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+        const d = this.noise.getChannelData(0);
+        for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.exp(-i / (this.ctx.sampleRate * 0.09));
+      }
+      if (this.ctx && this.ctx.state === 'suspended') this.ctx.resume();
+    },
+    tone(type, f1, f2, dur, vol, delay = 0) {
+      if (this.muted || !this.ctx) return;
+      const t = this.ctx.currentTime + delay;
+      const o = this.ctx.createOscillator(), g = this.ctx.createGain();
+      o.type = type;
+      o.frequency.setValueAtTime(f1, t);
+      if (f2 !== f1) o.frequency.exponentialRampToValueAtTime(f2, t + dur);
+      g.gain.setValueAtTime(0.001, t);
+      g.gain.linearRampToValueAtTime(vol, t + 0.018);
+      g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+      o.connect(g).connect(this.ctx.destination);
+      o.start(t); o.stop(t + dur + 0.02);
+    },
+    grab() { this.tone('sine', 350, 520, 0.08, 0.08); },
+    foldAndDouble(straight, fc) {
+      if (this.muted || !this.ctx) return;
+      const t = this.ctx.currentTime;
+      // 1. 紙が折れる音
+      if (this.noise) {
+        const s = this.ctx.createBufferSource(), flt = this.ctx.createBiquadFilter(), g = this.ctx.createGain();
+        s.buffer = this.noise; flt.type = 'bandpass'; flt.frequency.value = 950;
+        g.gain.setValueAtTime(0.16, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.14);
+        s.connect(flt).connect(g).connect(this.ctx.destination);
+        s.start(t); s.stop(t + 0.15);
+      }
+      // 2. 塔がドンと倍に伸びる低音＋上昇音
+      this.tone('sine', 155, 92, 0.22, 0.16, 0.03);
+      const base = 240 + Math.min(fc, 42) * 8;
+      this.tone('triangle', base, base * 1.65, 0.32, 0.12, 0.05);
+      if (straight) {
+        this.tone('sine', 587.3, 587.3, 0.22, 0.08, 0.06);
+        this.tone('sine', 880.0, 880.0, 0.28, 0.09, 0.12);
+      }
+    },
+    pass() { [523.3, 659.3, 784.0, 1046.5].forEach((f, i) => this.tone('sine', f, f, 0.26, 0.08, 0.1 + i * 0.06)); },
+    tap(tilt) { const f = 300 - tilt * 8; this.tone('sine', f, f * 1.25, 0.18, 0.09); },
+    topple() { [440, 392, 349.2, 293.7, 220].forEach((f, i) => this.tone('triangle', f, f * 0.88, 0.2, 0.09, i * 0.12)); },
+    fanfare() {
+      [[523.3, 0, 0.22], [659.3, 0.16, 0.22], [784, 0.32, 0.22], [1046.5, 0.48, 0.48], [880, 0.82, 0.22], [1046.5, 1.0, 0.75]]
+        .forEach(([f, d, l]) => this.tone('sine', f, f, l, 0.11, d));
+    }
+  };
+
+  // --- 追い越し記録10種類（8種類以上・明るい色） ---
+  const MILESTONES = [
+    { id: 'coin',      fold: 4,  col: '#f59e0b' },
+    { id: 'eraser',    fold: 7,  col: '#3b82f6' },
+    { id: 'cup',       fold: 10, col: '#ef4444' },
+    { id: 'cat',       fold: 13, col: '#f97316' },
+    { id: 'tree',      fold: 16, col: '#22c55e' },
+    { id: 'bird',      fold: 19, col: '#06b6d4' },
+    { id: 'cloud',     fold: 22, col: '#60a5fa' },
+    { id: 'plane',     fold: 28, col: '#f43f5e' },
+    { id: 'satellite', fold: 33, col: '#8b5cf6' },
+    { id: 'meteor',    fold: 38, col: '#eab308' }
+  ];
+
+  // 毎回の折りで塔の横を通り過ぎていく追い越しオブジェクト列（1〜41回目すべてに配置）
+  const PASS_OBJECTS = [];
+  for (let f = 1; f <= 41; f++) {
+    const ms = MILESTONES.find(m => m.fold === f);
+    let id = ms ? ms.id : (f <= 10 ? ['coin', 'eraser', 'cup'][f % 3] :
+             f <= 25 ? (f % 2 === 0 ? 'cloud' : 'bird') :
+             (f < 32 ? 'plane' : f < 37 ? 'satellite' : 'meteor'));
+    PASS_OBJECTS.push({ fold: f, id, side: f % 2 === 0 ? 1 : -1, big: !!ms });
+  }
+
+  // 物量要件：空の雲18個（15個以上）、宇宙の星64個（50個以上）、鳥3羽、流れ星2個
+  const skyClouds = Array.from({ length: 18 }, (_, i) => ({
+    x: Math.random() * 1150, y: 95 + (i / 18) * 660, s: 0.65 + Math.random() * 0.75, v: 12 + Math.random() * 20
+  }));
+  const skyBirds = [
+    { x: 200, y: 270, v: 44, p: 0 }, { x: 760, y: 430, v: 35, p: 2 }, { x: 480, y: 200, v: 50, p: 4 }
+  ];
+  const spaceStars = Array.from({ length: 64 }, (_, i) => ({
+    x: 115 + Math.random() * 1065, y: 90 + Math.random() * 690, r: 1.5 + Math.random() * 2.8,
+    p: Math.random() * 6.28, w: 1.5 + Math.random() * 3, sp: i % 4 === 0,
+    c: ['#ffffff', '#fef08a', '#bae6fd', '#fbcfe8'][i % 4]
+  }));
+  const meteors = [{ x: 900, y: 150, t: 1.8, on: false }, { x: 700, y: 120, t: 4.5, on: false }];
+
+  // --- ゲーム状態 ---
+  let state = 'playing'; // 'playing' | 'toppling' | 'moon_clear'
+  let foldCount = 0, camFold = 0, tiltAngle = 0;
+  let surgeAnim = 0, badgePop = 0, dotPop = 0, flagPop = 0;
+  let toppleAngle = 0, toppleTimer = 0;
+  let swayAngle = 0, swayVel = 0, gaugeShow = 0, idleTime = 0;
+
+  const unlocked = new Set();
+  const slotPop = {};
+  const flyers = [], sparks = [], confetti = [];
+
+  // 大きな紙・黒い点・緑の輪（中央の塔のすぐ上に直結）
+  const PAPER = { w: 310, h: 206, ringR: 50, perfectR: 22, dotR: 31, hitR: 62 };
+  let dragging = false, ptrId = null, ptrX = CX, ptrY = 0;
+  let dotX = CX, dotY = 0, holdTime = 0;
+
+  const MUTE_BTN = { x: 1154, y: 52, r: 26 };
+  const REPLAY_BTN = { x: CX, y: 510, r: 64 };
+
+  function getStage(fc) { return fc >= 42 ? 3 : fc >= 26 ? 2 : fc >= 11 ? 1 : 0; }
+
+  // 塔の上端Y座標：折った瞬間に「ドン！」と上へ大きく伸び、カメラが引いて定位置へ戻る
+  function getTowerTopY() {
+    if (state === 'moon_clear') return 290;
+    const baseTop = foldCount === 0 ? 495 : 455;
+    const surgeLift = Math.sin(surgeAnim * Math.PI) * 95;
+    return baseTop - surgeLift;
+  }
+
+  function getPaperAnchors() {
+    const topY = getTowerTopY();
+    return {
+      topY,
+      ringX: CX, ringY: topY - 148,
+      startX: CX, startY: topY - 18
+    };
+  }
+  dotY = getPaperAnchors().startY;
+
+  function formatThick(fc) {
+    const mm = 0.1 * Math.pow(2, fc);
+    if (mm < 10) return `${mm.toFixed(1)} mm`;
+    const cm = mm / 10;
+    if (cm < 100) return `${cm < 10 ? cm.toFixed(1) : Math.round(cm)} cm`;
+    const m = cm / 100;
+    if (m < 1000) return `${m < 10 ? m.toFixed(1) : Math.round(m)} m`;
+    const km = m / 1000;
+    return `${km < 100 ? km.toFixed(1) : Math.round(km).toLocaleString()} km`;
+  }
+
+  function roundRect(x, y, w, h, r) {
+    const rr = Math.min(r, w * 0.5, h * 0.5);
+    ctx.beginPath();
+    ctx.moveTo(x + rr, y);
+    ctx.arcTo(x + w, y, x + w, y + h, rr);
+    ctx.arcTo(x + w, y + h, x, y + h, rr);
+    ctx.arcTo(x, y + h, x, y, rr);
+    ctx.arcTo(x, y, x + w, y, rr);
+    ctx.closePath();
+  }
+
+  function addSparks(x, y, col, n) {
+    for (let i = 0; i < n; i++) {
+      const a = (Math.PI * 2 * i) / n + Math.random() * 0.4, s = 70 + Math.random() * 150;
+      sparks.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s - 25, r: 4 + Math.random() * 5, col, life: 0.85 });
+    }
+  }
+
+  function slotPos(idx) { return { x: 162 + idx * 84, y: 52 }; }
+
+  // --- 折るアクションと倍増・傾き連鎖 ---
+  function completeFold() {
+    dragging = false; ptrId = null; holdTime = 0;
+    if (state !== 'playing' || foldCount >= 42) return;
+    const anc = getPaperAnchors();
+    const dx = dotX - anc.ringX, dy = dotY - anc.ringY;
+    const dist = Math.hypot(dx, dy);
+
+    foldCount++;
+    surgeAnim = 1.0; // ドンと一段伸びるアニメ開始
+    badgePop = 1.0;  // 厚さ2倍バッジが大きく弾む
+    dotPop = 1.0;
+
+    let straight = false;
+    if (foldCount === 42) {
+      tiltAngle = 0; straight = true;
+    } else if (dist <= PAPER.perfectR) {
+      straight = true;
+      tiltAngle *= 0.42;
+      if (Math.abs(tiltAngle) < 0.3) tiltAngle = 0;
+    } else {
+      const ratio = Math.min(1, (dist - PAPER.perfectR) / (PAPER.hitR - PAPER.perfectR));
+      const dir = Math.abs(dx) > 4 ? Math.sign(dx) : (tiltAngle !== 0 ? Math.sign(tiltAngle) : (Math.random() < 0.5 ? 1 : -1));
+      tiltAngle += (0.7 + ratio * 2.8) * dir;
+      gaugeShow = 1.8;
+    }
+
+    sound.foldAndDouble(straight, foldCount);
+    addSparks(CX, anc.topY - 40, straight ? '#facc15' : '#4ade80', straight ? 18 : 10);
+
+    const nextAnc = getPaperAnchors();
+    dotX = nextAnc.startX; dotY = nextAnc.startY;
+
+    MILESTONES.forEach((m, idx) => {
+      if (foldCount >= m.fold && !unlocked.has(m.id)) {
+        unlocked.add(m.id);
+        sound.pass();
+        const sp = slotPos(idx);
+        flyers.push({ id: m.id, sx: CX + (idx % 2 === 0 ? -180 : 180), sy: 420, tx: sp.x, ty: sp.y, t: 0 });
+      }
+    });
+
+    if (Math.abs(tiltAngle) > 10 && foldCount < 42) {
+      state = 'toppling'; toppleTimer = 0; toppleAngle = tiltAngle;
+      sound.topple();
+      return;
+    }
+    if (foldCount >= 42) {
+      state = 'moon_clear'; flagPop = 0.01;
+      confetti.length = 0;
+      const cols = ['#fb7185', '#facc15', '#34d399', '#60a5fa', '#c084fc', '#f472b6'];
+      for (let i = 0; i < 65; i++) {
+        confetti.push({ x: 130 + Math.random() * 1020, y: Math.random() * 780, vy: 50 + Math.random() * 80, r: Math.random() * 6, c: cols[i % 6] });
+      }
+      sound.fanfare();
+    }
+  }
+
+  // --- 明るい色で見分けやすいベクターアイコン描画 ---
+  function drawIcon(id, x, y, r) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(r / 24, r / 24);
+    if (id === 'coin') {
+      ctx.fillStyle = '#fbbf24'; ctx.beginPath(); ctx.arc(0, 0, 17, 0, 6.29); ctx.fill();
+      ctx.strokeStyle = '#d97706'; ctx.lineWidth = 3; ctx.stroke();
+      ctx.fillStyle = '#fef3c7'; ctx.fillRect(-3, -9, 6, 18);
+    } else if (id === 'eraser') {
+      ctx.fillStyle = '#ffffff'; roundRect(-18, -11, 36, 22, 4); ctx.fill();
+      ctx.fillStyle = '#2563eb'; roundRect(-18, -11, 23, 22, 4); ctx.fill();
+      ctx.fillStyle = '#93c5fd'; ctx.fillRect(-13, -5, 12, 10);
+    } else if (id === 'cup') {
+      ctx.strokeStyle = '#dc2626'; ctx.lineWidth = 4.5; ctx.beginPath(); ctx.arc(11, 1, 8, -1.57, 1.57); ctx.stroke();
+      ctx.fillStyle = '#ef4444'; roundRect(-14, -13, 25, 27, 5); ctx.fill();
+      ctx.fillStyle = '#fecaca'; ctx.fillRect(-9, -7, 5, 15);
+    } else if (id === 'cat') {
+      ctx.fillStyle = '#fb923c';
+      ctx.beginPath(); ctx.moveTo(-14, -4); ctx.lineTo(-16, -19); ctx.lineTo(-4, -12); ctx.lineTo(4, -12); ctx.lineTo(16, -19); ctx.lineTo(14, -4); ctx.fill();
+      ctx.beginPath(); ctx.arc(0, 2, 15, 0, 6.29); ctx.fill();
+      ctx.fillStyle = '#1e293b'; ctx.beginPath(); ctx.arc(-6, 1, 2.4, 0, 6.29); ctx.arc(6, 1, 2.4, 0, 6.29); ctx.fill();
+      ctx.fillStyle = '#fda4af'; ctx.beginPath(); ctx.arc(0, 5, 2.4, 0, 6.29); ctx.fill();
+    } else if (id === 'tree') {
+      ctx.fillStyle = '#92400e'; ctx.fillRect(-4, 4, 8, 15);
+      ctx.fillStyle = '#16a34a'; ctx.beginPath(); ctx.arc(0, -6, 13, 0, 6.29); ctx.arc(-9, 1, 9, 0, 6.29); ctx.arc(9, 1, 9, 0, 6.29); ctx.fill();
+    } else if (id === 'bird') {
+      ctx.fillStyle = '#06b6d4'; ctx.beginPath(); ctx.ellipse(-2, 2, 13, 9, -0.1, 0, 6.29); ctx.arc(9, -5, 8, 0, 6.29); ctx.fill();
+      ctx.fillStyle = '#f97316'; ctx.beginPath(); ctx.moveTo(16, -6); ctx.lineTo(23, -3); ctx.lineTo(16, 0); ctx.fill();
+      ctx.fillStyle = '#0f172a'; ctx.beginPath(); ctx.arc(11, -6, 2, 0, 6.29); ctx.fill();
+    } else if (id === 'cloud') {
+      ctx.fillStyle = '#ffffff'; ctx.strokeStyle = '#60a5fa'; ctx.lineWidth = 2.5;
+      ctx.beginPath(); ctx.arc(-8, 4, 9, 0, 6.29); ctx.arc(0, -3, 11, 0, 6.29); ctx.arc(10, 4, 8, 0, 6.29); ctx.fill(); ctx.stroke();
+    } else if (id === 'plane') {
+      ctx.rotate(-0.35);
+      ctx.fillStyle = '#f43f5e';
+      ctx.beginPath(); ctx.moveTo(-2, -4); ctx.lineTo(-8, -18); ctx.lineTo(6, -4); ctx.moveTo(-2, 4); ctx.lineTo(-8, 18); ctx.lineTo(6, 4); ctx.fill();
+      ctx.fillStyle = '#ffffff'; ctx.strokeStyle = '#cbd5e1'; ctx.lineWidth = 1.5; roundRect(-18, -5, 36, 10, 5); ctx.fill(); ctx.stroke();
+    } else if (id === 'satellite') {
+      ctx.rotate(0.35);
+      ctx.fillStyle = '#2563eb'; ctx.fillRect(-21, -6, 12, 12); ctx.fillRect(9, -6, 12, 12);
+      ctx.fillStyle = '#f59e0b'; roundRect(-7, -9, 14, 18, 3); ctx.fill();
+    } else if (id === 'meteor') {
+      ctx.strokeStyle = '#fde047'; ctx.lineWidth = 6; ctx.lineCap = 'round';
+      ctx.beginPath(); ctx.moveTo(-17, 11); ctx.lineTo(5, -4); ctx.stroke();
+      ctx.fillStyle = '#facc15'; ctx.beginPath();
+      for (let i = 0; i < 10; i++) {
+        const rad = i % 2 === 0 ? 12 : 5.5, a = (i * Math.PI) / 5 - 1.57;
+        ctx[i === 0 ? 'moveTo' : 'lineTo'](6 + Math.cos(a) * rad, -4 + Math.sin(a) * rad);
+      }
+      ctx.closePath(); ctx.fill();
+    } else if (id === 'moon') {
+      ctx.fillStyle = '#fde047'; ctx.beginPath(); ctx.arc(0, 0, 17, 0, 6.29); ctx.fill();
+      ctx.fillStyle = '#f59e0b'; ctx.beginPath(); ctx.arc(-5, -4, 4, 0, 6.29); ctx.arc(6, 5, 3, 0, 6.29); ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  // --- 一続きの背景＆カメラが引く4段階シーン描画 ---
+  function drawUnifiedWorld(time, topY) {
+    const stg = getStage(foldCount);
+    // (1) 部屋の場面（0〜10回目、部屋の物15個配置、折るほどカメラが引いて机が下へ下がる）
+    if (stg === 0) {
+      const deskDrop = Math.min(270, camFold * 25);
+      const deskY = 502 + deskDrop;
+      const wg = ctx.createLinearGradient(0, 80, 0, LH);
+      wg.addColorStop(0, '#fffbeb'); wg.addColorStop(1, '#fde68a');
+      ctx.fillStyle = wg; ctx.fillRect(108, 86, 1078, 700);
+
+      // 1.窓 2.カーテン 3.時計 4.額縁（カメラ引きに合わせて少し下がり縮小感が出る）
+      const wy = 140 + deskDrop * 0.35;
+      ctx.fillStyle = '#7dd3fc'; roundRect(170, wy, 190, 175, 10); ctx.fill();
+      const cw = ((time * 16) % 210) - 20;
+      ctx.fillStyle = '#ffffff'; ctx.beginPath(); ctx.arc(175 + cw, wy + 60, 18, 0, 6.29); ctx.arc(195 + cw, wy + 56, 22, 0, 6.29); ctx.fill();
+      ctx.strokeStyle = '#d97706'; ctx.lineWidth = 7; roundRect(170, wy, 190, 175, 10); ctx.stroke();
+      const sw = Math.sin(time * 1.5) * 5;
+      ctx.fillStyle = '#fda4af';
+      ctx.fillRect(160, wy - 4, 30 + sw * 0.3, 182); ctx.fillRect(334 + sw * 0.3, wy - 4, 30, 182);
+
+      // 時計
+      const clY = 185 + deskDrop * 0.3;
+      ctx.fillStyle = '#ffffff'; ctx.beginPath(); ctx.arc(920, clY, 42, 0, 6.29); ctx.fill();
+      ctx.strokeStyle = '#38bdf8'; ctx.lineWidth = 7; ctx.stroke();
+      ctx.strokeStyle = '#1e293b'; ctx.lineWidth = 3; ctx.beginPath();
+      ctx.moveTo(920, clY); ctx.lineTo(920 + Math.cos(time * 0.2) * 20, clY + Math.sin(time * 0.2) * 20); ctx.stroke();
+      ctx.strokeStyle = '#ef4444'; ctx.lineWidth = 2; ctx.beginPath();
+      ctx.moveTo(920, clY); ctx.lineTo(920 + Math.cos(time * 1.3) * 29, clY + Math.sin(time * 1.3) * 29); ctx.stroke();
+
+      // 額縁
+      ctx.fillStyle = '#fff1f2'; roundRect(1010, clY - 25, 84, 68, 6); ctx.fill();
+      ctx.strokeStyle = '#d97706'; ctx.lineWidth = 5; ctx.stroke();
+      ctx.fillStyle = '#fb923c'; ctx.beginPath(); ctx.arc(1052, clY + 9, 15, 0, 6.29); ctx.fill();
+
+      // 5,6,7.本3冊 8.鉢植え 9.ランプ 10.定規 11.机 12.鉛筆 13.コイン 14.消しゴム 15.湯気マグカップ
+      ctx.fillStyle = '#22c55e'; roundRect(195, deskY - 26, 120, 26, 5); ctx.fill();
+      ctx.fillStyle = '#3b82f6'; roundRect(202, deskY - 50, 108, 24, 5); ctx.fill();
+      ctx.fillStyle = '#ef4444'; roundRect(210, deskY - 72, 95, 22, 5); ctx.fill();
+      // 鉢植え
+      ctx.fillStyle = '#16a34a'; ctx.beginPath(); ctx.ellipse(256 + Math.sin(time * 2) * 2, deskY - 120, 14, 24, 0, 0, 6.29); ctx.fill();
+      ctx.fillStyle = '#ea580c'; roundRect(236, deskY - 104, 40, 32, 5); ctx.fill();
+      // ランプ
+      ctx.strokeStyle = '#64748b'; ctx.lineWidth = 8; ctx.beginPath(); ctx.moveTo(1060, deskY); ctx.lineTo(1080, deskY - 150); ctx.lineTo(1025, deskY - 195); ctx.stroke();
+      ctx.fillStyle = '#facc15'; ctx.beginPath(); ctx.moveTo(1025, deskY - 198); ctx.lineTo(985, deskY - 165); ctx.lineTo(1025, deskY - 148); ctx.fill();
+      // 定規
+      ctx.fillStyle = '#fcd34d'; roundRect(795, deskY - 115, 22, 115, 3); ctx.fill();
+      // マグカップ＆湯気
+      for (let i = 0; i < 4; i++) {
+        const p = (time * 0.4 + i * 0.25) % 1;
+        ctx.fillStyle = `rgba(255,255,255,${Math.sin(p * 3.14) * 0.5})`;
+        ctx.beginPath(); ctx.arc(905 + Math.sin(p * 6) * 10, deskY - 155 - p * 55, 8 + p * 10, 0, 6.29); ctx.fill();
+      }
+      ctx.strokeStyle = '#dc2626'; ctx.lineWidth = 12; ctx.beginPath(); ctx.arc(955, deskY - 75, 32, -1.57, 1.57); ctx.stroke();
+      ctx.fillStyle = '#ef4444'; roundRect(855, deskY - 145, 102, 145, 14); ctx.fill();
+      // 消しゴム＆コイン
+      ctx.fillStyle = '#ffffff'; roundRect(370, deskY - 30, 52, 30, 5); ctx.fill();
+      ctx.fillStyle = '#2563eb'; roundRect(370, deskY - 30, 34, 30, 5); ctx.fill();
+      ctx.fillStyle = '#fbbf24'; roundRect(442, deskY - 9, 28, 9, 3); ctx.fill();
+      // 机天板＆鉛筆
+      ctx.fillStyle = '#d99b66'; ctx.fillRect(108, deskY, 1078, 320);
+      ctx.fillStyle = '#eab308'; ctx.fillRect(230, deskY + 18, 125, 12);
+      ctx.fillStyle = '#fed7aa'; ctx.beginPath(); ctx.moveTo(355, deskY + 18); ctx.lineTo(375, deskY + 24); ctx.lineTo(355, deskY + 30); ctx.fill();
+    }
+    // (2) 空の場面（11〜25回目：雲18個、鳥3羽、地上のおうちと木が下へ遠ざかる）
+    else if (stg === 1) {
+      const p = Math.max(0, Math.min(1, (camFold - 11) / 14));
+      const sg = ctx.createLinearGradient(0, 86, 0, LH);
+      sg.addColorStop(0, p > 0.6 ? '#1d4ed8' : '#38bdf8');
+      sg.addColorStop(1, p > 0.6 ? '#93c5fd' : '#e0f2fe');
+      ctx.fillStyle = sg; ctx.fillRect(108, 86, 1078, 700);
+
+      // 雲18個が常時流れる＋折るたびに下へスクロール
+      skyClouds.forEach(c => {
+        const cx = 108 + ((c.x + time * c.v) % 1140) - 40;
+        const cy = 90 + ((c.y + camFold * 48) % 690);
+        ctx.save(); ctx.translate(cx, cy); ctx.scale(c.s, c.s);
+        ctx.fillStyle = 'rgba(255,255,255,0.86)';
+        ctx.beginPath(); ctx.arc(-24, 5, 19, 0, 6.29); ctx.arc(0, -6, 26, 0, 6.29); ctx.arc(26, 5, 20, 0, 6.29); ctx.fill();
+        ctx.restore();
+      });
+
+      // 鳥3羽
+      skyBirds.forEach(b => {
+        const bx = 108 + ((b.x + time * b.v) % 1100);
+        const by = b.y + Math.sin(time * 3 + b.p) * 14 + Math.max(0, (camFold - 19) * 35);
+        if (by < 780) drawIcon('bird', bx, by, 22);
+      });
+
+      // 地上のおうちと大きな木
+      const gy = 710 + Math.max(0, (camFold - 11) * 55);
+      if (gy < 940) {
+        ctx.fillStyle = '#4ade80'; ctx.beginPath(); ctx.ellipse(CX, gy + 70, 560, 110, 0, 0, 6.29); ctx.fill();
+        ctx.fillStyle = '#fffbeb'; ctx.fillRect(250, gy - 70, 96, 70);
+        ctx.fillStyle = '#ef4444'; ctx.beginPath(); ctx.moveTo(238, gy - 70); ctx.lineTo(298, gy - 120); ctx.lineTo(358, gy - 70); ctx.fill();
+        drawIcon('tree', 940, gy - 45, 56);
+      }
+    }
+    // (3) 宇宙（26〜41回目：星64個＋青い地球）＆ (4) 月（42回目：旗とうさぎ）
+    else {
+      const ug = ctx.createLinearGradient(0, 86, 0, LH);
+      ug.addColorStop(0, '#090d1f'); ug.addColorStop(1, '#1e295b');
+      ctx.fillStyle = ug; ctx.fillRect(108, 86, 1078, 700);
+
+      // 星64個が瞬く
+      spaceStars.forEach(s => {
+        const tw = 0.35 + 0.65 * (0.5 + 0.5 * Math.sin(time * s.w + s.p));
+        ctx.globalAlpha = tw; ctx.fillStyle = s.c;
+        ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, 6.29); ctx.fill();
+        if (s.sp) {
+          ctx.strokeStyle = s.c; ctx.lineWidth = 1.2; const l = s.r * 3;
+          ctx.beginPath(); ctx.moveTo(s.x - l, s.y); ctx.lineTo(s.x + l, s.y); ctx.moveTo(s.x, s.y - l); ctx.lineTo(s.x, s.y + l); ctx.stroke();
+        }
+      });
+      ctx.globalAlpha = 1;
+
+      meteors.forEach(m => {
+        if (m.on) {
+          ctx.strokeStyle = '#fef08a'; ctx.lineWidth = 3.5;
+          ctx.beginPath(); ctx.moveTo(m.x, m.y); ctx.lineTo(m.x + 45, m.y - 22); ctx.stroke();
+        }
+      });
+
+      // 丸い地球
+      const p = Math.max(0, Math.min(1, (camFold - 26) / 16));
+      const er = 360 - p * 180, ey = 880 + p * 40;
+      ctx.fillStyle = 'rgba(56,189,248,0.28)'; ctx.beginPath(); ctx.arc(CX, ey, er + 28, 0, 6.29); ctx.fill();
+      ctx.fillStyle = '#2563eb'; ctx.beginPath(); ctx.arc(CX, ey, er, 0, 6.29); ctx.fill();
+      ctx.fillStyle = '#22c55e'; ctx.beginPath(); ctx.ellipse(CX - 70 + Math.sin(time * 0.2) * 30, ey - er * 0.55, er * 0.28, er * 0.14, 0.2, 0, 6.29); ctx.fill();
+
+      // 月（36回目から上に見え、42回目で塔の真上に降りてきて旗が立つ）
+      if (camFold >= 35 || stg === 3) {
+        const mp = stg === 3 ? 1 : Math.max(0, (camFold - 35) / 7);
+        const mr = 30 + mp * 88, my = stg === 3 ? 185 : 120 + mp * 30;
+        ctx.fillStyle = 'rgba(253,224,71,0.3)'; ctx.beginPath(); ctx.arc(CX, my, mr + 30, 0, 6.29); ctx.fill();
+        ctx.fillStyle = '#fde047'; ctx.beginPath(); ctx.arc(CX, my, mr, 0, 6.29); ctx.fill();
+        ctx.fillStyle = '#f59e0b'; ctx.beginPath(); ctx.arc(CX - mr * 0.3, my - mr * 0.1, mr * 0.16, 0, 6.29); ctx.arc(CX + mr * 0.32, my + mr * 0.2, mr * 0.13, 0, 6.29); ctx.fill();
+
+        if (stg === 3) {
+          ctx.save(); ctx.translate(CX + 8, my + mr * 0.45); ctx.scale(flagPop, flagPop);
+          ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 5; ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(0, -82); ctx.stroke();
+          const wv = Math.sin(time * 6) * 5;
+          ctx.fillStyle = '#ef4444'; ctx.beginPath(); ctx.moveTo(2, -80); ctx.lineTo(58, -72 + wv); ctx.lineTo(58, -42 + wv); ctx.lineTo(2, -48); ctx.fill();
+          ctx.fillStyle = '#fde047'; ctx.beginPath(); ctx.arc(28, -58 + wv * 0.5, 7, 0, 6.29); ctx.fill();
+          ctx.restore();
+          // 跳ねる白うさぎ
+          const hop = Math.abs(Math.sin(time * 4.5)) * 18;
+          ctx.fillStyle = '#ffffff';
+          ctx.beginPath(); ctx.ellipse(CX - 58, my + 24 - hop, 4.5, 13, -0.1, 0, 6.29); ctx.ellipse(CX - 47, my + 24 - hop, 4.5, 13, 0.1, 0, 6.29); ctx.fill();
+          ctx.beginPath(); ctx.arc(CX - 52, my + 44 - hop, 13, 0, 6.29); ctx.fill();
+        }
+      }
+    }
+
+    // --- 追い越し場面：折るたびに物（雲・飛行機・衛星など）の横を塔が通り過ぎる ---
+    PASS_OBJECTS.forEach(po => {
+      const diff = camFold - po.fold;
+      if (Math.abs(diff) < 2.3) {
+        const py = topY + 35 + diff * 165;
+        const px = CX + po.side * (po.big ? 215 : 255) + Math.sin(time * 2 + po.fold) * 12;
+        if (py > 100 && py < 775) {
+          ctx.save();
+          if (po.big) {
+            ctx.fillStyle = 'rgba(255,255,255,0.28)';
+            ctx.beginPath(); ctx.arc(px, py, 44, 0, 6.29); ctx.fill();
+          }
+          drawIcon(po.id, px, py, po.big ? 36 : 27);
+          ctx.restore();
+        }
+      }
+    });
+  }
+
+  // --- 中央一続きの「紙の塔」＋「折れ曲がる大きな紙」描画 ---
+  function drawCentralTowerAndPaper(time) {
+    const anc = getPaperAnchors();
+    const topY = anc.topY;
+    const stg = getStage(foldCount);
+    const deskY = stg === 0 ? Math.min(785, 502 + camFold * 25) : 795;
+    const towerH = Math.max(6, deskY - topY);
+    const towerW = 148;
+
+    const ambient = foldCount === 0 ? 0 : Math.sin(time * 2) * (0.25 + Math.abs(tiltAngle) * 0.07);
+    const deg = state === 'toppling' ? toppleAngle : (foldCount === 0 ? 0 : tiltAngle + ambient + swayAngle);
+
+    ctx.save();
+    ctx.translate(CX, deskY);
+    ctx.rotate((deg * Math.PI) / 180);
+
+    // 1. 紙のすぐ下から伸びる紙の塔
+    const tg = ctx.createLinearGradient(-towerW * 0.5, 0, towerW * 0.5, 0);
+    tg.addColorStop(0, '#e2e8f0'); tg.addColorStop(0.25, '#ffffff'); tg.addColorStop(0.8, '#f8fafc'); tg.addColorStop(1, '#cbd5e1');
+    ctx.fillStyle = tg;
+    roundRect(-towerW * 0.5, -towerH, towerW, towerH, 6);
+    ctx.fill();
+    ctx.strokeStyle = '#94a3b8'; ctx.lineWidth = 2; ctx.stroke();
+
+    // 「ドン！」と倍に伸びた上半分ブロックのハイライト演出
+    if (surgeAnim > 0.02 && towerH > 16) {
+      ctx.fillStyle = `rgba(254, 240, 138, ${surgeAnim * 0.65})`;
+      roundRect(-towerW * 0.5, -towerH, towerW, towerH * 0.5, 6);
+      ctx.fill();
+      ctx.strokeStyle = `rgba(245, 158, 11, ${surgeAnim * 0.9})`;
+      ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.moveTo(-towerW * 0.5, -towerH * 0.5); ctx.lineTo(towerW * 0.5, -towerH * 0.5); ctx.stroke();
+    }
+
+    // 回数に応じた折り目の線と左右の折り返しヒダ
+    if (foldCount >= 1 && towerH >= 10) {
+      const lines = foldCount <= 5 ? Math.min(Math.pow(2, foldCount) - 1, Math.floor(towerH / 3)) : Math.min(16 + foldCount * 2, Math.floor(towerH / 4));
+      for (let i = 1; i <= lines; i++) {
+        const cy = -(towerH * i) / (lines + 1);
+        ctx.strokeStyle = i % 4 === 0 ? 'rgba(71,85,105,0.65)' : 'rgba(148,163,184,0.45)';
+        ctx.lineWidth = i % 4 === 0 ? 1.8 : 1;
+        ctx.beginPath(); ctx.moveTo(-towerW * 0.48, cy); ctx.lineTo(towerW * 0.48, cy); ctx.stroke();
+      }
+    }
+
+    // 2. 塔の真上に直結した大きな操作用の紙（ドラッグで近づくと丸く折れ曲がる途中経過を表示）
+    if (state !== 'moon_clear') {
+      ctx.translate(0, -towerH);
+      const pw = PAPER.w, ph = PAPER.h;
+      const pTop = -ph + 14, pBot = 14;
+      const relDotX = dotX - CX, relDotY = dotY - topY;
+      const lift = Math.max(0, (anc.startY - dotY) / (anc.startY - anc.ringY));
+      const prog = Math.min(1.12, lift);
+      const skew = relDotX * 0.22;
+
+      // 折り目ラインが下端から中央へ移動していく
+      const creaseY = pBot - (ph * 0.48) * Math.min(1, prog);
+      const cLeftY = Math.max(pTop + 25, Math.min(pBot, creaseY + skew * 0.4));
+      const cRightY = Math.max(pTop + 25, Math.min(pBot, creaseY - skew * 0.4));
+
+      // 紙の下敷き影
+      ctx.fillStyle = 'rgba(15,23,42,0.16)';
+      roundRect(-pw * 0.5 + 4, pTop + 8, pw, cLeftY - pTop + 4, 12);
+      ctx.fill();
+
+      // 紙の上半分（固定面）
+      ctx.fillStyle = '#ffffff'; ctx.strokeStyle = '#94a3b8'; ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(-pw * 0.5, pTop);
+      ctx.lineTo(pw * 0.5, pTop);
+      ctx.lineTo(pw * 0.5, cRightY);
+      ctx.lineTo(-pw * 0.5, cLeftY);
+      ctx.closePath();
+      ctx.fill(); ctx.stroke();
+
+      // 半分の折り目ガイド点線
+      ctx.save(); ctx.setLineDash([8, 8]); ctx.strokeStyle = '#cbd5e1'; ctx.lineWidth = 2.5;
+      ctx.beginPath(); ctx.moveTo(-pw * 0.46, pTop + ph * 0.5); ctx.lineTo(pw * 0.46, pTop + ph * 0.5); ctx.stroke();
+      ctx.restore();
+
+      // 大きな緑の輪（ターゲット）
+      const ringLocalY = anc.ringY - topY;
+      const dist = Math.hypot(dotX - anc.ringX, dotY - anc.ringY);
+      const inHit = dragging && dist <= PAPER.hitR;
+      const inPerf = dragging && dist <= PAPER.perfectR;
+      ctx.save();
+      ctx.translate(0, ringLocalY);
+      const rs = inPerf ? 1.14 : inHit ? 1.07 : 1 + Math.sin(time * 3) * 0.03;
+      ctx.scale(rs, rs);
+      ctx.fillStyle = inPerf ? 'rgba(250,204,21,0.28)' : 'rgba(34,197,94,0.16)';
+      ctx.beginPath(); ctx.arc(0, 0, PAPER.ringR, 0, 6.29); ctx.fill();
+      ctx.strokeStyle = inPerf ? '#eab308' : '#16a34a'; ctx.lineWidth = 8;
+      ctx.beginPath(); ctx.arc(0, 0, PAPER.ringR, 0, 6.29); ctx.stroke();
+      ctx.strokeStyle = inPerf ? '#eab308' : 'rgba(22,163,74,0.6)'; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.arc(0, 0, PAPER.perfectR, 0, 6.29); ctx.stroke();
+      ctx.fillStyle = inPerf ? '#eab308' : '#16a34a'; ctx.beginPath(); ctx.arc(0, 0, 6, 0, 6.29); ctx.fill();
+      ctx.restore();
+
+      // ドラッグで近づくにつれて紙が丸く折れ曲がる途中経過（曲面ベジェ＆陰影フラップ）
+      if (prog > 0.03) {
+        const bulge = Math.sin(Math.min(1, prog) * Math.PI) * 26;
+        const tipLX = relDotX - pw * 0.48, tipRX = relDotX + pw * 0.48;
+        const tipY = relDotY - 16;
+
+        // 上面へ落ちる折れ曲がり影
+        ctx.fillStyle = `rgba(15,23,42,${0.08 + prog * 0.12})`;
+        ctx.beginPath();
+        ctx.moveTo(-pw * 0.5, cLeftY); ctx.lineTo(pw * 0.5, cRightY);
+        ctx.lineTo(tipRX, Math.min(cRightY, tipY + 18)); ctx.lineTo(tipLX, Math.min(cLeftY, tipY + 18));
+        ctx.closePath(); ctx.fill();
+
+        // 曲面で折れ曲がる紙の裏面
+        const fg = ctx.createLinearGradient(0, cLeftY + bulge * 0.4, 0, tipY);
+        fg.addColorStop(0, '#cbd5e1'); fg.addColorStop(0.35, '#f1f5f9'); fg.addColorStop(1, '#ffffff');
+        ctx.fillStyle = fg; ctx.strokeStyle = '#64748b'; ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.moveTo(-pw * 0.5, cLeftY);
+        ctx.quadraticCurveTo(0, (cLeftY + cRightY) * 0.5 + bulge * 0.55, pw * 0.5, cRightY);
+        ctx.quadraticCurveTo(pw * 0.5 + bulge, (cRightY + tipY) * 0.5, tipRX, tipY);
+        ctx.lineTo(tipLX, tipY);
+        ctx.quadraticCurveTo(-pw * 0.5 - bulge, (cLeftY + tipY) * 0.5, -pw * 0.5, cLeftY);
+        ctx.closePath();
+        ctx.fill(); ctx.stroke();
+      }
+
+      // 大きな黒い点（後半の重さプルプル表現つき）
+      const shake = dragging && foldCount >= 18 ? Math.sin(time * 36) * Math.min(3, (foldCount - 16) * 0.12) : 0;
+      const dp = dragging ? 1.12 : 1 + Math.sin(time * 4) * 0.06;
+      ctx.save();
+      ctx.translate(relDotX + shake, relDotY);
+      ctx.scale(dp, dp);
+      ctx.fillStyle = 'rgba(0,0,0,0.24)'; ctx.beginPath(); ctx.arc(0, 5, PAPER.dotR, 0, 6.29); ctx.fill();
+      ctx.fillStyle = '#111827'; ctx.beginPath(); ctx.arc(0, 0, PAPER.dotR, 0, 6.29); ctx.fill();
+      ctx.fillStyle = 'rgba(255,255,255,0.38)'; ctx.beginPath(); ctx.arc(-9, -9, 8, 0, 6.29); ctx.fill();
+      ctx.restore();
+
+      // 初回・放置時の白いおててガイド
+      if (!dragging && state === 'playing' && (foldCount === 0 || idleTime > 5)) {
+        const cyc = (time * 0.7) % 1, e = Math.min(1, cyc / 0.75);
+        const gy = (anc.startY - topY) + (ringLocalY - (anc.startY - topY)) * (e * e * (3 - 2 * e));
+        ctx.save(); ctx.globalAlpha = 0.85 * (cyc > 0.8 ? (1 - cyc) * 5 : 1);
+        ctx.translate(28, gy + 16); ctx.rotate(-0.3);
+        ctx.fillStyle = '#ffffff'; ctx.strokeStyle = '#334155'; ctx.lineWidth = 3;
+        roundRect(-8, -24, 16, 26, 8); ctx.fill(); ctx.stroke();
+        ctx.beginPath(); ctx.arc(3, 4, 16, 0, 6.29); ctx.fill(); ctx.stroke();
+        ctx.restore();
+      }
+    }
+    ctx.restore();
+
+    // 傾きメーター（右横に分かりやすく表示）
+    if (foldCount > 0 && state !== 'moon_clear') {
+      const absT = Math.abs(tiltAngle), warn = absT >= 7;
+      const sc = 1 + (gaugeShow > 0 ? Math.min(0.28, gaugeShow * 0.2) : 0);
+      ctx.save(); ctx.translate(CX + 235, topY - 85); ctx.scale(sc, sc);
+      ctx.fillStyle = 'rgba(255,252,240,0.92)'; roundRect(-58, -54, 116, 86, 18); ctx.fill();
+      ctx.strokeStyle = warn ? '#ef4444' : '#cbd5e1'; ctx.lineWidth = 3; ctx.stroke();
+      ctx.lineWidth = 7; ctx.lineCap = 'round';
+      ctx.strokeStyle = '#fca5a5'; ctx.beginPath(); ctx.arc(0, 4, 38, Math.PI * 1.06, Math.PI * 1.94); ctx.stroke();
+      ctx.strokeStyle = '#4ade80'; ctx.beginPath(); ctx.arc(0, 4, 38, Math.PI * 1.33, Math.PI * 1.67); ctx.stroke();
+      ctx.save(); ctx.translate(0, 4); ctx.rotate(((Math.max(-12, Math.min(12, deg)) / 10) * 68 * Math.PI) / 180);
+      ctx.strokeStyle = warn ? '#dc2626' : '#f59e0b'; ctx.lineWidth = 4.5;
+      ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(0, -32); ctx.stroke();
+      ctx.restore();
+      ctx.fillStyle = warn ? '#dc2626' : '#1e293b'; ctx.font = 'bold 15px sans-serif'; ctx.textAlign = 'center';
+      ctx.fillText(`${absT.toFixed(1)}° / 10°`, 0, 24);
+      ctx.restore();
+    }
+  }
+
+  // --- 明るい色の記録帯（左：42個の明るい印、上：光る追い越しアイコン10種＋月、厚さ×2大表示） ---
+  function drawBrightUI(time) {
+    // (a) 左端：42個の折った回数の印（明るいクリーム背景＋キャンディカラーの印）
+    ctx.save();
+    ctx.fillStyle = 'rgba(255, 252, 240, 0.92)';
+    roundRect(14, 14, 84, 772, 22); ctx.fill();
+    ctx.strokeStyle = '#fde68a'; ctx.lineWidth = 3; ctx.stroke();
+
+    ctx.save(); ctx.translate(56, 48); ctx.scale(1 + dotPop * 0.28, 1 + dotPop * 0.28);
+    ctx.fillStyle = '#ea580c'; ctx.font = 'bold 30px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(`${foldCount}`, 0, 0);
+    ctx.restore();
+    ctx.fillStyle = '#64748b'; ctx.font = 'bold 14px sans-serif'; ctx.textAlign = 'center'; ctx.fillText('/ 42', 56, 76);
+
+    for (let i = 0; i < 42; i++) {
+      const idx = i + 1, col = i % 3, row = Math.floor(i / 3);
+      const dx = 33 + col * 23, dy = 752 - row * 48, on = idx <= foldCount;
+      if (on) {
+        const c = idx === 42 ? '#eab308' : idx >= 26 ? '#ec4899' : idx >= 11 ? '#0ea5e9' : '#f97316';
+        ctx.fillStyle = 'rgba(250,204,21,0.4)'; ctx.beginPath(); ctx.arc(dx, dy, 11, 0, 6.29); ctx.fill();
+        ctx.fillStyle = c; ctx.beginPath(); ctx.arc(dx, dy, idx === foldCount ? 8.5 + dotPop * 3 : 8, 0, 6.29); ctx.fill();
+        ctx.fillStyle = '#ffffff'; ctx.beginPath(); ctx.arc(dx - 2.5, dy - 2.5, 2.3, 0, 6.29); ctx.fill();
+      } else {
+        ctx.fillStyle = '#fef3c7'; ctx.strokeStyle = '#fcd34d'; ctx.lineWidth = 1.8;
+        ctx.beginPath(); ctx.arc(dx, dy, 7.2, 0, 6.29); ctx.fill(); ctx.stroke();
+      }
+    }
+    ctx.restore();
+
+    // (b) 上部：追い越した物の記録帯（未達成は明るい絵を薄く、達成後は金色の光輪ではっきり光る！）
+    ctx.save();
+    ctx.fillStyle = 'rgba(255, 252, 240, 0.92)';
+    roundRect(108, 14, 1004, 74, 22); ctx.fill();
+    ctx.strokeStyle = '#fde68a'; ctx.lineWidth = 3; ctx.stroke();
+
+    MILESTONES.forEach((m, idx) => {
+      const p = slotPos(idx), ok = unlocked.has(m.id), pop = slotPop[m.id] || 0;
+      ctx.save(); ctx.translate(p.x, p.y); ctx.scale(1 + pop * 0.35, 1 + pop * 0.35);
+      if (ok) {
+        const glow = 33 + Math.sin(time * 4 + idx) * 3;
+        const rg = ctx.createRadialGradient(0, 0, 12, 0, 0, glow);
+        rg.addColorStop(0, 'rgba(250,204,21,0.85)'); rg.addColorStop(1, 'rgba(250,204,21,0)');
+        ctx.fillStyle = rg; ctx.beginPath(); ctx.arc(0, 0, glow, 0, 6.29); ctx.fill();
+        ctx.fillStyle = '#ffffff'; ctx.beginPath(); ctx.arc(0, 0, 26, 0, 6.29); ctx.fill();
+        ctx.strokeStyle = '#f59e0b'; ctx.lineWidth = 3.5; ctx.stroke();
+        drawIcon(m.id, 0, 0, 22);
+      } else {
+        ctx.fillStyle = 'rgba(255,255,255,0.7)'; ctx.beginPath(); ctx.arc(0, 0, 25, 0, 6.29); ctx.fill();
+        ctx.strokeStyle = '#e2e8f0'; ctx.lineWidth = 2; ctx.stroke();
+        ctx.globalAlpha = 0.36;
+        drawIcon(m.id, 0, 0, 21);
+      }
+      ctx.restore();
+    });
+
+    // 右端ゴール：月アイコン
+    const mx = 1054, my = 51, mOk = foldCount >= 42;
+    ctx.save(); ctx.translate(mx, my);
+    if (mOk) {
+      ctx.fillStyle = 'rgba(250,204,21,0.6)'; ctx.beginPath(); ctx.arc(0, 0, 36, 0, 6.29); ctx.fill();
+    }
+    ctx.fillStyle = '#ffffff'; ctx.beginPath(); ctx.arc(0, 0, 27, 0, 6.29); ctx.fill();
+    ctx.strokeStyle = mOk ? '#eab308' : '#cbd5e1'; ctx.lineWidth = 3; ctx.stroke();
+    ctx.globalAlpha = mOk ? 1 : 0.4;
+    drawIcon('moon', 0, 0, 22);
+    ctx.restore();
+    ctx.restore();
+
+    // 厚さの大きな切り替わりバッジ＋「×2」ポップ演出
+    ctx.save();
+    const bs = 1 + badgePop * 0.38;
+    ctx.translate(252, 146); ctx.scale(bs, bs);
+    ctx.fillStyle = badgePop > 0.1 ? '#fef08a' : 'rgba(255,252,240,0.94)';
+    roundRect(-126, -36, 252, 72, 22); ctx.fill();
+    ctx.strokeStyle = '#f59e0b'; ctx.lineWidth = 4; ctx.stroke();
+    ctx.fillStyle = '#0f172a'; ctx.font = 'bold 34px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(formatThick(foldCount), 0, 2);
+    if (badgePop > 0.02) {
+      ctx.save(); ctx.translate(116, -28);
+      ctx.fillStyle = '#ef4444'; roundRect(-34, -20, 68, 40, 16); ctx.fill();
+      ctx.fillStyle = '#ffffff'; ctx.font = 'bold 24px sans-serif'; ctx.fillText('×2!', 0, 2);
+      ctx.restore();
+    }
+    ctx.restore();
+
+    // 音量ボタン
+    ctx.save(); ctx.translate(MUTE_BTN.x, MUTE_BTN.y);
+    ctx.fillStyle = 'rgba(255,252,240,0.92)'; ctx.beginPath(); ctx.arc(0, 0, MUTE_BTN.r, 0, 6.29); ctx.fill();
+    ctx.strokeStyle = '#fde68a'; ctx.lineWidth = 3; ctx.stroke();
+    ctx.fillStyle = sound.muted ? '#94a3b8' : '#0f172a';
+    ctx.beginPath(); ctx.moveTo(-11, -5); ctx.lineTo(-4, -5); ctx.lineTo(3, -11); ctx.lineTo(3, 11); ctx.lineTo(-4, 5); ctx.lineTo(-11, 5); ctx.closePath(); ctx.fill();
+    ctx.strokeStyle = sound.muted ? '#ef4444' : '#16a34a'; ctx.lineWidth = 3;
+    ctx.beginPath();
+    if (sound.muted) { ctx.moveTo(7, -6); ctx.lineTo(15, 6); ctx.moveTo(15, -6); ctx.lineTo(7, 6); }
+    else { ctx.arc(4, 0, 8, -0.7, 0.7); }
+    ctx.stroke();
+    ctx.restore();
+
+    // 42回目クリア時のリプレイ丸ボタン
+    if (state === 'moon_clear') {
+      const ps = 1 + Math.sin(time * 4) * 0.06;
+      ctx.save(); ctx.translate(REPLAY_BTN.x, REPLAY_BTN.y); ctx.scale(ps, ps);
+      ctx.fillStyle = '#22c55e'; ctx.beginPath(); ctx.arc(0, 0, REPLAY_BTN.r, 0, 6.29); ctx.fill();
+      ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 6; ctx.stroke();
+      ctx.lineWidth = 8; ctx.lineCap = 'round';
+      ctx.beginPath(); ctx.arc(0, 0, 26, 0.4, Math.PI * 1.8); ctx.stroke();
+      ctx.fillStyle = '#ffffff'; ctx.beginPath(); ctx.moveTo(14, -30); ctx.lineTo(32, -16); ctx.lineTo(10, -11); ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  // --- タッチ／ドラッグ入力 ---
+  function toLogical(cx, cy) { return { x: (cx - offX) / scale, y: (cy - offY) / scale }; }
+
+  canvas.addEventListener('pointerdown', e => {
+    e.preventDefault(); sound.init(); idleTime = 0;
+    const p = toLogical(e.clientX, e.clientY);
+    if (Math.hypot(p.x - MUTE_BTN.x, p.y - MUTE_BTN.y) <= MUTE_BTN.r + 10) {
+      sound.muted = !sound.muted; if (!sound.muted) sound.grab(); return;
+    }
+    if (state === 'moon_clear') {
+      if (Math.hypot(p.x - REPLAY_BTN.x, p.y - REPLAY_BTN.y) <= REPLAY_BTN.r + 14) {
+        foldCount = 0; camFold = 0; tiltAngle = 0; swayAngle = 0; swayVel = 0;
+        unlocked.clear(); flyers.length = 0; confetti.length = 0; state = 'playing';
+        const anc = getPaperAnchors(); dotX = anc.startX; dotY = anc.startY; sound.grab();
+      }
+      return;
+    }
+    if (state !== 'playing') return;
+
+    // 大きな黒い点のドラッグ開始
+    if (!dragging && Math.hypot(p.x - dotX, p.y - dotY) <= 72) {
+      dragging = true; ptrId = e.pointerId; ptrX = p.x; ptrY = p.y; holdTime = 0;
+      sound.grab();
+      if (canvas.setPointerCapture) { try { canvas.setPointerCapture(e.pointerId); } catch (_) {} }
+      return;
+    }
+    // 塔をタップすると揺れて傾きメーターが強調表示される
+    const anc = getPaperAnchors();
+    if (Math.abs(p.x - CX) < 130 && p.y > anc.topY && p.y < 785) {
+      const dir = tiltAngle !== 0 ? Math.sign(tiltAngle) : (Math.random() < 0.5 ? 1 : -1);
+      swayVel += dir * 25; gaugeShow = 2.2; sound.tap(Math.abs(tiltAngle));
+      addSparks(CX, anc.topY + 60, '#ffffff', 6);
+    }
+  }, { passive: false });
+
+  canvas.addEventListener('pointermove', e => {
+    if (!dragging || e.pointerId !== ptrId) return;
+    e.preventDefault(); idleTime = 0;
+    const p = toLogical(e.clientX, e.clientY), anc = getPaperAnchors();
+    ptrX = Math.max(CX - 175, Math.min(CX + 175, p.x));
+    ptrY = Math.max(anc.ringY - 45, Math.min(anc.startY + 40, p.y));
+  }, { passive: false });
+
+  function endDrag(e) {
+    if (!dragging || e.pointerId !== ptrId) return;
+    e.preventDefault(); idleTime = 0;
+    const anc = getPaperAnchors();
+    if (Math.hypot(dotX - anc.ringX, dotY - anc.ringY) <= PAPER.hitR && state === 'playing') completeFold();
+    else { dragging = false; ptrId = null; holdTime = 0; }
+  }
+  canvas.addEventListener('pointerup', endDrag, { passive: false });
+  canvas.addEventListener('pointercancel', endDrag, { passive: false });
+
+  // --- メインループ（放置でも雲・鳥・星・湯気・時計・揺れが動き続ける） ---
+  let last = performance.now();
+  function loop(now) {
+    const dt = Math.min(0.05, Math.max(0.001, (now - last) * 0.001));
+    last = now;
+    const time = now * 0.001;
+    idleTime += dt;
+
+    // ドンと伸びた後、カメラが滑らかに引いて場面が進む
+    if (surgeAnim > 0) surgeAnim = Math.max(0, surgeAnim - dt * 2.1);
+    camFold += (foldCount - camFold) * (1 - Math.pow(0.035, dt));
+    if (badgePop > 0) badgePop = Math.max(0, badgePop - dt * 2.2);
+    if (dotPop > 0) dotPop = Math.max(0, dotPop - dt * 2.6);
+    if (gaugeShow > 0) gaugeShow = Math.max(0, gaugeShow - dt);
+
+    swayVel += (-50 * swayAngle - 4.2 * swayVel) * dt;
+    swayAngle += swayVel * dt;
+
+    const anc = getPaperAnchors();
+    if (dragging) {
+      // 後半は紙が重くなってドラッグ追従がゆっくりになる
+      const spd = foldCount <= 12 ? 17 - foldCount * 0.4 : Math.max(2.2, 12 - (foldCount - 12) * 0.34);
+      const lp = 1 - Math.exp(-spd * dt);
+      dotX += (ptrX - dotX) * lp; dotY += (ptrY - dotY) * lp;
+      if (Math.hypot(dotX - anc.ringX, dotY - anc.ringY) <= PAPER.perfectR * 0.85) {
+        holdTime += dt;
+        if (holdTime >= 0.7) completeFold();
+      } else holdTime = Math.max(0, holdTime - dt * 2);
+    } else {
+      const lp = 1 - Math.exp(-14 * dt);
+      dotX += (anc.startX - dotX) * lp; dotY += (anc.startY - dotY) * lp;
+    }
+
+    // 10度超え倒壊 → 折った回数の半分を残して再開
+    if (state === 'toppling') {
+      toppleTimer += dt;
+      const d = toppleAngle >= 0 ? 1 : -1;
+      toppleAngle = d * Math.min(92, Math.abs(toppleAngle) + (35 + toppleTimer * 150) * dt);
+      if (toppleTimer >= 1.7) {
+        foldCount = Math.floor(foldCount / 2); camFold = foldCount;
+        tiltAngle = 0; swayAngle = 0; swayVel = 0; dotPop = 1; state = 'playing';
+      }
+    }
+    if (state === 'moon_clear') {
+      flagPop = Math.min(1, flagPop + dt * 2.2);
+      confetti.forEach(c => { c.y += c.vy * dt; c.x += Math.sin(c.y * 0.04) * 35 * dt; if (c.y > 790) c.y = 90; });
+    }
+    meteors.forEach(m => {
+      if (!m.on) { m.t -= dt; if (m.t <= 0) { m.on = true; m.x = 350 + Math.random() * 700; m.y = 100 + Math.random() * 180; } }
+      else { m.x -= 220 * dt; m.y += 105 * dt; if (m.x < 120 || m.y > 760) { m.on = false; m.t = 3 + Math.random() * 4; } }
+    });
+    for (let i = flyers.length - 1; i >= 0; i--) {
+      flyers[i].t += dt * 1.5;
+      if (flyers[i].t >= 1) { slotPop[flyers[i].id] = 1; addSparks(flyers[i].tx, flyers[i].ty, '#facc15', 10); flyers.splice(i, 1); }
+    }
+    Object.keys(slotPop).forEach(k => { if (slotPop[k] > 0) slotPop[k] = Math.max(0, slotPop[k] - dt * 2.5); });
+    for (let i = sparks.length - 1; i >= 0; i--) {
+      const s = sparks[i]; s.x += s.vx * dt; s.y += s.vy * dt; s.vy += 190 * dt; s.life -= dt;
+      if (s.life <= 0) sparks.splice(i, 1);
+    }
+
+    // --- 描画 ---
+    const stg = getStage(foldCount);
+    ctx.fillStyle = stg >= 2 ? '#090d1f' : stg === 1 ? '#1e3a8a' : '#334155';
+    ctx.fillRect(0, 0, window.innerWidth, window.innerHeight);
+
+    ctx.save();
+    ctx.translate(offX, offY);
+    ctx.scale(scale, scale);
+
+    // 中央一続きのメイン画面クリップ
+    ctx.save();
+    roundRect(108, 96, 1078, 690, 24);
+    ctx.clip();
+    drawUnifiedWorld(time, anc.topY);
+    drawCentralTowerAndPaper(time);
+    if (state === 'moon_clear') {
+      confetti.forEach(c => { ctx.fillStyle = c.c; ctx.fillRect(c.x, c.y, 10, 6); });
+    }
+    ctx.restore();
+
+    ctx.strokeStyle = 'rgba(255,255,255,0.45)'; ctx.lineWidth = 3;
+    roundRect(108, 96, 1078, 690, 24); ctx.stroke();
+
+    drawBrightUI(time);
+
+    flyers.forEach(f => {
+      const e = 1 - Math.pow(1 - Math.min(1, f.t), 3);
+      const fx = f.sx + (f.tx - f.sx) * e, fy = f.sy + (f.ty - f.sy) * e - Math.sin(e * 3.14) * 110;
+      ctx.save(); ctx.translate(fx, fy);
+      ctx.fillStyle = '#ffffff'; ctx.beginPath(); ctx.arc(0, 0, 28, 0, 6.29); ctx.fill();
+      drawIcon(f.id, 0, 0, 22); ctx.restore();
+    });
+    sparks.forEach(s => {
+      ctx.globalAlpha = Math.max(0, s.life); ctx.fillStyle = s.col;
+      ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, 6.29); ctx.fill();
+    });
+    ctx.globalAlpha = 1;
+    ctx.restore();
+
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
