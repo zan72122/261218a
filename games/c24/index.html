@@ -1,0 +1,3509 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>&#x1F5FB;&#x1F4F8;</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #1d2330;
+    touch-action: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  #gameCanvas {
+    display: block;
+    touch-action: none;
+    box-shadow: 0 10px 36px rgba(0, 0, 0, 0.4);
+    border-radius: 8px;
+  }
+</style>
+</head>
+<body>
+<canvas id="gameCanvas"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  // =========================================================
+  // Virtual Resolution (iPad Landscape 1200 x 840)
+  // Slimmed bottom gallery strip (108px = ~12.8% height) with BIG single-row thumbnails!
+  // =========================================================
+  const VW = 1200;
+  const VH = 840;
+  const BAR_H = 108;
+  const WORLD_H = VH - BAR_H; // 732px spacious playfield!
+  const BAR_Y = WORLD_H;
+
+  const canvas = document.getElementById('gameCanvas');
+  const ctx = canvas.getContext('2d');
+
+  const worldCanvas = document.createElement('canvas');
+  worldCanvas.width = VW;
+  worldCanvas.height = WORLD_H;
+  const wctx = worldCanvas.getContext('2d');
+
+  let viewScale = 1;
+  let dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const ww = window.innerWidth;
+    const wh = window.innerHeight;
+    viewScale = Math.min(ww / VW, wh / VH);
+    canvas.style.width = Math.floor(VW * viewScale) + 'px';
+    canvas.style.height = Math.floor(VH * viewScale) + 'px';
+    canvas.width = Math.floor(VW * dpr);
+    canvas.height = Math.floor(VH * dpr);
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // =========================================================
+  // Procedural WebAudio Synthesizer (No external files, gentle tones)
+  // =========================================================
+  class SoundSystem {
+    constructor() {
+      this.ctx = null;
+      this.master = null;
+      this.muted = false;
+      this.unlocked = false;
+      this.stepToggle = false;
+    }
+
+    unlock() {
+      if (!this.ctx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return;
+        this.ctx = new AC();
+        this.master = this.ctx.createGain();
+        this.master.gain.value = 0.13;
+        this.master.connect(this.ctx.destination);
+      }
+      if (this.ctx.state === 'suspended') {
+        this.ctx.resume();
+      }
+      if (!this.unlocked && this.ctx) {
+        const buf = this.ctx.createBuffer(1, 1, 22050);
+        const src = this.ctx.createBufferSource();
+        src.buffer = buf;
+        src.connect(this.master);
+        src.start(0);
+        this.unlocked = true;
+      }
+    }
+
+    toggleMute() {
+      this.muted = !this.muted;
+      if (this.master && this.ctx) {
+        this.master.gain.setTargetAtTime(this.muted ? 0 : 0.13, this.ctx.currentTime, 0.03);
+      }
+      if (!this.muted) this.playPop(520);
+    }
+
+    tone(freq, dur, type = 'sine', vol = 0.35, delay = 0, slideTo = null) {
+      if (!this.ctx || this.muted) return;
+      const t0 = this.ctx.currentTime + delay;
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(freq, t0);
+      if (slideTo) {
+        osc.frequency.exponentialRampToValueAtTime(slideTo, t0 + dur);
+      }
+      g.gain.setValueAtTime(0.0001, t0);
+      g.gain.linearRampToValueAtTime(vol, t0 + 0.012);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+      osc.connect(g);
+      g.connect(this.master);
+      osc.start(t0);
+      osc.stop(t0 + dur + 0.02);
+    }
+
+    noiseClick(dur = 0.045, vol = 0.26) {
+      if (!this.ctx || this.muted) return;
+      const sr = this.ctx.sampleRate;
+      const len = Math.floor(sr * dur);
+      const buf = this.ctx.createBuffer(1, len, sr);
+      const data = buf.getChannelData(0);
+      for (let i = 0; i < len; i++) {
+        data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (len * 0.28));
+      }
+      const src = this.ctx.createBufferSource();
+      src.buffer = buf;
+      const filter = this.ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.value = 1800;
+      const g = this.ctx.createGain();
+      g.gain.value = vol;
+      src.connect(filter);
+      filter.connect(g);
+      g.connect(this.master);
+      src.start();
+    }
+
+    playStep() {
+      this.stepToggle = !this.stepToggle;
+      const f = this.stepToggle ? 300 : 365;
+      this.tone(f, 0.07, 'triangle', 0.24, 0, f * 0.84);
+    }
+
+    playSettle() {
+      this.tone(420, 0.09, 'sine', 0.22, 0, 290);
+    }
+
+    playCountdown(idx) {
+      const notes = [523.25, 659.25, 783.99];
+      const f = notes[idx % 3];
+      this.tone(f, 0.2, 'sine', 0.32);
+      this.tone(f * 2, 0.12, 'sine', 0.08);
+    }
+
+    playShutter(kind) {
+      this.noiseClick(0.05, 0.28);
+      if (kind === 'walking') {
+        this.tone(285, 0.14, 'triangle', 0.34, 0.02, 440);
+        this.tone(440, 0.18, 'triangle', 0.30, 0.14, 330);
+      } else if (kind === 'gold') {
+        const arp = [523.25, 659.25, 783.99, 987.77, 1046.5];
+        arp.forEach((n, i) => this.tone(n, 0.32, 'sine', 0.26, 0.03 + i * 0.055));
+      } else if (kind === 'good') {
+        this.tone(523.25, 0.24, 'sine', 0.26, 0.02);
+        this.tone(659.25, 0.26, 'sine', 0.26, 0.07);
+        this.tone(783.99, 0.32, 'sine', 0.26, 0.12);
+      } else {
+        this.tone(440, 0.2, 'sine', 0.2, 0.02);
+        this.tone(554.37, 0.22, 'sine', 0.18, 0.07);
+      }
+    }
+
+    playGrow() {
+      // Big triumphant growth fanfare!
+      const scale = [392.0, 523.25, 659.25, 783.99, 1046.5, 1318.5];
+      scale.forEach((n, i) => {
+        this.tone(n, 0.42, 'sine', 0.30, i * 0.075);
+        this.tone(n * 0.5, 0.36, 'triangle', 0.16, i * 0.075);
+      });
+    }
+
+    playSpecialWalking() {
+      const notes = [392, 523.25, 659.25, 587.33, 783.99, 1046.5];
+      notes.forEach((n, i) => this.tone(n, 0.28, 'triangle', 0.26, i * 0.075));
+    }
+
+    playFirework() {
+      this.tone(185, 0.14, 'sine', 0.07, 0, 95);
+      this.tone(1100 + Math.random() * 400, 0.18, 'sine', 0.05, 0.05);
+    }
+
+    playPop(f = 480) {
+      this.tone(f, 0.08, 'sine', 0.22, 0, f * 1.25);
+    }
+  }
+
+  const sound = new SoundSystem();
+
+  // =========================================================
+  // Fast Time-of-Day Cycle (13s per stage = reaches Night in ~39 seconds!)
+  // 0: Morning (朝: 桜・鳥居・気球・湖)
+  // 1: Noon    (昼: 茶畑・電車・鯉のぼり・白鳥ボート)
+  // 2: Evening (夕方: 五重塔・映り込み富士・紅葉・灯籠)
+  // 3: Night   (夜: 星・花火・ライトアップ五重塔/鳥居・銀河電車)
+  // =========================================================
+  const STAGE_DURATION = 13;
+  const TOTAL_CYCLE = STAGE_DURATION * 4; // 52s full day-night cycle
+
+  const SKY_PALETTES = [
+    // 0 Morning
+    {
+      top: [142, 196, 246],
+      mid: [248, 206, 222],
+      bot: [255, 236, 198],
+      hillFar: [162, 184, 218],
+      hillMid: [128, 186, 148],
+      groundTop: [154, 210, 134],
+      groundBot: [116, 178, 106],
+      lakeTop: [142, 202, 238],
+      lakeBot: [102, 166, 214],
+      cloud: [255, 248, 250],
+      fujiBody: [54, 114, 198],
+      fujiShade: [38, 86, 162],
+      snow: [255, 253, 253]
+    },
+    // 1 Noon
+    {
+      top: [66, 164, 244],
+      mid: [138, 212, 254],
+      bot: [216, 245, 255],
+      hillFar: [126, 176, 212],
+      hillMid: [96, 176, 120],
+      groundTop: [134, 206, 102],
+      groundBot: [92, 168, 82],
+      lakeTop: [92, 188, 240],
+      lakeBot: [58, 146, 214],
+      cloud: [255, 255, 255],
+      fujiBody: [48, 110, 198],
+      fujiShade: [34, 82, 158],
+      snow: [255, 255, 255]
+    },
+    // 2 Evening
+    {
+      top: [86, 68, 142],
+      mid: [228, 114, 96],
+      bot: [255, 196, 110],
+      hillFar: [124, 90, 132],
+      hillMid: [114, 102, 94],
+      groundTop: [148, 142, 88],
+      groundBot: [106, 112, 72],
+      lakeTop: [234, 142, 106],
+      lakeBot: [136, 90, 134],
+      cloud: [255, 208, 168],
+      fujiBody: [78, 92, 168],
+      fujiShade: [56, 64, 132],
+      snow: [255, 236, 218]
+    },
+    // 3 Night
+    {
+      top: [16, 22, 56],
+      mid: [32, 46, 98],
+      bot: [52, 72, 130],
+      hillFar: [32, 44, 84],
+      hillMid: [34, 58, 74],
+      groundTop: [46, 78, 80],
+      groundBot: [34, 58, 62],
+      lakeTop: [36, 56, 108],
+      lakeBot: [22, 36, 78],
+      cloud: [114, 132, 178],
+      fujiBody: [56, 92, 168],
+      fujiShade: [38, 66, 130],
+      snow: [232, 242, 255]
+    }
+  ];
+
+  function lerp(a, b, t) {
+    return a + (b - a) * t;
+  }
+
+  function lerpRGB(c1, c2, t) {
+    return `rgb(${Math.round(lerp(c1[0], c2[0], t))},${Math.round(lerp(c1[1], c2[1], t))},${Math.round(lerp(c1[2], c2[2], t))})`;
+  }
+
+  function smoothstep(t) {
+    return t * t * (3 - 2 * t);
+  }
+
+  function getPalette(wt) {
+    const pos = (wt % TOTAL_CYCLE) / STAGE_DURATION;
+    const idx = Math.floor(pos) % 4;
+    const next = (idx + 1) % 4;
+    const frac = pos - Math.floor(pos);
+    const blend = frac < 0.68 ? 0 : smoothstep((frac - 0.68) / 0.32);
+    const A = SKY_PALETTES[idx];
+    const B = SKY_PALETTES[next];
+    return {
+      stage: idx,
+      nextStage: next,
+      blend,
+      top: lerpRGB(A.top, B.top, blend),
+      mid: lerpRGB(A.mid, B.mid, blend),
+      bot: lerpRGB(A.bot, B.bot, blend),
+      hillFar: lerpRGB(A.hillFar, B.hillFar, blend),
+      hillMid: lerpRGB(A.hillMid, B.hillMid, blend),
+      groundTop: lerpRGB(A.groundTop, B.groundTop, blend),
+      groundBot: lerpRGB(A.groundBot, B.groundBot, blend),
+      lakeTop: lerpRGB(A.lakeTop, B.lakeTop, blend),
+      lakeBot: lerpRGB(A.lakeBot, B.lakeBot, blend),
+      cloud: lerpRGB(A.cloud, B.cloud, blend),
+      fujiBody: lerpRGB(A.fujiBody, B.fujiBody, blend),
+      fujiShade: lerpRGB(A.fujiShade, B.fujiShade, blend),
+      snow: lerpRGB(A.snow, B.snow, blend),
+      nightFactor: idx === 3 ? (1 - blend) : (next === 3 ? blend : 0),
+      eveningFactor: idx === 2 ? (1 - blend) : (next === 2 ? blend : 0),
+      noonFactor: idx === 1 ? (1 - blend) : (next === 1 ? blend : 0),
+      morningFactor: idx === 0 ? (1 - blend) : (next === 0 ? blend : 0)
+    };
+  }
+
+  // =========================================================
+  // Scenic World Entities (No rival background Fuji - Hero Legged Fuji IS the one & only Mt. Fuji!)
+  // Quantities:
+  // - 10 Clouds (>= 8)
+  // - 24 Trees + 34 Flowers = 58 Plants (>= 30)
+  // - 4 Simultaneous Tourist Groups chosen from 8 Distinct Group Archetypes (>= 6 types, >= 3 simultaneous)
+  // - 12 Photo Slots + 1 Master Slot = 13 Slots in slim bottom strip (>= 12)
+  // - 4+ Special Landmarks per Time Stage
+  // =========================================================
+  let worldTime = 0.5;
+  let lastStageIndex = 0;
+
+  // 10 Fluffy Clouds
+  const clouds = [];
+  for (let i = 0; i < 10; i++) {
+    clouds.push({
+      x: (i * 135) % 1320 - 60,
+      y: 34 + (i % 4) * 42 + Math.sin(i * 1.7) * 12,
+      scale: 0.68 + (i % 3) * 0.24,
+      speed: 12 + (i % 4) * 5.5
+    });
+  }
+
+  // 64 Twinkling Stars
+  const stars = [];
+  for (let i = 0; i < 64; i++) {
+    stars.push({
+      x: (i * 73 + 29) % VW,
+      y: 14 + ((i * 47) % 245),
+      r: 1.2 + (i % 3) * 0.8,
+      phase: i * 0.9
+    });
+  }
+
+  const shootingStars = [];
+  let nextShootingStar = 1.2;
+  const fireworks = [];
+  let nextFirework = 0.6;
+
+  // Morning Hot Air Balloons
+  const balloons = [
+    { x: 330, baseY: 138, color1: '#ff7675', color2: '#ffeaa7', phase: 0.4, speed: 11 },
+    { x: 880, baseY: 112, color1: '#74b9ff', color2: '#fd79a8', phase: 2.1, speed: -9 }
+  ];
+
+  // Noon Swan Boat & Evening Floating Lake Lanterns
+  const swanBoat = { x: 420, y: 505, dir: 1, speed: 24 };
+  const floatingLanterns = [
+    { x: 270, y: 496, phase: 0 },
+    { x: 510, y: 516, phase: 1.5 },
+    { x: 750, y: 500, phase: 3.1 },
+    { x: 950, y: 514, phase: 4.4 }
+  ];
+
+  // Passing Train on Scenic Viaduct
+  const train = {
+    active: false,
+    x: -280,
+    y: 404,
+    dir: 1,
+    speed: 185,
+    timer: 2.2,
+    style: 0
+  };
+
+  // 24 Trees
+  const trees = [
+    { x: 58,  y: 368, type: 'sakura', scale: 0.98, seed: 1.1 },
+    { x: 108, y: 398, type: 'sakura', scale: 1.14, seed: 2.3 },
+    { x: 148, y: 355, type: 'pine',   scale: 0.88, seed: 0.7 },
+    { x: 242, y: 392, type: 'sakura', scale: 1.08, seed: 3.4 },
+    { x: 288, y: 362, type: 'sakura', scale: 0.92, seed: 4.1 },
+    { x: 82,  y: 434, type: 'sakura', scale: 1.18, seed: 5.2 },
+    { x: 268, y: 432, type: 'maple',  scale: 1.02, seed: 2.8 },
+    { x: 334, y: 372, type: 'sakura', scale: 0.86, seed: 6.0 },
+    { x: 386, y: 348, type: 'pine',   scale: 0.82, seed: 1.9 },
+    { x: 458, y: 340, type: 'sakura', scale: 0.78, seed: 3.7 },
+    { x: 728, y: 344, type: 'sakura', scale: 0.82, seed: 4.8 },
+    { x: 784, y: 358, type: 'maple',  scale: 0.90, seed: 0.4 },
+    { x: 560, y: 440, type: 'sakura', scale: 0.94, seed: 2.1 },
+    { x: 672, y: 442, type: 'maple',  scale: 0.90, seed: 5.5 },
+    { x: 856, y: 364, type: 'maple',  scale: 0.96, seed: 1.5 },
+    { x: 904, y: 394, type: 'sakura', scale: 1.06, seed: 3.2 },
+    { x: 948, y: 356, type: 'pine',   scale: 0.94, seed: 4.6 },
+    { x: 974, y: 426, type: 'maple',  scale: 1.12, seed: 2.7 },
+    { x: 1068,y: 372, type: 'maple',  scale: 1.04, seed: 5.9 },
+    { x: 1108,y: 406, type: 'sakura', scale: 1.14, seed: 1.3 },
+    { x: 1148,y: 366, type: 'pine',   scale: 0.92, seed: 3.9 },
+    { x: 1084,y: 438, type: 'maple',  scale: 1.15, seed: 4.2 },
+    { x: 892, y: 438, type: 'sakura', scale: 1.05, seed: 0.8 },
+    { x: 1156,y: 434, type: 'sakura', scale: 1.08, seed: 2.5 }
+  ];
+
+  // 34 Swaying Flowers
+  const flowers = [];
+  const flowerColors = ['#ff7675', '#fd79a8', '#ffeaa7', '#fab1a0', '#ffffff', '#a29bfe'];
+  for (let i = 0; i < 34; i++) {
+    const onDeck = i >= 24;
+    flowers.push({
+      x: onDeck ? (55 + (i - 24) * 118 + (i % 2) * 18) : (45 + (i * 49) % 1120),
+      y: onDeck ? 566 : (432 + (i % 5) * 5.5 - (i % 3) * 10),
+      color: flowerColors[i % flowerColors.length],
+      phase: i * 0.85,
+      size: onDeck ? 7.0 : (5.0 + (i % 3) * 1.2),
+      onDeck
+    });
+  }
+
+  // Falling Petals / Autumn Leaves
+  const petals = [];
+  for (let i = 0; i < 28; i++) {
+    petals.push({
+      x: Math.random() * VW,
+      y: Math.random() * 540,
+      vx: -14 - Math.random() * 18,
+      vy: 16 + Math.random() * 18,
+      rot: Math.random() * Math.PI * 2,
+      vrot: (Math.random() - 0.5) * 3,
+      size: 3.5 + Math.random() * 3
+    });
+  }
+
+  // =========================================================
+  // HERO CHARACTER: Legged Mt. Fuji!
+  // Always large & unmistakable on the observation plaza / lakeshore (right next to tourists!),
+  // with clear big eyes & sturdy cute legs visible at rest, tucking into a sneaky majestic pose
+  // right when posing still inside a camera frame, and growing DRAMATICALLY in-scene every 3 good snaps!
+  // =========================================================
+  const SIZE_SCALES = [1.05, 1.40, 1.80, 2.26]; // Stage 0 is already larger than tourists; Stage 3 is huge!
+
+  const fuji = {
+    x: 600,
+    y: 595,             // Starts right on the foreground observation plaza alongside the tourists!
+    targetX: 600,
+    targetY: 595,
+    vx: 0,
+    vy: 0,
+    facingX: 0,
+    facingY: 1,
+    isWalking: false,
+    sneakPose: 0,       // 0 = standing proudly on visible legs & big eyes! 1 = sneaking into "mountain pose" inside active photo frame
+    walkCycle: 0,
+    stepSoundAcc: 0,
+    blinkTimer: 2.4,
+    isBlinking: false,
+    sizeStage: 0,       // 0..3 (4 dramatic growth stages!)
+    visualScale: SIZE_SCALES[0],
+    goodProgress: 0,    // 0..2 -> every 3 good photos triggers big in-scene growth!
+    halfSmileTimer: 0,  // Cheeky half-smile when snapped mid-stride!
+    growCelebrationTimer: 0, // Dramatic glowing ring + bounce in-scene when leveling up!
+    idleNudgePhase: 0,
+    hasBeenDragged: false,
+    dustPuffs: [],
+    growRings: []
+  };
+
+  const pointer = {
+    active: false,
+    id: null,
+    lastMoveTime: 0,
+    dragOffsetX: 0,
+    dragOffsetY: 0,
+    rippleAlpha: 0,
+    rippleX: 600,
+    rippleY: 595
+  };
+
+  // =========================================================
+  // Slim Bottom Photo Collection Strip (Single Row of Large Thumbnails!)
+  // - 8 Big Main Photo Cards + 4 Walking-Fuji Cards = 12 Slots + 1 Crowned Master Slot (13 total >= 12)
+  // - Height is only 108px (less than 13% of screen), thumbnails are 84px tall!
+  // =========================================================
+  const MAIN_SLOTS = 8;
+  const WALK_SLOTS = 5; // 5 walking photos trigger Special Walking-Fuji Master Photo! (4 latest displayed + 5th completes master)
+  const VISIBLE_WALK_SLOTS = 4; // 8 + 4 = 12 slots + 1 master slot = 13 slots in single large row!
+
+  const mainPhotos = new Array(MAIN_SLOTS).fill(null);
+  let mainWriteCursor = 0;
+
+  const walkPhotos = new Array(VISIBLE_WALK_SLOTS).fill(null);
+  let walkCount = 0;
+  let specialWalkMaster = null;
+
+  const flyingPhotos = [];
+  const flyingPips = [];
+  const sparkles = [];
+  let zoomPhoto = null;
+  let zoomTimer = 0;
+
+  // =========================================================
+  // 8 Distinct Tourist Group Archetypes (Varied Outfits, Group Sizes 1-4, & Poses!)
+  // =========================================================
+  const DECK_SLOTS = [180, 460, 740, 1020];
+  let lastPickedArchetype = -1;
+
+  const GROUP_ARCHETYPES = [
+    // 1. 3-Person Family (Parents + Kid in yellow cap, V-sign pose)
+    {
+      id: 'family3',
+      stages: [0, 1],
+      poseType: 'vsign',
+      members: [
+        { dx: -56, h: 76, body: '#4a69bd', hair: '#2d3436', hat: null, pose: 'wave' },
+        { dx:  56, h: 71, body: '#e55039', hair: '#4a3222', hat: 'ribbon', pose: 'vsign' },
+        { dx: -20, h: 50, body: '#f6b93b', hair: '#2d3436', hat: 'cap', pose: 'jump' }
+      ]
+    },
+    // 2. Young Couple in Coordinated Outfits (Heart-arm pose!)
+    {
+      id: 'couple2',
+      stages: [0, 2, 3],
+      poseType: 'heart',
+      members: [
+        { dx: -48, h: 72, body: '#fd79a8', hair: '#3d2b1f', hat: 'beret', pose: 'heartL' },
+        { dx:  48, h: 75, body: '#6c5ce7', hair: '#2d3436', hat: null, pose: 'heartR' }
+      ]
+    },
+    // 3. 4 Kindergarten Kids + Flag-holding Teacher on Field Trip (4 people, cheering pose!)
+    {
+      id: 'school4',
+      stages: [0, 1],
+      poseType: 'cheer',
+      members: [
+        { dx: -72, h: 74, body: '#00b894', hair: '#2d3436', hat: 'visor', pose: 'flag' },
+        { dx: -32, h: 48, body: '#55efc4', hair: '#2d3436', hat: 'yellowcap', pose: 'cheer' },
+        { dx:  32, h: 49, body: '#55efc4', hair: '#4a3222', hat: 'yellowcap', pose: 'jump' },
+        { dx:  70, h: 47, body: '#55efc4', hair: '#2d3436', hat: 'yellowcap', pose: 'cheer' }
+      ]
+    },
+    // 4. Solo Backpacker / Hiker (1 person with big rucksack & trekking pole!)
+    {
+      id: 'hiker1',
+      stages: [0, 1, 2],
+      poseType: 'hiker',
+      members: [
+        { dx: -52, h: 76, body: '#e17055', hair: '#2d3436', hat: 'safari', backpack: true, pose: 'pole' }
+      ]
+    },
+    // 5. Elderly Couple with Cute Shiba Inu Dog (Straw hats & walking cane)
+    {
+      id: 'seniors_dog',
+      stages: [1, 2],
+      poseType: 'calm',
+      members: [
+        { dx: -54, h: 66, body: '#74b9ff', hair: '#dfe6e9', hat: 'straw', pose: 'wave' },
+        { dx:  44, h: 64, body: '#fab1a0', hair: '#dfe6e9', hat: 'flower', pose: 'vsign' },
+        { dx:  80, h: 34, body: '#e17055', hair: '#ffeaa7', isDog: true }
+      ]
+    },
+    // 6. Trio of Friends in Traditional Kimono / Yukata with Paper Fans (3 people, elegant fan pose)
+    {
+      id: 'kimono3',
+      stages: [2, 3, 0],
+      poseType: 'kimono',
+      members: [
+        { dx: -62, h: 71, body: '#b71540', hair: '#1e272e', hat: 'kanzashi', kimono: true, pose: 'fan' },
+        { dx:  46, h: 73, body: '#3c6382', hair: '#1e272e', hat: null, kimono: true, pose: 'wave' },
+        { dx:  82, h: 70, body: '#8e44ad', hair: '#2c2c54', hat: 'kanzashi', kimono: true, pose: 'fan' }
+      ]
+    },
+    // 7. Two Sporty Cyclists in Helmets & Bright Jerseys (2 people, energetic double-arms up!)
+    {
+      id: 'cyclists2',
+      stages: [1, 2],
+      poseType: 'sport',
+      members: [
+        { dx: -52, h: 74, body: '#00cec9', hair: '#2d3436', hat: 'helmetR', pose: 'cheer' },
+        { dx:  52, h: 72, body: '#fdcb6e', hair: '#3d2b1f', hat: 'helmetB', pose: 'jump' }
+      ]
+    },
+    // 8. Night Festival / Stargazing Trio with Glowing Lanterns & Star Headbands (3 people)
+    {
+      id: 'festival3',
+      stages: [3, 2],
+      poseType: 'lantern',
+      members: [
+        { dx: -58, h: 73, body: '#341f97', hair: '#222f3e', hat: 'starband', kimono: true, pose: 'lantern' },
+        { dx:  54, h: 70, body: '#ff9f43', hair: '#3d2b1f', hat: 'foxmask', kimono: true, pose: 'vsign' },
+        { dx: -22, h: 49, body: '#48dbfb', hair: '#222f3e', hat: 'starband', pose: 'lantern' }
+      ]
+    }
+  ];
+
+  const touristGroups = [];
+  let activeShutterGroup = null;
+  let globalCameraCooldown = 1.3;
+
+  function pickDiverseArchetype(stage, excludeIds) {
+    const stagePool = GROUP_ARCHETYPES.filter(a => a.stages.includes(stage) && !excludeIds.has(a.id));
+    const fallbackPool = GROUP_ARCHETYPES.filter(a => !excludeIds.has(a.id));
+    const pool = stagePool.length > 0 ? stagePool : (fallbackPool.length > 0 ? fallbackPool : GROUP_ARCHETYPES);
+    const chosen = pool[Math.floor(Math.random() * pool.length)];
+    lastPickedArchetype = chosen.id;
+    return chosen;
+  }
+
+  function createTouristGroup(slotIdx, stage, instant = false) {
+    const activeIds = new Set(touristGroups.map(g => g && g.arch ? g.arch.id : ''));
+    if (lastPickedArchetype) activeIds.add(lastPickedArchetype);
+    const arch = pickDiverseArchetype(stage, activeIds);
+    const targetX = DECK_SLOTS[slotIdx] + (Math.random() * 20 - 10);
+    const fromLeft = slotIdx < 2;
+    return {
+      slotIdx,
+      x: instant ? targetX : (fromLeft ? -130 : VW + 130),
+      targetX,
+      y: 664,
+      arch,
+      state: instant ? 'IDLE' : 'ENTER',
+      timer: 0.9 + Math.random() * 2.0,
+      photosTaken: 0,
+      maxPhotos: 1 + (Math.random() < 0.65 ? 1 : 0), // Rotates briskly so kids see lots of new groups!
+      walkPhase: Math.random() * 6,
+      emote: null,
+      emoteTimer: 0,
+      reaction: 'normal',
+      reactionTimer: 0,
+      frame: null
+    };
+  }
+
+  for (let i = 0; i < 4; i++) {
+    touristGroups.push(createTouristGroup(i, 0, true));
+  }
+
+  // =========================================================
+  // Landmarks Detection (4 to 6 Specialties per Stage!)
+  // =========================================================
+  function getActiveLandmarks(pal) {
+    const list = [];
+    const st = pal.stage;
+
+    list.push({ id: 'torii', x: 132, y: 332, w: 108, h: 98 });
+
+    if (st === 0 || st === 1 || st === 3) {
+      list.push({ id: 'sakuraL', x: 48, y: 325, w: 260, h: 120 });
+      list.push({ id: 'sakuraR', x: 860, y: 340, w: 290, h: 110 });
+    }
+    if (st === 2) {
+      list.push({ id: 'momiji', x: 850, y: 330, w: 300, h: 125 });
+    }
+
+    if (st === 1 || st === 0) {
+      list.push({ id: 'tea', x: 395, y: 346, w: 320, h: 66 });
+    }
+
+    list.push({ id: 'pagoda', x: 968, y: 258, w: 96, h: 162 });
+
+    if (train.active) {
+      const tx = train.dir > 0 ? train.x - 220 : train.x;
+      list.push({ id: 'train', x: tx, y: train.y - 28, w: 220, h: 32 });
+    }
+
+    // Lake Reflection Fuji (湖の映り込み富士)
+    if (fuji.y < 575 && !fuji.isWalking) {
+      const rw = 130 * fuji.visualScale;
+      list.push({ id: 'reflection', x: fuji.x - rw * 0.5, y: 468, w: rw, h: 78 });
+    }
+
+    if (st === 0) {
+      balloons.forEach((b, idx) => {
+        const by = b.baseY + Math.sin(worldTime * 1.3 + b.phase) * 12;
+        list.push({ id: 'balloon' + idx, x: b.x - 28, y: by - 36, w: 56, h: 72 });
+      });
+    } else if (st === 1) {
+      list.push({ id: 'koinobori', x: 585, y: 308, w: 88, h: 90 });
+      list.push({ id: 'swan', x: swanBoat.x - 28, y: swanBoat.y - 22, w: 56, h: 36 });
+    } else if (st === 2) {
+      list.push({ id: 'lanterns', x: 260, y: 486, w: 700, h: 46 });
+    } else if (st === 3) {
+      fireworks.forEach((fw, idx) => {
+        if (fw.exploded) {
+          list.push({ id: 'firework' + idx, x: fw.x - 65, y: fw.y - 65, w: 130, h: 130 });
+        }
+      });
+      shootingStars.forEach((ss, idx) => {
+        list.push({ id: 'star' + idx, x: ss.x - 40, y: ss.y - 20, w: 80, h: 40 });
+      });
+    }
+
+    return list;
+  }
+
+  function rectsOverlap(ax, ay, aw, ah, bx, by, bw, bh) {
+    return ax < bx + bw && ax + aw > bx && ay < by + bh && ay + ah > by;
+  }
+
+  // =========================================================
+  // Camera Frame & Shameless Photobomb Evaluation!
+  // Frame covers BOTH the tourists on the observation deck AND the scenic backdrop,
+  // so Legged Fuji can walk right up between the tourists or behind them!
+  // =========================================================
+  function buildCameraFrame(group, pal) {
+    const w = 392;
+    const h = 342;
+    let cx = group.x;
+    if (group.slotIdx === 0) cx -= 18;
+    if (group.slotIdx === 3) cx += 18;
+    cx = Math.max(24 + w * 0.5, Math.min(VW - 24 - w * 0.5, cx));
+    const yTop = pal.stage === 3 ? 332 : 344; // Reaches down to y=686, framing tourists + lake + scenery!
+    const x = Math.round(cx - w * 0.5);
+    const y = yTop;
+
+    // Sweet spots: right between the tourists on the plaza, or rule-of-thirds intersections!
+    const spots = [
+      { x: group.x, y: y + h * 0.62, primary: true },
+      { x: x + w / 3, y: y + h * 0.42, primary: false },
+      { x: x + (w * 2) / 3, y: y + h * 0.42, primary: false }
+    ];
+
+    return {
+      x, y, w, h,
+      windup: 0.65,
+      dotsRemaining: 3,
+      dotTimer: 1.25,
+      flashAlpha: 0,
+      sweetGlow: 0,
+      spots
+    };
+  }
+
+  function getFujiRenderScale(yPos) {
+    // Smooth perspective scale from scenic shore (y=360) down to foreground tourist plaza (y=675)
+    const depth = 0.76 + ((yPos - 360) / 315) * 0.34;
+    return fuji.visualScale * depth;
+  }
+
+  function evaluateFujiInFrame(frame) {
+    const fScale = getFujiRenderScale(fuji.y);
+    const fw = 156 * fScale;
+    const fh = 108 * fScale;
+    const fx = fuji.x - fw * 0.5;
+    const fy = fuji.y - fh;
+    const fCenterX = fuji.x;
+    const fCenterY = fuji.y - fh * 0.48;
+
+    const inFrame = rectsOverlap(
+      fx + fw * 0.16, fy + fh * 0.10, fw * 0.68, fh * 0.85,
+      frame.x, frame.y, frame.w, frame.h
+    );
+
+    let minDist = 9999;
+    for (const sp of frame.spots) {
+      const d = Math.hypot(fCenterX - sp.x, fCenterY - sp.y);
+      if (d < minDist) minDist = d;
+    }
+    // Larger Fuji stage makes dominating the center of the photo even easier!
+    const goodRadius = 78 + fuji.sizeStage * 28;
+    const isGoodSpot = inFrame && minDist <= goodRadius;
+    const isWalking = fuji.isWalking;
+
+    return { inFrame, isGoodSpot, isWalking, minDist, goodRadius };
+  }
+
+  function captureSnapshot(group, pal) {
+    const frame = group.frame;
+    const evalRes = evaluateFujiInFrame(frame);
+
+    const caughtWalking = evalRes.inFrame && evalRes.isWalking;
+    if (caughtWalking) {
+      fuji.halfSmileTimer = 1.65;
+      group.reaction = 'halfsmile';
+      group.reactionTimer = 1.8;
+    } else {
+      group.reaction = 'happy';
+      group.reactionTimer = 1.8;
+    }
+
+    // Re-render pure world so snapshot captures exact pose / cheeky half-smile
+    renderWorld(wctx, pal);
+
+    const landmarks = getActiveLandmarks(pal);
+    const hitIds = new Set();
+    if (evalRes.inFrame) {
+      for (const lm of landmarks) {
+        if (rectsOverlap(frame.x, frame.y, frame.w, frame.h, lm.x, lm.y, lm.w, lm.h)) {
+          hitIds.add(lm.id.replace(/[0-9LR]+$/, ''));
+        }
+      }
+    }
+    const specialCount = hitIds.size;
+
+    // Crisp high-res thumbnail canvas (280 x 244)
+    const snapCanvas = document.createElement('canvas');
+    snapCanvas.width = 280;
+    snapCanvas.height = 244;
+    const sctx = snapCanvas.getContext('2d');
+    sctx.drawImage(worldCanvas, frame.x, frame.y, frame.w, frame.h, 0, 0, 280, 244);
+
+    let tier = 'normal';
+    if (caughtWalking) {
+      tier = 'walking';
+      sound.playShutter('walking');
+    } else if (evalRes.isGoodSpot) {
+      if (specialCount >= 3) tier = 'gold3';
+      else if (specialCount === 2) tier = 'gold2';
+      else if (specialCount === 1) tier = 'gold1';
+      else tier = 'good';
+      sound.playShutter(specialCount >= 1 ? 'gold' : 'good');
+    } else if (evalRes.inFrame && specialCount >= 1) {
+      tier = 'gold1';
+      sound.playShutter('gold');
+    } else {
+      tier = 'normal';
+      sound.playShutter('normal');
+    }
+
+    const photoObj = {
+      canvas: snapCanvas,
+      tier,
+      specialCount,
+      isWalking: caughtWalking,
+      isSpecialMaster: false,
+      popScale: 0.2
+    };
+
+    if (caughtWalking) {
+      const visIdx = walkCount % VISIBLE_WALK_SLOTS;
+      const dest = getWalkSlotRect(visIdx);
+      flyingPhotos.push({
+        photo: photoObj,
+        sx: frame.x + frame.w * 0.5,
+        sy: frame.y + frame.h * 0.5,
+        tx: dest.x + dest.w * 0.5,
+        ty: dest.y + dest.h * 0.5,
+        t: 0,
+        holdTime: 0.48,
+        onArrive: () => {
+          walkPhotos[visIdx] = photoObj;
+          photoObj.popScale = 1.24;
+          walkCount++;
+          if (walkCount % WALK_SLOTS === 0) {
+            triggerSpecialWalkingMaster(pal);
+          }
+        }
+      });
+    } else {
+      const targetSlot = chooseMainAlbumSlot();
+      const dest = getMainSlotRect(targetSlot);
+      flyingPhotos.push({
+        photo: photoObj,
+        sx: frame.x + frame.w * 0.5,
+        sy: frame.y + frame.h * 0.5,
+        tx: dest.x + dest.w * 0.5,
+        ty: dest.y + dest.h * 0.5,
+        t: 0,
+        holdTime: 0.48,
+        onArrive: () => {
+          mainPhotos[targetSlot] = photoObj;
+          photoObj.popScale = 1.24;
+        }
+      });
+
+      // Chain: Stopped in good position -> 3 good snaps = Dramatic In-Scene Growth!
+      if (evalRes.isGoodSpot) {
+        const pipIdx = fuji.goodProgress;
+        fuji.goodProgress++;
+        const willLevelUp = fuji.goodProgress >= 3;
+        if (willLevelUp) fuji.goodProgress = 0;
+
+        // Pip flies directly to the floating growth stars above Fuji AND top badge!
+        flyingPips.push({
+          sx: frame.x + frame.w * 0.5,
+          sy: frame.y + frame.h * 0.35,
+          pipIdx,
+          t: 0,
+          willLevelUp
+        });
+
+        spawnSparkles(fuji.x, fuji.y - 75 * fuji.visualScale, specialCount >= 1 ? 18 : 12, '#ffd32a');
+      }
+    }
+  }
+
+  function tierRank(p) {
+    if (!p) return -1;
+    if (p.isSpecialMaster) return 6;
+    if (p.tier === 'gold3') return 5;
+    if (p.tier === 'gold2') return 4;
+    if (p.tier === 'gold1') return 3;
+    if (p.tier === 'good') return 2;
+    if (p.tier === 'walking') return 1;
+    return 0;
+  }
+
+  function chooseMainAlbumSlot() {
+    for (let i = 0; i < MAIN_SLOTS; i++) {
+      if (!mainPhotos[i]) return i;
+    }
+    let bestIdx = mainWriteCursor % MAIN_SLOTS;
+    let lowestRank = 99;
+    for (let i = 0; i < MAIN_SLOTS; i++) {
+      const idx = (mainWriteCursor + i) % MAIN_SLOTS;
+      const r = tierRank(mainPhotos[idx]);
+      if (r < lowestRank) {
+        lowestRank = r;
+        bestIdx = idx;
+      }
+    }
+    mainWriteCursor = (bestIdx + 1) % MAIN_SLOTS;
+    return bestIdx;
+  }
+
+  function triggerInSceneGrowth() {
+    if (fuji.sizeStage < 3) {
+      fuji.sizeStage++;
+    }
+    fuji.growCelebrationTimer = 1.65;
+    sound.playGrow();
+    spawnSparkles(fuji.x, fuji.y - 80 * fuji.visualScale, 34, '#ffd32a');
+    spawnSparkles(fuji.x, fuji.y - 40 * fuji.visualScale, 20, '#ff9ff3');
+    fuji.growRings.push(
+      { x: fuji.x, y: fuji.y - 55 * fuji.visualScale, r: 24, maxR: 210, life: 1.0, color: '#ffd32a' },
+      { x: fuji.x, y: fuji.y - 55 * fuji.visualScale, r: 10, maxR: 155, life: 0.85, color: '#ffffff' }
+    );
+  }
+
+  function triggerSpecialWalkingMaster(pal) {
+    sound.playSpecialWalking();
+    fuji.growCelebrationTimer = 1.3;
+    spawnSparkles(fuji.x, fuji.y - 65 * fuji.visualScale, 28, '#81ecec');
+    const mr = getMasterWalkSlotRect();
+    spawnSparkles(mr.x + mr.w * 0.5, mr.y + mr.h * 0.5, 24, '#ffd32a');
+
+    const masterCanvas = document.createElement('canvas');
+    masterCanvas.width = 280;
+    masterCanvas.height = 244;
+    const mctx = masterCanvas.getContext('2d');
+
+    const grad = mctx.createRadialGradient(140, 130, 14, 140, 130, 180);
+    grad.addColorStop(0, '#fff6b7');
+    grad.addColorStop(0.55, '#f6416c');
+    grad.addColorStop(1, '#5f27cd');
+    mctx.fillStyle = grad;
+    mctx.fillRect(0, 0, 280, 244);
+
+    mctx.save();
+    mctx.translate(140, 140);
+    mctx.fillStyle = 'rgba(255, 255, 255, 0.18)';
+    for (let i = 0; i < 12; i++) {
+      mctx.rotate(Math.PI / 6);
+      mctx.beginPath();
+      mctx.moveTo(0, 0);
+      mctx.lineTo(-16, -210);
+      mctx.lineTo(16, -210);
+      mctx.closePath();
+      mctx.fill();
+    }
+    mctx.restore();
+
+    mctx.fillStyle = '#55efc4';
+    mctx.beginPath();
+    mctx.ellipse(140, 236, 175, 58, 0, 0, Math.PI * 2);
+    mctx.fill();
+
+    // Parade of big dancing Legged Fujis!
+    drawHeroFuji(mctx, 56, 188, 0.48, 0, 1.3, 1, pal, true, false, true, true);
+    drawHeroFuji(mctx, 224, 188, 0.48, 0, 4.4, -1, pal, true, false, true, true);
+    drawHeroFuji(mctx, 140, 198, 0.86, 0, 0.8, 1, pal, true, false, true, true);
+
+    const cols = ['#ffeaa7', '#74b9ff', '#55efc4', '#ffffff'];
+    for (let i = 0; i < 16; i++) {
+      drawStarShape(mctx, 20 + (i * 49) % 240, 20 + (i * 33) % 96, 6 + (i % 3) * 2, cols[i % 4]);
+    }
+
+    specialWalkMaster = {
+      canvas: masterCanvas,
+      tier: 'gold3',
+      specialCount: 4,
+      isWalking: true,
+      isSpecialMaster: true,
+      popScale: 1.35
+    };
+  }
+
+  // =========================================================
+  // Slim Single-Row Bottom Strip Geometry (Large 84px-tall Thumbnails!)
+  // Total 13 slots across 1200px:
+  // - 8 Main Slots (92 x 84 each)
+  // - 4 Walking-Fuji Slots (76 x 84 each)
+  // - 1 Crowned Master Walking-Fuji Slot (96 x 88)
+  // =========================================================
+  function getMainSlotRect(idx) {
+    const w = 90;
+    const h = 84;
+    const gap = 6;
+    const startX = 12;
+    return {
+      x: startX + idx * (w + gap),
+      y: BAR_Y + 12,
+      w,
+      h
+    };
+  }
+
+  function getWalkSlotRect(idx) {
+    const w = 72;
+    const h = 84;
+    const gap = 6;
+    const startX = 796;
+    return {
+      x: startX + idx * (w + gap),
+      y: BAR_Y + 12,
+      w,
+      h
+    };
+  }
+
+  function getMasterWalkSlotRect() {
+    return {
+      x: 1110,
+      y: BAR_Y + 10,
+      w: 80,
+      h: 88
+    };
+  }
+
+  // =========================================================
+  // Particle Helpers
+  // =========================================================
+  function spawnSparkles(x, y, count, color) {
+    for (let i = 0; i < count; i++) {
+      const ang = (Math.PI * 2 * i) / count + Math.random() * 0.4;
+      const spd = 55 + Math.random() * 115;
+      sparkles.push({
+        x, y,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 24,
+        r: 4.5 + Math.random() * 5,
+        color,
+        life: 0.7 + Math.random() * 0.45,
+        maxLife: 1.05
+      });
+    }
+  }
+
+  function spawnDust(x, y) {
+    for (let i = 0; i < 6; i++) {
+      fuji.dustPuffs.push({
+        x: x + (Math.random() - 0.5) * 56,
+        y: y + (Math.random() - 0.5) * 12,
+        vx: (Math.random() - 0.5) * 38,
+        vy: -12 - Math.random() * 18,
+        r: 6 + Math.random() * 6,
+        life: 0.45
+      });
+    }
+  }
+
+  // =========================================================
+  // Input Handling (Tap & Drag for iPad Touch & Mouse)
+  // =========================================================
+  function toVirtualCoords(clientX, clientY) {
+    const rect = canvas.getBoundingClientRect();
+    return {
+      x: ((clientX - rect.left) / rect.width) * VW,
+      y: ((clientY - rect.top) / rect.height) * VH
+    };
+  }
+
+  function clampFujiTarget(x, y) {
+    // Fuji can freely roam BOTH the scenic lakeshore/meadow (y: 375..470) AND the foreground tourist deck (y: 550..675)!
+    return {
+      x: Math.max(90, Math.min(VW - 90, x)),
+      y: Math.max(372, Math.min(676, y))
+    };
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    sound.unlock();
+    const p = toVirtualCoords(e.clientX, e.clientY);
+
+    if (zoomPhoto) {
+      zoomPhoto = null;
+      sound.playPop(380);
+      return;
+    }
+
+    // Top-Right Sound Mute Button
+    if (Math.hypot(p.x - 1160, p.y - 40) <= 28) {
+      sound.toggleMute();
+      return;
+    }
+
+    // Top-Left Time-of-Day Dial tap -> jump ahead in sky cycle if desired
+    if (Math.hypot(p.x - 44, p.y - 40) <= 28) {
+      worldTime += STAGE_DURATION * 0.5;
+      sound.playPop(620);
+      spawnSparkles(44, 40, 8, '#ffeaa7');
+      return;
+    }
+
+    // Slim Bottom Gallery Strip tap -> Open large Zoom preview!
+    if (p.y >= BAR_Y) {
+      for (let i = 0; i < MAIN_SLOTS; i++) {
+        const r = getMainSlotRect(i);
+        if (mainPhotos[i] && p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h) {
+          zoomPhoto = mainPhotos[i];
+          zoomTimer = 4.2;
+          sound.playPop(540);
+          return;
+        }
+      }
+      for (let i = 0; i < VISIBLE_WALK_SLOTS; i++) {
+        const r = getWalkSlotRect(i);
+        if (walkPhotos[i] && p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h) {
+          zoomPhoto = walkPhotos[i];
+          zoomTimer = 4.2;
+          sound.playPop(540);
+          return;
+        }
+      }
+      const mr = getMasterWalkSlotRect();
+      if (specialWalkMaster && p.x >= mr.x && p.x <= mr.x + mr.w && p.y >= mr.y && p.y <= mr.y + mr.h) {
+        zoomPhoto = specialWalkMaster;
+        zoomTimer = 4.5;
+        sound.playPop(660);
+        return;
+      }
+      return;
+    }
+
+    // Playfield Drag / Tap to walk Hero Legged Fuji!
+    pointer.active = true;
+    pointer.id = e.pointerId;
+    fuji.hasBeenDragged = true;
+    canvas.setPointerCapture(e.pointerId);
+    pointer.lastMoveTime = performance.now();
+
+    const fScale = getFujiRenderScale(fuji.y);
+    const fH = 115 * fScale;
+    const fW = 164 * fScale;
+    const hitFuji = (
+      Math.abs(p.x - fuji.x) < fW * 0.68 &&
+      p.y >= fuji.y - fH * 1.15 &&
+      p.y <= fuji.y + 42
+    );
+
+    if (hitFuji) {
+      pointer.dragOffsetX = fuji.x - p.x;
+      pointer.dragOffsetY = fuji.y - p.y;
+    } else {
+      pointer.dragOffsetX = 0;
+      pointer.dragOffsetY = 18;
+      pointer.rippleX = p.x;
+      pointer.rippleY = Math.max(372, Math.min(676, p.y + 18));
+      pointer.rippleAlpha = 1;
+    }
+
+    const clamped = clampFujiTarget(p.x + pointer.dragOffsetX, p.y + pointer.dragOffsetY);
+    fuji.targetX = clamped.x;
+    fuji.targetY = clamped.y;
+  }, { passive: false });
+
+  canvas.addEventListener('pointermove', (e) => {
+    if (!pointer.active || e.pointerId !== pointer.id) return;
+    e.preventDefault();
+    const p = toVirtualCoords(e.clientX, e.clientY);
+    const clamped = clampFujiTarget(p.x + pointer.dragOffsetX, p.y + pointer.dragOffsetY);
+    if (Math.hypot(clamped.x - fuji.targetX, clamped.y - fuji.targetY) > 1.8) {
+      pointer.lastMoveTime = performance.now();
+    }
+    fuji.targetX = clamped.x;
+    fuji.targetY = clamped.y;
+  }, { passive: false });
+
+  function endPointer(e) {
+    if (pointer.active && e.pointerId === pointer.id) {
+      pointer.active = false;
+      pointer.id = null;
+    }
+  }
+  canvas.addEventListener('pointerup', endPointer);
+  canvas.addEventListener('pointercancel', endPointer);
+
+  // =========================================================
+  // Main Simulation Update Loop
+  // =========================================================
+  let lastTS = performance.now();
+
+  function update(dt) {
+    worldTime += dt;
+    const pal = getPalette(worldTime);
+
+    if (pal.stage !== lastStageIndex) {
+      lastStageIndex = pal.stage;
+      touristGroups.forEach((g, idx) => {
+        if (g.state === 'IDLE' && idx % 2 === pal.stage % 2) {
+          g.state = 'LEAVE';
+        }
+      });
+    }
+
+    // 1. Clouds, Balloons, Swan Boat, Petals
+    for (const c of clouds) {
+      c.x += c.speed * dt;
+      if (c.x > VW + 110) c.x = -110;
+    }
+    for (const b of balloons) {
+      b.x += b.speed * dt;
+      if (b.x > VW - 120) b.speed = -Math.abs(b.speed);
+      if (b.x < 120) b.speed = Math.abs(b.speed);
+    }
+    swanBoat.x += swanBoat.dir * swanBoat.speed * dt;
+    if (swanBoat.x > 960) swanBoat.dir = -1;
+    if (swanBoat.x < 240) swanBoat.dir = 1;
+
+    for (const pt of petals) {
+      pt.x += pt.vx * dt + Math.sin(worldTime * 2 + pt.rot) * 10 * dt;
+      pt.y += pt.vy * dt;
+      pt.rot += pt.vrot * dt;
+      if (pt.y > 545 || pt.x < -20) {
+        pt.x = Math.random() * (VW + 160);
+        pt.y = -15 - Math.random() * 40;
+      }
+    }
+
+    // 2. Passing Train (frequent so kids see it often!)
+    if (!train.active) {
+      train.timer -= dt;
+      if (train.timer <= 0) {
+        train.active = true;
+        train.dir = Math.random() < 0.5 ? 1 : -1;
+        train.x = train.dir > 0 ? -40 : VW + 40;
+        train.style = pal.stage;
+      }
+    } else {
+      train.x += train.dir * train.speed * dt;
+      if ((train.dir > 0 && train.x > VW + 300) || (train.dir < 0 && train.x < -300)) {
+        train.active = false;
+        train.timer = 5.5 + Math.random() * 3.5;
+      }
+    }
+
+    // 3. Night Fireworks & Shooting Stars
+    if (pal.nightFactor > 0.2) {
+      nextFirework -= dt;
+      if (nextFirework <= 0) {
+        nextFirework = 1.6 + Math.random() * 1.4;
+        const fx = 150 + Math.random() * 900;
+        const targetY = 90 + Math.random() * 140;
+        const hues = ['#ff7675', '#ffeaa7', '#74b9ff', '#fd79a8', '#55efc4', '#a29bfe'];
+        fireworks.push({
+          x: fx,
+          y: 340,
+          targetY,
+          vy: -280,
+          exploded: false,
+          color: hues[Math.floor(Math.random() * hues.length)],
+          sparks: [],
+          life: 1.45
+        });
+      }
+
+      nextShootingStar -= dt;
+      if (nextShootingStar <= 0) {
+        nextShootingStar = 2.4 + Math.random() * 2.2;
+        shootingStars.push({
+          x: 220 + Math.random() * 850,
+          y: 28 + Math.random() * 110,
+          vx: -300 - Math.random() * 120,
+          vy: 110 + Math.random() * 60,
+          life: 0.75
+        });
+      }
+    }
+
+    for (let i = fireworks.length - 1; i >= 0; i--) {
+      const fw = fireworks[i];
+      if (!fw.exploded) {
+        fw.y += fw.vy * dt;
+        if (fw.y <= fw.targetY) {
+          fw.exploded = true;
+          sound.playFirework();
+          for (let k = 0; k < 24; k++) {
+            const a = (Math.PI * 2 * k) / 24;
+            const s = 50 + (k % 2) * 36;
+            fw.sparks.push({ x: fw.x, y: fw.y, vx: Math.cos(a) * s, vy: Math.sin(a) * s });
+          }
+        }
+      } else {
+        fw.life -= dt;
+        for (const sp of fw.sparks) {
+          sp.x += sp.vx * dt;
+          sp.y += sp.vy * dt;
+          sp.vy += 28 * dt;
+          sp.vx *= 0.98;
+        }
+        if (fw.life <= 0) fireworks.splice(i, 1);
+      }
+    }
+
+    for (let i = shootingStars.length - 1; i >= 0; i--) {
+      const ss = shootingStars[i];
+      ss.x += ss.vx * dt;
+      ss.y += ss.vy * dt;
+      ss.life -= dt;
+      if (ss.life <= 0) shootingStars.splice(i, 1);
+    }
+
+    // 4. Hero Legged Mt. Fuji Movement, Eye Blink, & Sneaky Pose Logic!
+    const dx = fuji.targetX - fuji.x;
+    const dy = fuji.targetY - fuji.y;
+    const dist = Math.hypot(dx, dy);
+    const fingerRecentlyMoved = pointer.active && (performance.now() - pointer.lastMoveTime < 150);
+
+    if (dist > 3.5) {
+      const maxSpeed = 480;
+      const moveStep = Math.min(dist, maxSpeed * dt);
+      const nx = dx / dist;
+      const ny = dy / dist;
+      fuji.vx = nx * (moveStep / dt);
+      fuji.vy = ny * (moveStep / dt);
+      fuji.x += nx * moveStep;
+      fuji.y += ny * moveStep;
+      fuji.facingX = lerp(fuji.facingX, nx, Math.min(1, dt * 14));
+      fuji.facingY = lerp(fuji.facingY, ny, Math.min(1, dt * 14));
+    } else {
+      fuji.vx = 0;
+      fuji.vy = 0;
+    }
+
+    const wasWalking = fuji.isWalking;
+    fuji.isWalking = dist > 4.5 || fingerRecentlyMoved;
+    fuji.idleNudgePhase += dt * 3.2;
+
+    // Blinking animation so stationary Fuji clearly feels alive & playable!
+    fuji.blinkTimer -= dt;
+    if (fuji.blinkTimer <= 0) {
+      if (!fuji.isBlinking) {
+        fuji.isBlinking = true;
+        fuji.blinkTimer = 0.13;
+      } else {
+        fuji.isBlinking = false;
+        fuji.blinkTimer = 2.2 + Math.random() * 2.4;
+      }
+    }
+
+    // Check if Fuji is currently standing still INSIDE an active camera frame
+    let posingInActiveFrame = false;
+    if (!fuji.isWalking && activeShutterGroup && activeShutterGroup.frame) {
+      const ev = evaluateFujiInFrame(activeShutterGroup.frame);
+      if (ev.inFrame) {
+        posingInActiveFrame = true;
+      }
+    }
+
+    if (fuji.isWalking) {
+      fuji.sneakPose = Math.max(0, fuji.sneakPose - dt * 10);
+      const strideRate = 13 + Math.min(10, Math.hypot(fuji.vx, fuji.vy) * 0.03);
+      fuji.walkCycle += dt * strideRate;
+      fuji.stepSoundAcc += dt * strideRate;
+      if (fuji.stepSoundAcc >= Math.PI) {
+        fuji.stepSoundAcc -= Math.PI;
+        sound.playStep();
+      }
+    } else {
+      if (wasWalking) {
+        sound.playSettle();
+        spawnDust(fuji.x, fuji.y);
+      }
+      // ONLY tuck legs into sneaky "pretend to be a normal mountain" pose while inside an active photo frame!
+      // Outside a camera frame, Fuji stands proudly on big cute legs with expressive eyes so the player always sees the hero!
+      if (posingInActiveFrame) {
+        fuji.sneakPose = Math.min(1, fuji.sneakPose + dt * 7.5);
+      } else {
+        fuji.sneakPose = Math.max(0, fuji.sneakPose - dt * 5.5);
+      }
+    }
+
+    // Dramatic in-scene growth scale with celebratory elastic bounce!
+    const baseTargetScale = SIZE_SCALES[fuji.sizeStage];
+    const celebrationBoost = fuji.growCelebrationTimer > 0
+      ? Math.sin(fuji.growCelebrationTimer * Math.PI * 3.5) * 0.16
+      : 0;
+    fuji.visualScale = lerp(fuji.visualScale, baseTargetScale + celebrationBoost, Math.min(1, dt * 6.5));
+
+    if (fuji.halfSmileTimer > 0) fuji.halfSmileTimer = Math.max(0, fuji.halfSmileTimer - dt);
+    if (fuji.growCelebrationTimer > 0) fuji.growCelebrationTimer = Math.max(0, fuji.growCelebrationTimer - dt);
+    if (pointer.rippleAlpha > 0) pointer.rippleAlpha = Math.max(0, pointer.rippleAlpha - dt * 2.2);
+
+    for (let i = fuji.dustPuffs.length - 1; i >= 0; i--) {
+      const dp = fuji.dustPuffs[i];
+      dp.x += dp.vx * dt;
+      dp.y += dp.vy * dt;
+      dp.r += 14 * dt;
+      dp.life -= dt;
+      if (dp.life <= 0) fuji.dustPuffs.splice(i, 1);
+    }
+
+    for (let i = fuji.growRings.length - 1; i >= 0; i--) {
+      const gr = fuji.growRings[i];
+      gr.r = lerp(gr.r, gr.maxR, dt * 4.2);
+      gr.life -= dt * 1.1;
+      if (gr.life <= 0) fuji.growRings.splice(i, 1);
+    }
+
+    // 5. Tourist Groups & Camera Countdown
+    if (!activeShutterGroup) {
+      globalCameraCooldown -= dt;
+    }
+
+    for (let i = 0; i < touristGroups.length; i++) {
+      const g = touristGroups[i];
+      if (g.emoteTimer > 0) g.emoteTimer -= dt;
+      if (g.reactionTimer > 0) {
+        g.reactionTimer -= dt;
+        if (g.reactionTimer <= 0) g.reaction = 'normal';
+      }
+
+      if (g.state === 'ENTER') {
+        const gdx = g.targetX - g.x;
+        if (Math.abs(gdx) > 3) {
+          g.x += Math.sign(gdx) * Math.min(Math.abs(gdx), 130 * dt);
+          g.walkPhase += dt * 10;
+        } else {
+          g.x = g.targetX;
+          g.state = 'IDLE';
+          g.timer = 0.8 + Math.random() * 1.8;
+        }
+      } else if (g.state === 'IDLE') {
+        g.timer -= dt;
+        if (Math.random() < dt * 0.4 && g.emoteTimer <= 0) {
+          const ems = ['heart', 'note', 'star'];
+          g.emote = ems[Math.floor(Math.random() * ems.length)];
+          g.emoteTimer = 1.5;
+        }
+
+        if (g.timer <= 0 && !activeShutterGroup && globalCameraCooldown <= 0) {
+          if (g.photosTaken >= g.maxPhotos) {
+            g.state = 'LEAVE';
+          } else {
+            g.state = 'COUNTDOWN';
+            g.frame = buildCameraFrame(g, pal);
+            activeShutterGroup = g;
+          }
+        }
+      } else if (g.state === 'COUNTDOWN') {
+        const fr = g.frame;
+        const ev = evaluateFujiInFrame(fr);
+        const wantGlow = (ev.isGoodSpot && !ev.isWalking) ? 1 : 0;
+        fr.sweetGlow = lerp(fr.sweetGlow, wantGlow, Math.min(1, dt * 10));
+
+        if (fr.windup > 0) {
+          fr.windup -= dt;
+        } else {
+          fr.dotTimer -= dt;
+          if (fr.dotTimer <= 0) {
+            const dotIdx = 3 - fr.dotsRemaining;
+            fr.dotsRemaining--;
+            if (fr.dotsRemaining > 0) {
+              sound.playCountdown(dotIdx);
+              fr.dotTimer = 1.25;
+            } else {
+              sound.playCountdown(2);
+              captureSnapshot(g, pal);
+              fr.flashAlpha = 1.0;
+              g.photosTaken++;
+              g.state = 'FLASH';
+              g.timer = 0.95;
+              g.emote = g.reaction === 'halfsmile' ? 'laugh' : 'heart';
+              g.emoteTimer = 1.6;
+            }
+          }
+        }
+      } else if (g.state === 'FLASH') {
+        if (g.frame && g.frame.flashAlpha > 0) {
+          g.frame.flashAlpha = Math.max(0, g.frame.flashAlpha - dt * 2.4);
+        }
+        g.timer -= dt;
+        if (g.timer <= 0) {
+          g.frame = null;
+          if (activeShutterGroup === g) {
+            activeShutterGroup = null;
+            globalCameraCooldown = 1.05;
+          }
+          g.state = g.photosTaken >= g.maxPhotos ? 'LEAVE' : 'IDLE';
+          g.timer = 1.5 + Math.random() * 2.0;
+        }
+      } else if (g.state === 'LEAVE') {
+        const exitX = g.slotIdx < 2 ? -145 : VW + 145;
+        const gdx = exitX - g.x;
+        g.x += Math.sign(gdx) * 135 * dt;
+        g.walkPhase += dt * 10;
+        if (Math.abs(gdx) < 12) {
+          touristGroups[i] = createTouristGroup(g.slotIdx, pal.stage, false);
+        }
+      }
+    }
+
+    // 6. Flying Snapshots, In-Scene Growth Pips & Sparkles
+    for (let i = flyingPhotos.length - 1; i >= 0; i--) {
+      const fp = flyingPhotos[i];
+      if (fp.holdTime > 0) {
+        fp.holdTime -= dt;
+      } else {
+        fp.t += dt * 2.2;
+        if (fp.t >= 1) {
+          fp.onArrive();
+          flyingPhotos.splice(i, 1);
+        }
+      }
+    }
+
+    for (let i = flyingPips.length - 1; i >= 0; i--) {
+      const pip = flyingPips[i];
+      pip.t += dt * 2.1;
+      if (pip.t >= 1) {
+        sound.playPop(740);
+        if (pip.willLevelUp) {
+          triggerInSceneGrowth();
+        }
+        flyingPips.splice(i, 1);
+      }
+    }
+
+    for (const p of mainPhotos) {
+      if (p && p.popScale > 1) p.popScale = Math.max(1, p.popScale - dt * 1.8);
+    }
+    for (const p of walkPhotos) {
+      if (p && p.popScale > 1) p.popScale = Math.max(1, p.popScale - dt * 1.8);
+    }
+    if (specialWalkMaster && specialWalkMaster.popScale > 1) {
+      specialWalkMaster.popScale = Math.max(1, specialWalkMaster.popScale - dt * 1.5);
+    }
+
+    for (let i = sparkles.length - 1; i >= 0; i--) {
+      const sp = sparkles[i];
+      sp.x += sp.vx * dt;
+      sp.y += sp.vy * dt;
+      sp.vy += 90 * dt;
+      sp.life -= dt;
+      if (sp.life <= 0) sparkles.splice(i, 1);
+    }
+
+    if (zoomPhoto) {
+      zoomTimer -= dt;
+      if (zoomTimer <= 0) zoomPhoto = null;
+    }
+  }
+
+  // =========================================================
+  // World Rendering (Spacious 732px Tall Playfield)
+  // =========================================================
+  function renderWorld(c, pal) {
+    // 1. Sky
+    const skyGrad = c.createLinearGradient(0, 0, 0, 340);
+    skyGrad.addColorStop(0, pal.top);
+    skyGrad.addColorStop(0.58, pal.mid);
+    skyGrad.addColorStop(1, pal.bot);
+    c.fillStyle = skyGrad;
+    c.fillRect(0, 0, VW, 350);
+
+    // 2. Stars & Shooting Stars
+    const starAlpha = Math.max(pal.nightFactor, pal.eveningFactor * 0.25);
+    if (starAlpha > 0.02) {
+      for (const st of stars) {
+        const tw = 0.55 + 0.45 * Math.sin(worldTime * 3.4 + st.phase);
+        c.fillStyle = `rgba(255, 252, 224, ${starAlpha * tw})`;
+        c.beginPath();
+        c.arc(st.x, st.y, st.r, 0, Math.PI * 2);
+        c.fill();
+      }
+      for (const ss of shootingStars) {
+        c.save();
+        c.strokeStyle = `rgba(255, 250, 210, ${Math.min(1, ss.life * 1.6)})`;
+        c.lineWidth = 3;
+        c.lineCap = 'round';
+        c.beginPath();
+        c.moveTo(ss.x, ss.y);
+        c.lineTo(ss.x - ss.vx * 0.14, ss.y - ss.vy * 0.14);
+        c.stroke();
+        drawStarShape(c, ss.x, ss.y, 6, '#fff9c4');
+        c.restore();
+      }
+    }
+
+    // 3. Sun / Moon & Fireworks
+    drawCelestialBody(c, pal);
+
+    for (const fw of fireworks) {
+      if (!fw.exploded) {
+        c.fillStyle = '#ffeaa7';
+        c.beginPath();
+        c.arc(fw.x, fw.y, 3.2, 0, Math.PI * 2);
+        c.fill();
+      } else {
+        c.save();
+        c.globalAlpha = Math.max(0, Math.min(1, fw.life));
+        for (const sp of fw.sparks) {
+          c.fillStyle = fw.color;
+          c.beginPath();
+          c.arc(sp.x, sp.y, 3.8, 0, Math.PI * 2);
+          c.fill();
+          c.fillStyle = '#ffffff';
+          c.beginPath();
+          c.arc(sp.x, sp.y, 1.6, 0, Math.PI * 2);
+          c.fill();
+        }
+        c.restore();
+      }
+    }
+
+    // 4. Clouds & Morning Balloons
+    for (const cl of clouds) {
+      drawCloud(c, cl.x, cl.y, cl.scale, pal.cloud);
+    }
+
+    if (pal.morningFactor > 0.05) {
+      c.save();
+      c.globalAlpha = pal.morningFactor;
+      for (const b of balloons) {
+        const by = b.baseY + Math.sin(worldTime * 1.3 + b.phase) * 12;
+        drawHotAirBalloon(c, b.x, by, b.color1, b.color2);
+      }
+      c.restore();
+    }
+
+    // 5. Rolling Low Hills (Clean horizon with NO fake background Fuji!)
+    c.fillStyle = pal.hillFar;
+    c.beginPath();
+    c.moveTo(0, 338);
+    c.quadraticCurveTo(210, 278, 430, 320);
+    c.quadraticCurveTo(680, 282, 910, 322);
+    c.quadraticCurveTo(1070, 285, VW, 314);
+    c.lineTo(VW, 360);
+    c.lineTo(0, 360);
+    c.closePath();
+    c.fill();
+
+    c.fillStyle = pal.hillMid;
+    c.beginPath();
+    c.moveTo(0, 344);
+    c.quadraticCurveTo(260, 296, 520, 336);
+    c.quadraticCurveTo(800, 302, 1030, 334);
+    c.quadraticCurveTo(1135, 316, VW, 332);
+    c.lineTo(VW, 368);
+    c.lineTo(0, 368);
+    c.closePath();
+    c.fill();
+
+    // 6. Far Shore Meadow & Tea Fields
+    const grd = c.createLinearGradient(0, 330, 0, 468);
+    grd.addColorStop(0, pal.groundTop);
+    grd.addColorStop(1, pal.groundBot);
+    c.fillStyle = grd;
+    c.fillRect(0, 330, VW, 138);
+
+    drawTeaFields(c, pal);
+
+    // 7. Far-Shore Landmarks (Sorted by Y; if Fuji walks to the far shore y < 468, Fuji depth-sorts here!)
+    const shoreDrawables = [];
+    for (const tr of trees) shoreDrawables.push({ y: tr.y, fn: () => drawTree(c, tr, pal) });
+    for (const fl of flowers) {
+      if (!fl.onDeck) shoreDrawables.push({ y: fl.y, fn: () => drawFlower(c, fl) });
+    }
+    shoreDrawables.push({ y: 422, fn: () => drawToriiGate(c, 185, 422, pal) });
+    shoreDrawables.push({ y: 416, fn: () => drawPagoda(c, 1016, 416, pal) });
+    if (pal.noonFactor > 0.05) {
+      shoreDrawables.push({
+        y: 396,
+        fn: () => {
+          c.save();
+          c.globalAlpha = pal.noonFactor;
+          drawKoinobori(c, 616, 396);
+          c.restore();
+        }
+      });
+    }
+    shoreDrawables.push({ y: train.y, fn: () => drawRailwayAndTrain(c, pal) });
+
+    const totalFujiScale = getFujiRenderScale(fuji.y);
+    if (fuji.y < 468) {
+      shoreDrawables.push({ y: fuji.y, fn: () => renderHeroFujiInWorld(c, pal, totalFujiScale) });
+    }
+
+    shoreDrawables.sort((a, b) => a.y - b.y);
+    for (const item of shoreDrawables) item.fn();
+
+    // 8. Scenic Lake & Rippling Reflection of Hero Fuji
+    drawLakeAndReflections(c, pal, totalFujiScale);
+
+    // 9. Spacious Observation Plaza & Boardwalk (y: 554..732)
+    drawObservationDeck(c, pal);
+
+    // 10. Foreground Depth-Sorted Plaza: 4 Diverse Tourist Groups AND Hero Legged Fuji!
+    const plazaDrawables = [];
+    for (const g of touristGroups) {
+      plazaDrawables.push({ y: g.y, fn: () => drawTouristGroup(c, g) });
+    }
+    if (fuji.y >= 468) {
+      plazaDrawables.push({ y: fuji.y, fn: () => renderHeroFujiInWorld(c, pal, totalFujiScale) });
+    }
+    plazaDrawables.sort((a, b) => a.y - b.y);
+    for (const item of plazaDrawables) item.fn();
+
+    // 11. Falling Petals / Autumn Leaves
+    if (pal.morningFactor > 0.1 || pal.noonFactor > 0.1 || pal.eveningFactor > 0.1) {
+      const isAutumn = pal.eveningFactor > 0.5;
+      c.fillStyle = isAutumn ? 'rgba(235, 96, 62, 0.82)' : 'rgba(255, 198, 218, 0.85)';
+      for (const pt of petals) {
+        c.save();
+        c.translate(pt.x, pt.y);
+        c.rotate(pt.rot);
+        c.beginPath();
+        c.ellipse(0, 0, pt.size, pt.size * 0.58, 0, 0, Math.PI * 2);
+        c.fill();
+        c.restore();
+      }
+    }
+  }
+
+  function renderHeroFujiInWorld(c, pal, totalFujiScale) {
+    // Dust puffs
+    for (const dp of fuji.dustPuffs) {
+      c.fillStyle = `rgba(255, 250, 240, ${Math.max(0, dp.life * 1.5)})`;
+      c.beginPath();
+      c.arc(dp.x, dp.y, dp.r, 0, Math.PI * 2);
+      c.fill();
+    }
+
+    // Celebratory expanding growth rings right around Fuji!
+    for (const gr of fuji.growRings) {
+      c.save();
+      c.strokeStyle = gr.color;
+      c.globalAlpha = Math.max(0, gr.life);
+      c.lineWidth = 6 * gr.life;
+      c.beginPath();
+      c.arc(gr.x, gr.y, gr.r, 0, Math.PI * 2);
+      c.stroke();
+      c.restore();
+    }
+
+    const jumpOffset = fuji.growCelebrationTimer > 0
+      ? Math.abs(Math.sin(fuji.growCelebrationTimer * Math.PI * 4)) * 28
+      : 0;
+
+    drawHeroFuji(
+      c,
+      fuji.x,
+      fuji.y - jumpOffset,
+      totalFujiScale,
+      fuji.sneakPose,
+      fuji.walkCycle,
+      fuji.facingX,
+      pal,
+      fuji.isWalking,
+      fuji.halfSmileTimer > 0,
+      fuji.sizeStage >= 2,
+      fuji.sizeStage >= 3
+    );
+  }
+
+  // =========================================================
+  // HERO LEGGED MT. FUJI RENDERER
+  // Unmistakable Protagonist:
+  // - Soft grounding shadow on the plaza
+  // - Thick, expressive legs & bright yellow/red tabi-sneaker feet ALWAYS visible when roaming or standing outside a shot!
+  // - Large cute eyes (that blink & glance around) + rosy cheeks ALWAYS visible outside a shot!
+  // - When stopped INSIDE a camera frame, legs & eyes playfully tuck in ("sneaky mountain disguise"!).
+  // - When caught walking mid-stride by the shutter, shows legs + cheeky half-smile ("半笑い")!
+  // =========================================================
+  function drawHeroFuji(c, x, y, scale, sneakPose, walkPhase, faceX, pal, isWalking, halfSmile, hasCollar, hasCrown) {
+    c.save();
+    c.translate(x, y);
+    c.scale(scale, scale);
+
+    // 1. Ground contact shadow so Fuji pops crisply from any background
+    c.fillStyle = 'rgba(20, 28, 45, 0.26)';
+    c.beginPath();
+    c.ellipse(0, 4, 72, 14, 0, 0, Math.PI * 2);
+    c.fill();
+
+    // Leg visibility: 1.0 normally (even when standing still!), smoothly tucks to 0 ONLY when sneakPose == 1
+    const legVis = halfSmile ? 1 : (1 - sneakPose);
+    const idleBob = (!isWalking && legVis > 0.3) ? Math.sin(fuji.idleNudgePhase) * 2.5 : 0;
+    const walkBounce = isWalking ? Math.abs(Math.sin(walkPhase)) * 7 : 0;
+    const tilt = isWalking ? (faceX * 0.06 + Math.sin(walkPhase) * 0.045) : 0;
+
+    // 2. Sturdy, Unmistakable Legs & Bright Cute Feet!
+    if (legVis > 0.03) {
+      const strideL = isWalking ? Math.sin(walkPhase) * 16 : 0;
+      const strideR = isWalking ? Math.sin(walkPhase + Math.PI) * 16 : 0;
+      const liftL = isWalking ? Math.max(0, -Math.cos(walkPhase)) * 11 : 0;
+      const liftR = isWalking ? Math.max(0, -Math.cos(walkPhase + Math.PI)) * 11 : 0;
+      const legLen = 28 * legVis;
+
+      drawHeroLeg(c, -28 + strideL * 0.65, -26 * legVis, legLen - liftL, faceX);
+      drawHeroLeg(c,  28 + strideR * 0.65, -26 * legVis, legLen - liftR, faceX);
+    }
+
+    // Lift mountain body onto its legs!
+    c.translate(0, -24 * legVis - walkBounce - idleBob);
+    c.rotate(tilt);
+
+    // Stage 3 Radiant Golden Crown & Sparkles on Summit!
+    if (hasCrown) {
+      const pulse = 0.8 + 0.2 * Math.sin(worldTime * 4.5);
+      for (let i = 0; i < 5; i++) {
+        const a = -Math.PI * 0.88 + (i / 4) * Math.PI * 0.76;
+        drawStarShape(c, Math.cos(a) * 76, -64 + Math.sin(a) * 48, 5.5 * pulse, '#ffd32a');
+      }
+    }
+
+    // 3. Crisp Picture-Book Mountain Body with subtle light outline so it stands out anywhere
+    const bw = 82;
+    const tw = 22;
+    const h = 96;
+
+    c.lineJoin = 'round';
+    c.strokeStyle = 'rgba(255, 255, 255, 0.75)';
+    c.lineWidth = 3.5;
+
+    c.fillStyle = pal.fujiBody;
+    c.beginPath();
+    c.moveTo(-bw, 0);
+    c.quadraticCurveTo(-46, -h * 0.44, -tw, -h);
+    c.lineTo(-tw * 0.35, -h + 3);
+    c.lineTo(0, -h - 2);
+    c.lineTo(tw * 0.4, -h + 2);
+    c.lineTo(tw, -h);
+    c.quadraticCurveTo(46, -h * 0.44, bw, 0);
+    c.quadraticCurveTo(0, 8, -bw, 0);
+    c.closePath();
+    c.stroke();
+    c.fill();
+
+    // Right slope shading
+    c.fillStyle = pal.fujiShade;
+    c.beginPath();
+    c.moveTo(3, -h);
+    c.lineTo(tw, -h);
+    c.quadraticCurveTo(46, -h * 0.44, bw, 0);
+    c.quadraticCurveTo(42, 5, 12, 3);
+    c.quadraticCurveTo(12, -h * 0.5, 3, -h);
+    c.closePath();
+    c.fill();
+
+    // 4. Iconic Jagged Snow Cap
+    c.fillStyle = pal.snow;
+    c.beginPath();
+    c.moveTo(-tw, -h);
+    c.lineTo(-tw * 0.35, -h + 3);
+    c.lineTo(0, -h - 2);
+    c.lineTo(tw * 0.4, -h + 2);
+    c.lineTo(tw, -h);
+    c.quadraticCurveTo(31, -h * 0.76, 42, -h * 0.58);
+    c.lineTo(25, -h * 0.68);
+    c.lineTo(12, -h * 0.54);
+    c.lineTo(-2, -h * 0.67);
+    c.lineTo(-15, -h * 0.53);
+    c.lineTo(-28, -h * 0.66);
+    c.lineTo(-42, -h * 0.58);
+    c.quadraticCurveTo(-31, -h * 0.76, -tw, -h);
+    c.closePath();
+    c.fill();
+
+    // Stage 1+ Red Sunburst Scarf / Stage 2+ Fluffy Cloud Collar so growth stages look visually richer!
+    if (fuji.sizeStage >= 1) {
+      c.fillStyle = '#ff6b6b';
+      c.beginPath();
+      c.ellipse(0, -10, 56, 6.5, 0, 0, Math.PI * 2);
+      c.fill();
+      c.fillStyle = '#ffd32a';
+      c.beginPath();
+      c.arc(0, -9, 5, 0, Math.PI * 2);
+      c.fill();
+    }
+    if (hasCollar) {
+      c.fillStyle = 'rgba(255, 255, 255, 0.88)';
+      c.beginPath();
+      c.arc(-38, -36, 9, 0, Math.PI * 2);
+      c.arc(-23, -34, 11, 0, Math.PI * 2);
+      c.arc(23, -34, 11, 0, Math.PI * 2);
+      c.arc(38, -36, 9, 0, Math.PI * 2);
+      c.fill();
+    }
+    if (hasCrown) {
+      drawCrownIcon(c, 0, -h - 11, 1);
+    }
+
+    // 5. Large, Expressive Eyes & Mouth (Clearly visible whenever legVis > 0 or halfSmile!)
+    const faceAlpha = halfSmile ? 1 : legVis;
+    if (faceAlpha > 0.04) {
+      c.save();
+      c.globalAlpha = Math.min(1, faceAlpha * 1.15);
+      const lookX = faceX * 5.5;
+      const fy = -34;
+
+      // Rosy cheeks
+      c.fillStyle = 'rgba(255, 128, 158, 0.85)';
+      c.beginPath();
+      c.ellipse(-26 + lookX, fy + 8, 7.5, 4.8, 0, 0, Math.PI * 2);
+      c.ellipse(26 + lookX, fy + 8, 7.5, 4.8, 0, 0, Math.PI * 2);
+      c.fill();
+
+      if (halfSmile) {
+        // Cheeky Half-Lidded Smirk ("半笑い") when caught walking!
+        for (const ex of [-14 + lookX, 14 + lookX]) {
+          c.fillStyle = '#ffffff';
+          c.beginPath();
+          c.arc(ex, fy, 7.5, 0, Math.PI);
+          c.closePath();
+          c.fill();
+
+          c.fillStyle = '#1e272e';
+          c.beginPath();
+          c.arc(ex + 1.5, fy + 1, 4.2, 0, Math.PI);
+          c.closePath();
+          c.fill();
+
+          c.strokeStyle = '#1e272e';
+          c.lineWidth = 2.8;
+          c.lineCap = 'round';
+          c.beginPath();
+          c.moveTo(ex - 8.5, fy);
+          c.lineTo(ex + 8.5, fy);
+          c.stroke();
+        }
+        c.strokeStyle = '#ffffff';
+        c.lineWidth = 3.0;
+        c.lineCap = 'round';
+        c.beginPath();
+        c.moveTo(-8 + lookX, fy + 12);
+        c.quadraticCurveTo(2 + lookX, fy + 16, 11 + lookX, fy + 7);
+        c.stroke();
+      } else {
+        // Big Bright White-Rimmed Cartoon Eyes!
+        for (const ex of [-14 + lookX, 14 + lookX]) {
+          if (fuji.isBlinking && !isWalking) {
+            c.strokeStyle = '#ffffff';
+            c.lineWidth = 3.2;
+            c.lineCap = 'round';
+            c.beginPath();
+            c.arc(ex, fy + 2, 6, Math.PI, 0);
+            c.stroke();
+          } else {
+            c.fillStyle = '#ffffff';
+            c.beginPath();
+            c.arc(ex, fy, 7.4, 0, Math.PI * 2);
+            c.fill();
+            c.fillStyle = '#1e272e';
+            c.beginPath();
+            c.arc(ex + lookX * 0.25, fy + 0.5, 4.6, 0, Math.PI * 2);
+            c.fill();
+            c.fillStyle = '#ffffff';
+            c.beginPath();
+            c.arc(ex - 1.6 + lookX * 0.2, fy - 1.8, 1.9, 0, Math.PI * 2);
+            c.fill();
+          }
+        }
+        // Happy confident smile
+        c.fillStyle = '#ff7675';
+        c.strokeStyle = '#ffffff';
+        c.lineWidth = 2.4;
+        c.beginPath();
+        c.arc(lookX, fy + 8, 5.8, 0.1, Math.PI - 0.1);
+        c.fill();
+        c.stroke();
+      }
+      c.restore();
+    }
+
+    c.restore();
+  }
+
+  function drawHeroLeg(c, lx, ly, len, dirX) {
+    if (len <= 1) return;
+    c.save();
+    c.translate(lx, ly);
+    // Thick sturdy leg with white outline for clear contrast against wooden deck
+    c.fillStyle = '#1e3768';
+    c.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+    c.lineWidth = 2.5;
+    roundRectPath(c, -8.5, 0, 17, len, 8);
+    c.stroke();
+    c.fill();
+
+    // Bright cute white & yellow shoe/foot!
+    const toe = (dirX >= 0 ? 1 : -1) * 4.5;
+    c.fillStyle = '#ffffff';
+    c.strokeStyle = '#1e3768';
+    c.lineWidth = 2.2;
+    c.beginPath();
+    c.ellipse(toe * 0.65, len + 2, 12.5, 6.8, 0, 0, Math.PI * 2);
+    c.fill();
+    c.stroke();
+
+    // Cheerful yellow sole stripe
+    c.fillStyle = '#ffd32a';
+    c.beginPath();
+    c.ellipse(toe * 0.65, len + 4.2, 10, 2.5, 0, 0, Math.PI);
+    c.fill();
+    c.restore();
+  }
+
+  // =========================================================
+  // Scenery & Diverse Tourist Renderers
+  // =========================================================
+  function drawCelestialBody(c, pal) {
+    const sunAlpha = 1 - pal.nightFactor;
+    if (sunAlpha > 0.02) {
+      const sx = lerp(180, 980, ((worldTime % (STAGE_DURATION * 3)) / (STAGE_DURATION * 3)));
+      const sy = pal.eveningFactor > 0.4 ? 230 : 92;
+      c.save();
+      c.globalAlpha = sunAlpha;
+      const glow = c.createRadialGradient(sx, sy, 10, sx, sy, 78);
+      glow.addColorStop(0, pal.eveningFactor > 0.4 ? 'rgba(255,160,80,0.85)' : 'rgba(255,248,195,0.9)');
+      glow.addColorStop(1, 'rgba(255,220,150,0)');
+      c.fillStyle = glow;
+      c.beginPath();
+      c.arc(sx, sy, 78, 0, Math.PI * 2);
+      c.fill();
+
+      c.fillStyle = pal.eveningFactor > 0.4 ? '#ff7f50' : '#fff5b8';
+      c.beginPath();
+      c.arc(sx, sy, 30, 0, Math.PI * 2);
+      c.fill();
+      c.restore();
+    }
+
+    if (pal.nightFactor > 0.02) {
+      c.save();
+      c.globalAlpha = pal.nightFactor;
+      const mx = 915, my = 84;
+      const mg = c.createRadialGradient(mx, my, 8, mx, my, 64);
+      mg.addColorStop(0, 'rgba(255, 248, 200, 0.5)');
+      mg.addColorStop(1, 'rgba(255, 248, 200, 0)');
+      c.fillStyle = mg;
+      c.beginPath();
+      c.arc(mx, my, 64, 0, Math.PI * 2);
+      c.fill();
+
+      c.fillStyle = '#fff5ad';
+      c.beginPath();
+      c.arc(mx, my, 25, 0, Math.PI * 2);
+      c.fill();
+      c.fillStyle = pal.top;
+      c.beginPath();
+      c.arc(mx + 10, my - 6, 21, 0, Math.PI * 2);
+      c.fill();
+      c.restore();
+    }
+  }
+
+  function drawCloud(c, x, y, s, color) {
+    c.save();
+    c.translate(x, y);
+    c.scale(s, s);
+    c.fillStyle = color;
+    c.beginPath();
+    c.arc(0, 0, 22, 0, Math.PI * 2);
+    c.arc(22, -7, 27, 0, Math.PI * 2);
+    c.arc(48, -2, 23, 0, Math.PI * 2);
+    c.arc(66, 5, 17, 0, Math.PI * 2);
+    c.arc(-18, 6, 16, 0, Math.PI * 2);
+    c.fill();
+    c.restore();
+  }
+
+  function drawHotAirBalloon(c, x, y, c1, c2) {
+    c.save();
+    c.translate(x, y);
+    c.fillStyle = '#a66e38';
+    c.fillRect(-7, 24, 14, 10);
+    c.strokeStyle = '#6d4c3d';
+    c.lineWidth = 1.5;
+    c.beginPath();
+    c.moveTo(-5, 14); c.lineTo(-5, 24);
+    c.moveTo(5, 14);  c.lineTo(5, 24);
+    c.stroke();
+    c.fillStyle = c1;
+    c.beginPath();
+    c.arc(0, -6, 22, Math.PI, 0);
+    c.quadraticCurveTo(22, 12, 8, 16);
+    c.lineTo(-8, 16);
+    c.quadraticCurveTo(-22, 12, -22, -6);
+    c.fill();
+    c.fillStyle = c2;
+    c.beginPath();
+    c.ellipse(0, -4, 9, 20, 0, 0, Math.PI * 2);
+    c.fill();
+    c.restore();
+  }
+
+  function drawTeaFields(c, pal) {
+    const bright = 0.45 + pal.noonFactor * 0.55 + pal.morningFactor * 0.35;
+    const gBase = pal.nightFactor > 0.5 ? '#255c48' : (pal.eveningFactor > 0.5 ? '#6d8f3c' : '#52b74a');
+    const gHigh = pal.nightFactor > 0.5 ? '#347a5e' : (pal.eveningFactor > 0.5 ? '#8fb34d' : '#7ee068');
+    c.save();
+    c.globalAlpha = Math.min(1, bright + 0.35);
+    for (let r = 0; r < 5; r++) {
+      const ry = 352 + r * 11;
+      const rw = 270 + r * 16;
+      c.fillStyle = r % 2 === 0 ? gBase : gHigh;
+      c.beginPath();
+      c.ellipse(555, ry, rw * 0.5, 10, 0, Math.PI, 0);
+      c.closePath();
+      c.fill();
+    }
+    c.restore();
+  }
+
+  function drawTree(c, tr, pal) {
+    const sway = Math.sin(worldTime * 1.8 + tr.seed) * 2.5;
+    c.save();
+    c.translate(tr.x, tr.y);
+    c.scale(tr.scale, tr.scale);
+
+    c.fillStyle = '#6d4c3d';
+    c.beginPath();
+    c.moveTo(-4, 0);
+    c.lineTo(-2 + sway * 0.2, -24);
+    c.lineTo(3 + sway * 0.2, -24);
+    c.lineTo(5, 0);
+    c.closePath();
+    c.fill();
+
+    if (tr.type === 'pine') {
+      c.fillStyle = pal.nightFactor > 0.5 ? '#1e4d3b' : '#2e7d47';
+      for (let tier = 0; tier < 3; tier++) {
+        const ty = -16 - tier * 11;
+        const tw = 19 - tier * 3.5;
+        c.beginPath();
+        c.moveTo(sway * 0.4, ty - 16);
+        c.lineTo(-tw, ty);
+        c.lineTo(tw, ty);
+        c.closePath();
+        c.fill();
+      }
+    } else {
+      let crownMain = '#ffb7c5';
+      let crownLight = '#ffdde6';
+      if (pal.eveningFactor > 0.45) {
+        crownMain = tr.type === 'maple' ? '#e55039' : '#f0932b';
+        crownLight = '#f6b93b';
+      } else if (pal.noonFactor > 0.55 && tr.type === 'maple') {
+        crownMain = '#58b355';
+        crownLight = '#82db79';
+      } else if (pal.nightFactor > 0.5) {
+        crownMain = tr.type === 'sakura' ? '#c97b9c' : '#3a6b5c';
+        crownLight = tr.type === 'sakura' ? '#eda6c4' : '#538d7b';
+      }
+
+      c.fillStyle = crownMain;
+      c.beginPath();
+      c.arc(-10 + sway, -28, 14, 0, Math.PI * 2);
+      c.arc(10 + sway, -27, 13, 0, Math.PI * 2);
+      c.arc(sway, -37, 16, 0, Math.PI * 2);
+      c.fill();
+
+      c.fillStyle = crownLight;
+      c.beginPath();
+      c.arc(-4 + sway, -39, 9, 0, Math.PI * 2);
+      c.arc(7 + sway, -31, 7, 0, Math.PI * 2);
+      c.fill();
+    }
+    c.restore();
+  }
+
+  function drawFlower(c, fl) {
+    const sway = Math.sin(worldTime * 3.0 + fl.phase) * 2.5;
+    c.save();
+    c.translate(fl.x, fl.y);
+    c.strokeStyle = '#449d48';
+    c.lineWidth = 2;
+    c.beginPath();
+    c.moveTo(0, 0);
+    c.quadraticCurveTo(sway * 0.5, -fl.size, sway, -fl.size * 2.1);
+    c.stroke();
+
+    c.translate(sway, -fl.size * 2.1);
+    c.fillStyle = fl.color;
+    for (let k = 0; k < 5; k++) {
+      const a = (Math.PI * 2 * k) / 5;
+      c.beginPath();
+      c.arc(Math.cos(a) * fl.size * 0.52, Math.sin(a) * fl.size * 0.52, fl.size * 0.45, 0, Math.PI * 2);
+      c.fill();
+    }
+    c.fillStyle = '#ffd32a';
+    c.beginPath();
+    c.arc(0, 0, fl.size * 0.35, 0, Math.PI * 2);
+    c.fill();
+    c.restore();
+  }
+
+  function drawToriiGate(c, x, y, pal) {
+    c.save();
+    c.translate(x, y);
+    const lit = Math.max(pal.eveningFactor, pal.nightFactor);
+    if (lit > 0.15) {
+      const g = c.createRadialGradient(0, -40, 8, 0, -40, 74);
+      g.addColorStop(0, `rgba(255, 195, 100, ${0.42 * lit})`);
+      g.addColorStop(1, 'rgba(255, 180, 80, 0)');
+      c.fillStyle = g;
+      c.beginPath();
+      c.arc(0, -40, 74, 0, Math.PI * 2);
+      c.fill();
+    }
+
+    c.fillStyle = '#2d3436';
+    c.fillRect(-30, -7, 11, 7);
+    c.fillRect(19, -7, 11, 7);
+
+    c.fillStyle = '#d63031';
+    c.fillRect(-28, -68, 8, 62);
+    c.fillRect(20, -68, 8, 62);
+    c.fillRect(-36, -54, 72, 6);
+
+    c.fillStyle = '#2d3436';
+    c.fillRect(-4, -67, 8, 13);
+    c.fillStyle = '#ffd32a';
+    c.fillRect(-2, -64, 4, 7);
+
+    c.fillStyle = '#d63031';
+    c.beginPath();
+    c.moveTo(-46, -74);
+    c.quadraticCurveTo(0, -67, 46, -74);
+    c.lineTo(43, -65);
+    c.quadraticCurveTo(0, -60, -43, -65);
+    c.closePath();
+    c.fill();
+
+    c.fillStyle = '#2d3436';
+    c.beginPath();
+    c.moveTo(-48, -77);
+    c.quadraticCurveTo(0, -70, 48, -77);
+    c.lineTo(46, -73);
+    c.quadraticCurveTo(0, -67, -46, -73);
+    c.closePath();
+    c.fill();
+
+    for (const sx of [-46, 46]) {
+      c.fillStyle = '#95a5a6';
+      c.fillRect(sx - 4, -14, 8, 14);
+      c.fillRect(sx - 7, -22, 14, 8);
+      c.beginPath();
+      c.moveTo(sx - 9, -22);
+      c.lineTo(sx, -29);
+      c.lineTo(sx + 9, -22);
+      c.closePath();
+      c.fill();
+      if (lit > 0.1) {
+        c.fillStyle = `rgba(255, 222, 120, ${0.4 + lit * 0.6})`;
+        c.fillRect(sx - 4, -20, 8, 5);
+      }
+    }
+    c.restore();
+  }
+
+  function drawPagoda(c, x, y, pal) {
+    c.save();
+    c.translate(x, y);
+    const lit = Math.max(pal.eveningFactor * 0.7, pal.nightFactor);
+    if (lit > 0.1) {
+      const g = c.createRadialGradient(0, -75, 10, 0, -75, 95);
+      g.addColorStop(0, `rgba(255, 204, 112, ${0.48 * lit})`);
+      g.addColorStop(1, 'rgba(255, 190, 90, 0)');
+      c.fillStyle = g;
+      c.beginPath();
+      c.arc(0, -75, 95, 0, Math.PI * 2);
+      c.fill();
+    }
+
+    c.fillStyle = '#b2bec3';
+    c.fillRect(-26, -10, 52, 10);
+
+    for (let t = 0; t < 5; t++) {
+      const by = -10 - t * 23;
+      const w = 36 - t * 3.6;
+      const rw = 52 - t * 4.6;
+      c.fillStyle = '#c0392b';
+      c.fillRect(-w * 0.5, by - 15, w, 15);
+
+      c.fillStyle = lit > 0.15 ? '#ffeaa7' : '#63221c';
+      c.fillRect(-w * 0.25, by - 11, 4, 7);
+      c.fillRect(w * 0.25 - 4, by - 11, 4, 7);
+
+      c.fillStyle = '#2d3436';
+      c.beginPath();
+      c.moveTo(-rw * 0.56, by - 16);
+      c.quadraticCurveTo(0, by - 11, rw * 0.56, by - 16);
+      c.lineTo(rw * 0.4, by - 23);
+      c.lineTo(-rw * 0.4, by - 23);
+      c.closePath();
+      c.fill();
+    }
+
+    c.strokeStyle = '#f9ca24';
+    c.lineWidth = 3;
+    c.beginPath();
+    c.moveTo(0, -125);
+    c.lineTo(0, -152);
+    c.stroke();
+    c.fillStyle = '#f9ca24';
+    c.beginPath();
+    c.arc(0, -144, 3.5, 0, Math.PI * 2);
+    c.fill();
+    c.restore();
+  }
+
+  function drawKoinobori(c, x, y) {
+    c.save();
+    c.translate(x, y);
+    c.strokeStyle = '#dfe6e9';
+    c.lineWidth = 3;
+    c.beginPath();
+    c.moveTo(0, 0);
+    c.lineTo(0, -82);
+    c.stroke();
+    c.fillStyle = '#ffd32a';
+    c.beginPath();
+    c.arc(0, -84, 5, 0, Math.PI * 2);
+    c.fill();
+
+    const carps = [
+      { dy: -72, len: 42, col: '#2d3436' },
+      { dy: -54, len: 35, col: '#eb4d4b' },
+      { dy: -38, len: 28, col: '#0984e3' }
+    ];
+    carps.forEach((cp, idx) => {
+      const wave = Math.sin(worldTime * 5 + idx) * 4;
+      c.fillStyle = cp.col;
+      c.beginPath();
+      c.moveTo(2, cp.dy - 6);
+      c.quadraticCurveTo(cp.len * 0.5, cp.dy - 9 + wave, cp.len, cp.dy - 4 + wave);
+      c.lineTo(cp.len - 6, cp.dy + wave);
+      c.lineTo(cp.len, cp.dy + 5 + wave);
+      c.quadraticCurveTo(cp.len * 0.5, cp.dy + 8 + wave, 2, cp.dy + 6);
+      c.closePath();
+      c.fill();
+      c.fillStyle = '#ffffff';
+      c.beginPath();
+      c.arc(9, cp.dy - 1, 2.5, 0, Math.PI * 2);
+      c.fill();
+    });
+    c.restore();
+  }
+
+  function drawRailwayAndTrain(c, pal) {
+    const ty = train.y;
+    c.fillStyle = pal.nightFactor > 0.5 ? '#485460' : '#b2bec3';
+    c.fillRect(0, ty - 2, VW, 7);
+    c.fillStyle = pal.nightFactor > 0.5 ? '#2f3640' : '#95a5a6';
+    for (let px = 20; px < VW; px += 48) {
+      c.fillRect(px, ty + 4, 8, 8);
+    }
+
+    if (!train.active) return;
+
+    const carW = 68;
+    const carH = 22;
+    const gap = 6;
+    const baseLeft = train.dir > 0 ? train.x - (carW * 3 + gap * 2) : train.x;
+
+    let bodyCol = '#2ecc71';
+    let stripeCol = '#fff9e6';
+    if (train.style === 1) { bodyCol = '#0984e3'; stripeCol = '#ffffff'; }
+    if (train.style === 2) { bodyCol = '#e17055'; stripeCol = '#ffeaa7'; }
+    if (train.style === 3) { bodyCol = '#341f97'; stripeCol = '#ffd32a'; }
+
+    const winLit = pal.nightFactor > 0.2 || pal.eveningFactor > 0.3;
+
+    for (let i = 0; i < 3; i++) {
+      const cx = baseLeft + i * (carW + gap);
+      const cy = ty - carH - 2;
+      c.fillStyle = bodyCol;
+      roundRectPath(c, cx, cy, carW, carH, 6);
+      c.fill();
+      c.fillStyle = stripeCol;
+      c.fillRect(cx + 2, cy + 12, carW - 4, 4);
+      c.fillStyle = winLit ? '#fff3a1' : '#dff9fb';
+      for (let w = 0; w < 4; w++) {
+        c.fillRect(cx + 8 + w * 14, cy + 4, 10, 6);
+      }
+      c.fillStyle = '#2d3436';
+      c.beginPath();
+      c.arc(cx + 14, ty - 2, 3, 0, Math.PI * 2);
+      c.arc(cx + carW - 14, ty - 2, 3, 0, Math.PI * 2);
+      c.fill();
+    }
+
+    if (winLit) {
+      const headX = train.dir > 0 ? baseLeft + carW * 3 + gap * 2 : baseLeft;
+      c.fillStyle = 'rgba(255, 246, 170, 0.38)';
+      c.beginPath();
+      c.moveTo(headX, ty - 12);
+      c.lineTo(headX + train.dir * 65, ty - 24);
+      c.lineTo(headX + train.dir * 65, ty);
+      c.closePath();
+      c.fill();
+    }
+  }
+
+  function drawLakeAndReflections(c, pal, fujiScale) {
+    const lakeY = 466;
+    const lakeH = 88;
+
+    const lgrad = c.createLinearGradient(0, lakeY, 0, lakeY + lakeH);
+    lgrad.addColorStop(0, pal.lakeTop);
+    lgrad.addColorStop(1, pal.lakeBot);
+    c.fillStyle = lgrad;
+    c.fillRect(0, lakeY, VW, lakeH);
+
+    c.save();
+    c.beginPath();
+    c.rect(0, lakeY, VW, lakeH);
+    c.clip();
+
+    // Inverted Lake Reflection of Hero Fuji (逆さ富士)
+    const refScale = fujiScale * 0.68;
+    const slices = 14;
+    const refH = Math.min(78, 82 * refScale);
+    const refAlpha = fuji.y < 590 ? 0.48 : 0.24;
+
+    c.save();
+    c.globalAlpha = refAlpha;
+    for (let s = 0; s < slices; s++) {
+      const t0 = s / slices;
+      const t1 = (s + 1) / slices;
+      const sy0 = lakeY + 5 + t0 * refH;
+      const sy1 = lakeY + 5 + t1 * refH;
+      const waveX = Math.sin(worldTime * 3.4 + s * 0.75) * (2.0 + s * 0.35);
+
+      const w0 = lerp(80 * refScale, 20 * refScale, t0);
+      const w1 = lerp(80 * refScale, 20 * refScale, t1);
+
+      c.fillStyle = t0 > 0.62 ? pal.snow : pal.fujiBody;
+      c.beginPath();
+      c.moveTo(fuji.x - w0 + waveX, sy0);
+      c.lineTo(fuji.x + w0 + waveX, sy0);
+      c.lineTo(fuji.x + w1 + waveX, sy1);
+      c.lineTo(fuji.x - w1 + waveX, sy1);
+      c.closePath();
+      c.fill();
+    }
+    c.restore();
+
+    const lit = Math.max(pal.eveningFactor, pal.nightFactor);
+    if (lit > 0.15) {
+      for (let r = 0; r < 6; r++) {
+        const wy = lakeY + 10 + r * 11;
+        const wx = Math.sin(worldTime * 4 + r) * 5;
+        c.fillStyle = `rgba(255, 200, 110, ${0.28 * lit})`;
+        c.fillRect(1002 + wx, wy, 28 - r * 3, 3);
+        c.fillRect(172 - wx, wy, 24 - r * 2.5, 3);
+      }
+    }
+
+    c.fillStyle = 'rgba(255, 255, 255, 0.22)';
+    for (let i = 0; i < 18; i++) {
+      const rx = ((i * 97 + worldTime * 12) % (VW - 40)) + 20;
+      const ry = lakeY + 10 + (i * 19) % (lakeH - 18);
+      const rw = 16 + Math.sin(worldTime * 2.5 + i) * 7;
+      c.fillRect(rx, ry, rw, 2);
+    }
+
+    if (pal.noonFactor > 0.05) {
+      c.save();
+      c.globalAlpha = pal.noonFactor;
+      drawSwanBoat(c, swanBoat.x, swanBoat.y, swanBoat.dir);
+      c.restore();
+    }
+
+    if (pal.eveningFactor > 0.08) {
+      c.save();
+      c.globalAlpha = pal.eveningFactor;
+      for (const fl of floatingLanterns) {
+        const lx = fl.x + Math.sin(worldTime * 0.8 + fl.phase) * 14;
+        const ly = fl.y + Math.cos(worldTime * 1.4 + fl.phase) * 3;
+        c.fillStyle = 'rgba(255, 210, 110, 0.45)';
+        c.beginPath();
+        c.arc(lx, ly, 14, 0, Math.PI * 2);
+        c.fill();
+        c.fillStyle = '#5c3c24';
+        c.fillRect(lx - 7, ly + 2, 14, 3);
+        c.fillStyle = '#fff3b0';
+        c.fillRect(lx - 5, ly - 7, 10, 9);
+      }
+      c.restore();
+    }
+
+    c.restore();
+
+    c.fillStyle = pal.nightFactor > 0.5 ? '#2d4a4d' : '#6ab04c';
+    c.fillRect(0, lakeY - 3, VW, 5);
+  }
+
+  function drawSwanBoat(c, x, y, dir) {
+    c.save();
+    c.translate(x, y);
+    c.scale(dir, 1);
+    c.fillStyle = '#ffffff';
+    c.beginPath();
+    c.moveTo(-20, 4);
+    c.quadraticCurveTo(0, 12, 20, 4);
+    c.lineTo(16, -4);
+    c.lineTo(-16, -4);
+    c.closePath();
+    c.fill();
+    c.lineWidth = 5;
+    c.strokeStyle = '#ffffff';
+    c.lineCap = 'round';
+    c.beginPath();
+    c.moveTo(13, -3);
+    c.quadraticCurveTo(20, -14, 15, -20);
+    c.stroke();
+    c.fillStyle = '#ff9f43';
+    c.beginPath();
+    c.moveTo(17, -20); c.lineTo(24, -18); c.lineTo(17, -16);
+    c.closePath();
+    c.fill();
+    c.restore();
+  }
+
+  function drawObservationDeck(c, pal) {
+    // Stone promenade border
+    c.fillStyle = pal.nightFactor > 0.5 ? '#45485c' : '#9c8275';
+    c.fillRect(0, 554, VW, 16);
+
+    // Warm bright boardwalk plaza (spacious 162px deep stage for tourists & Hero Fuji!)
+    const deckGrad = c.createLinearGradient(0, 570, 0, WORLD_H);
+    deckGrad.addColorStop(0, pal.nightFactor > 0.5 ? '#584742' : '#deb892');
+    deckGrad.addColorStop(1, pal.nightFactor > 0.5 ? '#40332f' : '#c3976e');
+    c.fillStyle = deckGrad;
+    c.fillRect(0, 570, VW, WORLD_H - 570);
+
+    c.strokeStyle = 'rgba(60, 35, 20, 0.16)';
+    c.lineWidth = 2;
+    for (let py = 596; py < WORLD_H; py += 28) {
+      c.beginPath();
+      c.moveTo(0, py);
+      c.lineTo(VW, py);
+      c.stroke();
+    }
+
+    // Wooden Railing
+    c.fillStyle = pal.nightFactor > 0.5 ? '#2f2421' : '#795548';
+    for (let rx = 30; rx < VW; rx += 96) {
+      c.fillRect(rx, 530, 8, 40);
+      if (pal.nightFactor > 0.2 || pal.eveningFactor > 0.35) {
+        c.fillStyle = '#ffeaa7';
+        c.beginPath();
+        c.arc(rx + 4, 529, 4.5, 0, Math.PI * 2);
+        c.fill();
+        c.fillStyle = pal.nightFactor > 0.5 ? '#2f2421' : '#795548';
+      }
+    }
+    c.fillRect(0, 534, VW, 6);
+    c.fillRect(0, 548, VW, 4);
+
+    for (const fl of flowers) {
+      if (fl.onDeck) drawFlower(c, fl);
+    }
+  }
+
+  function drawTouristGroup(c, g) {
+    const isPosing = g.state === 'COUNTDOWN' || g.state === 'FLASH';
+    const walkBob = (g.state === 'ENTER' || g.state === 'LEAVE')
+      ? Math.abs(Math.sin(g.walkPhase)) * 4.5
+      : (g.reaction === 'happy' ? Math.abs(Math.sin(worldTime * 10)) * 5 : 0);
+
+    for (const m of g.arch.members) {
+      // Leave an inviting center gap when posing so Hero Fuji can shamelessly squeeze right between them!
+      const poseSpread = isPosing ? Math.sign(m.dx || -1) * 14 : 0;
+      const jumpPose = (isPosing && m.pose === 'jump') ? Math.abs(Math.sin(worldTime * 9)) * 9 : 0;
+      const mx = g.x + m.dx + poseSpread;
+      const my = g.y - walkBob - jumpPose;
+
+      if (m.isDog) {
+        drawShibaDog(c, mx, my, g.reaction === 'halfsmile');
+      } else {
+        drawPerson(c, mx, my, m, isPosing, g.reaction);
+      }
+    }
+
+    // Tripod Self-Timer Camera when posing
+    if (isPosing) {
+      const tx = g.x;
+      const ty = g.y + 30;
+      c.strokeStyle = '#636e72';
+      c.lineWidth = 2.5;
+      c.beginPath();
+      c.moveTo(tx, ty - 18); c.lineTo(tx - 10, ty);
+      c.moveTo(tx, ty - 18); c.lineTo(tx + 10, ty);
+      c.moveTo(tx, ty - 18); c.lineTo(tx, ty + 2);
+      c.stroke();
+
+      c.fillStyle = '#2d3436';
+      roundRectPath(c, tx - 11, ty - 29, 22, 14, 3);
+      c.fill();
+      c.fillStyle = '#74b9ff';
+      c.beginPath();
+      c.arc(tx, ty - 22, 4.5, 0, Math.PI * 2);
+      c.fill();
+    }
+
+    if (g.emoteTimer > 0 && g.emote) {
+      const ey = g.y - 98 - Math.sin(worldTime * 5) * 4;
+      drawEmoteBubble(c, g.x, ey, g.emote);
+    }
+  }
+
+  function drawPerson(c, x, y, m, isPosing, reaction) {
+    c.save();
+    c.translate(x, y);
+    const h = m.h;
+
+    // Subtle ground shadow
+    c.fillStyle = 'rgba(0,0,0,0.16)';
+    c.beginPath();
+    c.ellipse(0, 2, 14, 4, 0, 0, Math.PI * 2);
+    c.fill();
+
+    // Backpack (for solo hiker)
+    if (m.backpack) {
+      c.fillStyle = '#6ab04c';
+      roundRectPath(c, -17, -h * 0.62, 10, h * 0.38, 4);
+      c.fill();
+    }
+
+    // Legs
+    c.strokeStyle = '#2d3436';
+    c.lineWidth = 4.8;
+    c.lineCap = 'round';
+    c.beginPath();
+    c.moveTo(-5, -14); c.lineTo(-5, 0);
+    c.moveTo(5, -14);  c.lineTo(5, 0);
+    c.stroke();
+
+    // Outfit / Torso
+    c.fillStyle = m.body;
+    c.beginPath();
+    c.moveTo(-14, -12);
+    c.quadraticCurveTo(-12, -h * 0.62, -7.5, -h * 0.62);
+    c.lineTo(7.5, -h * 0.62);
+    c.quadraticCurveTo(12, -h * 0.62, 14, -12);
+    c.closePath();
+    c.fill();
+
+    if (m.kimono) {
+      c.fillStyle = '#ffeaa7';
+      c.fillRect(-11.5, -h * 0.42, 23, 6.5);
+    }
+
+    // Varied Pose Arms & Props!
+    c.strokeStyle = m.body;
+    c.lineWidth = 5.2;
+    c.lineCap = 'round';
+    if (isPosing) {
+      if (m.pose === 'heartL') {
+        c.beginPath();
+        c.moveTo(-9, -h * 0.52); c.lineTo(-15, -h * 0.34);
+        c.moveTo(9, -h * 0.52);  c.quadraticCurveTo(22, -h * 0.85, 14, -h * 0.92);
+        c.stroke();
+      } else if (m.pose === 'heartR') {
+        c.beginPath();
+        c.moveTo(9, -h * 0.52);  c.lineTo(15, -h * 0.34);
+        c.moveTo(-9, -h * 0.52); c.quadraticCurveTo(-22, -h * 0.85, -14, -h * 0.92);
+        c.stroke();
+      } else if (m.pose === 'flag') {
+        c.beginPath();
+        c.moveTo(-9, -h * 0.52); c.lineTo(-14, -h * 0.32);
+        c.moveTo(9, -h * 0.52);  c.lineTo(19, -h * 0.72);
+        c.stroke();
+        // Little tour guide flag!
+        c.strokeStyle = '#dfe6e9';
+        c.lineWidth = 2.2;
+        c.beginPath();
+        c.moveTo(19, -h * 0.70); c.lineTo(19, -h * 1.05);
+        c.stroke();
+        c.fillStyle = '#ff7675';
+        c.beginPath();
+        c.moveTo(19, -h * 1.05); c.lineTo(34, -h * 0.97); c.lineTo(19, -h * 0.90);
+        c.closePath();
+        c.fill();
+      } else if (m.pose === 'pole') {
+        c.beginPath();
+        c.moveTo(-9, -h * 0.52); c.lineTo(-18, -h * 0.76);
+        c.moveTo(9, -h * 0.52);  c.lineTo(17, -h * 0.45);
+        c.stroke();
+        // Trekking pole
+        c.strokeStyle = '#b2bec3';
+        c.lineWidth = 2.4;
+        c.beginPath();
+        c.moveTo(17, -h * 0.58); c.lineTo(19, 0);
+        c.stroke();
+      } else if (m.pose === 'fan') {
+        c.beginPath();
+        c.moveTo(-9, -h * 0.52); c.lineTo(-14, -h * 0.34);
+        c.moveTo(9, -h * 0.52);  c.lineTo(16, -h * 0.66);
+        c.stroke();
+        // Folding fan (Sensu)
+        c.fillStyle = '#ffeaa7';
+        c.beginPath();
+        c.moveTo(16, -h * 0.66);
+        c.arc(16, -h * 0.66, 11, -Math.PI * 0.85, -Math.PI * 0.15);
+        c.closePath();
+        c.fill();
+      } else if (m.pose === 'lantern') {
+        c.beginPath();
+        c.moveTo(-9, -h * 0.52); c.lineTo(-14, -h * 0.34);
+        c.moveTo(9, -h * 0.52);  c.lineTo(18, -h * 0.64);
+        c.stroke();
+        // Glowing festival chochin lantern!
+        c.fillStyle = '#ff9f43';
+        c.beginPath();
+        c.ellipse(19, -h * 0.50, 6, 8, 0, 0, Math.PI * 2);
+        c.fill();
+        c.fillStyle = '#fff9c4';
+        c.beginPath();
+        c.arc(19, -h * 0.50, 3.5, 0, Math.PI * 2);
+        c.fill();
+      } else if (m.pose === 'wave') {
+        c.beginPath();
+        c.moveTo(-9, -h * 0.52); c.lineTo(-18, -h * 0.78);
+        c.moveTo(9, -h * 0.52);  c.lineTo(14, -h * 0.32);
+        c.stroke();
+      } else {
+        // Cheer / V-sign both arms up
+        c.beginPath();
+        c.moveTo(-9, -h * 0.52); c.lineTo(-19, -h * 0.76);
+        c.moveTo(9, -h * 0.52);  c.lineTo(19, -h * 0.76);
+        c.stroke();
+      }
+    } else {
+      c.beginPath();
+      c.moveTo(-9, -h * 0.52); c.lineTo(-14, -h * 0.30);
+      c.moveTo(9, -h * 0.52);  c.lineTo(14, -h * 0.30);
+      c.stroke();
+    }
+
+    // Head & Hair
+    const hy = -h * 0.78;
+    c.fillStyle = '#ffe0bd';
+    c.beginPath();
+    c.arc(0, hy, 13, 0, Math.PI * 2);
+    c.fill();
+
+    c.fillStyle = m.hair;
+    c.beginPath();
+    c.arc(0, hy - 3, 13.5, Math.PI * 1.05, Math.PI * -0.05);
+    c.fill();
+
+    // Distinct Hats & Headgear for the 8 Groups!
+    if (m.hat === 'cap' || m.hat === 'yellowcap') {
+      c.fillStyle = '#ffd32a';
+      c.beginPath();
+      c.arc(0, hy - 4, 13, Math.PI, 0);
+      c.fill();
+      c.fillRect(-14, hy - 5, 28, 3);
+    } else if (m.hat === 'visor') {
+      c.fillStyle = '#ffffff';
+      c.fillRect(-14, hy - 7, 28, 4);
+    } else if (m.hat === 'safari') {
+      c.fillStyle = '#c89f7c';
+      c.beginPath();
+      c.ellipse(0, hy - 7, 19, 4.5, 0, 0, Math.PI * 2);
+      c.arc(0, hy - 7, 11, Math.PI, 0);
+      c.fill();
+    } else if (m.hat === 'straw') {
+      c.fillStyle = '#f6e58d';
+      c.beginPath();
+      c.ellipse(0, hy - 8, 18.5, 4.5, 0, 0, Math.PI * 2);
+      c.fill();
+    } else if (m.hat === 'ribbon' || m.hat === 'flower' || m.hat === 'kanzashi') {
+      c.fillStyle = m.hat === 'kanzashi' ? '#ff9ff3' : '#ff7675';
+      c.beginPath();
+      c.arc(10, hy - 10, 4.8, 0, Math.PI * 2);
+      c.fill();
+    } else if (m.hat === 'beret') {
+      c.fillStyle = '#eb4d4b';
+      c.beginPath();
+      c.ellipse(-2, hy - 11, 13.5, 5.5, -0.15, 0, Math.PI * 2);
+      c.fill();
+    } else if (m.hat === 'helmetR' || m.hat === 'helmetB') {
+      c.fillStyle = m.hat === 'helmetR' ? '#ff4757' : '#1e90ff';
+      c.beginPath();
+      c.arc(0, hy - 4, 14, Math.PI, 0);
+      c.fill();
+      c.strokeStyle = '#ffffff';
+      c.lineWidth = 2;
+      c.beginPath();
+      c.moveTo(-8, hy - 12); c.lineTo(8, hy - 12);
+      c.stroke();
+    } else if (m.hat === 'starband') {
+      drawStarShape(c, -7, hy - 16, 4.5, '#ffd32a');
+      drawStarShape(c,  7, hy - 16, 4.5, '#ffd32a');
+    } else if (m.hat === 'foxmask') {
+      c.fillStyle = '#ffffff';
+      c.beginPath();
+      c.arc(10, hy - 9, 6, 0, Math.PI * 2);
+      c.fill();
+      c.fillStyle = '#eb4d4b';
+      c.beginPath();
+      c.arc(10, hy - 9, 2.2, 0, Math.PI * 2);
+      c.fill();
+    }
+
+    // Face
+    c.strokeStyle = '#2d3436';
+    c.fillStyle = '#2d3436';
+    c.lineWidth = 1.8;
+    if (reaction === 'halfsmile') {
+      c.beginPath();
+      c.moveTo(-6, hy - 1); c.lineTo(-2, hy - 1);
+      c.moveTo(2, hy - 1);  c.lineTo(6, hy - 1);
+      c.stroke();
+      c.beginPath();
+      c.moveTo(-3, hy + 5); c.lineTo(4, hy + 3);
+      c.stroke();
+    } else if (isPosing || reaction === 'happy') {
+      c.beginPath();
+      c.arc(-4.5, hy, 2.5, Math.PI, 0);
+      c.stroke();
+      c.beginPath();
+      c.arc(4.5, hy, 2.5, Math.PI, 0);
+      c.stroke();
+      c.fillStyle = '#ff7675';
+      c.beginPath();
+      c.arc(0, hy + 4, 3.2, 0, Math.PI);
+      c.fill();
+    } else {
+      c.beginPath();
+      c.arc(-4.2, hy, 1.7, 0, Math.PI * 2);
+      c.arc(4.2, hy, 1.7, 0, Math.PI * 2);
+      c.fill();
+      c.beginPath();
+      c.arc(0, hy + 3.5, 2.8, 0.15, Math.PI - 0.15);
+      c.stroke();
+    }
+
+    c.restore();
+  }
+
+  function drawShibaDog(c, x, y, halfSmile) {
+    c.save();
+    c.translate(x, y);
+    c.fillStyle = '#e17055';
+    c.beginPath();
+    c.ellipse(0, -10, 12, 8, 0, 0, Math.PI * 2);
+    c.fill();
+    c.fillRect(-9, -6, 3.5, 6);
+    c.fillRect(5.5, -6, 3.5, 6);
+    c.beginPath();
+    c.arc(-8, -19, 8.5, 0, Math.PI * 2);
+    c.fill();
+    c.beginPath();
+    c.moveTo(-15, -24); c.lineTo(-12, -31); c.lineTo(-8, -25);
+    c.moveTo(-7, -25);  c.lineTo(-3, -31);  c.lineTo(-1, -24);
+    c.fill();
+    c.strokeStyle = '#e17055';
+    c.lineWidth = 4;
+    c.beginPath();
+    c.arc(12, -16, 4.5, -0.5, Math.PI * 1.1);
+    c.stroke();
+    c.fillStyle = '#fff5e6';
+    c.beginPath();
+    c.arc(-8, -17, 5, 0, Math.PI);
+    c.fill();
+    c.fillStyle = '#2d3436';
+    if (halfSmile) {
+      c.fillRect(-12, -21, 3, 1.5);
+      c.fillRect(-6, -21, 3, 1.5);
+    } else {
+      c.beginPath();
+      c.arc(-10.5, -20, 1.4, 0, Math.PI * 2);
+      c.arc(-5.5, -20, 1.4, 0, Math.PI * 2);
+      c.fill();
+    }
+    c.restore();
+  }
+
+  function drawEmoteBubble(c, x, y, kind) {
+    c.save();
+    c.translate(x, y);
+    c.fillStyle = 'rgba(255, 255, 255, 0.92)';
+    c.beginPath();
+    c.arc(0, 0, 14, 0, Math.PI * 2);
+    c.fill();
+    c.beginPath();
+    c.moveTo(-4, 12); c.lineTo(0, 18); c.lineTo(4, 12);
+    c.fill();
+
+    if (kind === 'heart') {
+      c.fillStyle = '#ff6b81';
+      c.beginPath();
+      c.arc(-3.5, -2, 3.8, 0, Math.PI * 2);
+      c.arc(3.5, -2, 3.8, 0, Math.PI * 2);
+      c.moveTo(-7, -0.5); c.lineTo(0, 7); c.lineTo(7, -0.5);
+      c.fill();
+    } else if (kind === 'star') {
+      drawStarShape(c, 0, 0, 7, '#f9ca24');
+    } else if (kind === 'note') {
+      c.fillStyle = '#0984e3';
+      c.beginPath();
+      c.arc(-3, 4, 3.5, 0, Math.PI * 2);
+      c.fill();
+      c.fillRect(-0.5, -6, 2.5, 10);
+      c.fillRect(-0.5, -6, 6, 3);
+    } else if (kind === 'laugh') {
+      c.strokeStyle = '#ff9f43';
+      c.lineWidth = 2.4;
+      c.lineCap = 'round';
+      c.beginPath();
+      c.arc(-4, -1, 3, Math.PI, 0);
+      c.stroke();
+      c.beginPath();
+      c.arc(4, -1, 3, Math.PI, 0);
+      c.stroke();
+      c.beginPath();
+      c.arc(0, 3, 4, 0, Math.PI);
+      c.stroke();
+    }
+    c.restore();
+  }
+
+  // =========================================================
+  // Overlays, In-Scene Growth Stars, Camera Viewfinder & Slim Gallery Strip
+  // =========================================================
+  function renderScene() {
+    const pal = getPalette(worldTime);
+
+    renderWorld(wctx, pal);
+
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    ctx.drawImage(worldCanvas, 0, 0);
+
+    // 1. Subtle "Drag Me!" pulsing ring under Hero Fuji before first touch (zero text!)
+    if (!fuji.hasBeenDragged) {
+      const pulse = 0.75 + 0.25 * Math.sin(worldTime * 4.5);
+      ctx.save();
+      ctx.strokeStyle = `rgba(255, 240, 150, ${0.75 * pulse})`;
+      ctx.lineWidth = 4;
+      ctx.setLineDash([10, 8]);
+      ctx.beginPath();
+      ctx.ellipse(fuji.x, fuji.y + 4, 92 * pulse, 24 * pulse, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
+
+    // 2. In-Scene Growth Star Halo right above Hero Fuji (shows 0..3 progress directly on Fuji in the scene!)
+    drawInSceneFujiGrowthHalo(ctx);
+
+    // 3. Touch Ripple
+    if (pointer.rippleAlpha > 0.01) {
+      ctx.save();
+      ctx.strokeStyle = `rgba(255, 255, 255, ${pointer.rippleAlpha * 0.75})`;
+      ctx.lineWidth = 3;
+      const rr = 14 + (1 - pointer.rippleAlpha) * 26;
+      ctx.beginPath();
+      ctx.ellipse(pointer.rippleX, pointer.rippleY, rr, rr * 0.5, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // 4. Active Camera Viewfinder Frame & 3 Countdown Dots
+    for (const g of touristGroups) {
+      if (g.frame) drawCameraFrameOverlay(ctx, g.frame);
+    }
+
+    // 5. Slim Light-Wood Photo Collection Strip (Large Single-Row Thumbnails!)
+    drawSlimBottomGallery(ctx);
+
+    // 6. Top-Left Time Dial & Top-Right Sound Toggle (Clean, non-confusing, zero text!)
+    drawCleanTopControls(ctx);
+
+    // 7. Flying Photos, Growth Pips & Sparkles
+    drawFlyingEffects(ctx);
+
+    // 8. Tap-to-Zoom Lightbox
+    if (zoomPhoto) drawLightboxZoom(ctx, zoomPhoto);
+
+    ctx.restore();
+  }
+
+  function drawInSceneFujiGrowthHalo(c) {
+    // Only show outside shutter flash so snapshots stay clean, while player always sees Fuji's 3-star growth chain right above Fuji!
+    const fScale = getFujiRenderScale(fuji.y);
+    const topY = fuji.y - (136 * fScale) - 18;
+    if (fuji.goodProgress === 0 && fuji.growCelebrationTimer <= 0) return;
+
+    c.save();
+    for (let i = 0; i < 3; i++) {
+      const sx = fuji.x + (i - 1) * 24;
+      const sy = topY + Math.abs(i - 1) * 4;
+      const lit = i < fuji.goodProgress || fuji.growCelebrationTimer > 0;
+      if (lit) {
+        drawStarShape(c, sx, sy, 9.5, '#ffd32a');
+        drawStarShape(c, sx, sy, 4.8, '#fffde7');
+      } else {
+        c.strokeStyle = 'rgba(255, 255, 255, 0.65)';
+        c.fillStyle = 'rgba(20, 30, 50, 0.28)';
+        c.lineWidth = 2;
+        c.beginPath();
+        c.arc(sx, sy, 6.5, 0, Math.PI * 2);
+        c.fill();
+        c.stroke();
+      }
+    }
+    c.restore();
+  }
+
+  function drawCameraFrameOverlay(c, fr) {
+    c.save();
+
+    c.strokeStyle = fr.sweetGlow > 0.2
+      ? `rgba(255, 226, 95, ${0.5 + fr.sweetGlow * 0.45})`
+      : 'rgba(255, 255, 255, 0.45)';
+    c.lineWidth = 1.6;
+    c.setLineDash([6, 6]);
+    c.beginPath();
+    c.moveTo(fr.x + fr.w / 3, fr.y); c.lineTo(fr.x + fr.w / 3, fr.y + fr.h);
+    c.moveTo(fr.x + (fr.w * 2) / 3, fr.y); c.lineTo(fr.x + (fr.w * 2) / 3, fr.y + fr.h);
+    c.moveTo(fr.x, fr.y + fr.h / 3); c.lineTo(fr.x + fr.w, fr.y + fr.h / 3);
+    c.moveTo(fr.x, fr.y + (fr.h * 2) / 3); c.lineTo(fr.x + fr.w, fr.y + (fr.h * 2) / 3);
+    c.stroke();
+    c.setLineDash([]);
+
+    const pulse = 0.85 + 0.15 * Math.sin(worldTime * 6);
+    for (const sp of fr.spots) {
+      c.strokeStyle = fr.sweetGlow > 0.3
+        ? 'rgba(255, 220, 70, 0.9)'
+        : (sp.primary ? 'rgba(255, 255, 255, 0.7)' : 'rgba(255, 255, 255, 0.38)');
+      c.lineWidth = sp.primary ? 2.8 : 1.8;
+      c.beginPath();
+      c.arc(sp.x, sp.y, (sp.primary ? 22 : 13) * pulse, 0, Math.PI * 2);
+      c.stroke();
+    }
+
+    c.strokeStyle = fr.sweetGlow > 0.2 ? '#ffd32a' : 'rgba(255, 255, 255, 0.9)';
+    c.lineWidth = fr.sweetGlow > 0.2 ? 4.5 : 3;
+    roundRectPath(c, fr.x, fr.y, fr.w, fr.h, 10);
+    c.stroke();
+
+    const bl = 26;
+    c.strokeStyle = fr.sweetGlow > 0.2 ? '#fff200' : '#ffffff';
+    c.lineWidth = 5.5;
+    c.lineCap = 'round';
+    const corners = [
+      [fr.x, fr.y + bl, fr.x, fr.y, fr.x + bl, fr.y],
+      [fr.x + fr.w - bl, fr.y, fr.x + fr.w, fr.y, fr.x + fr.w, fr.y + bl],
+      [fr.x, fr.y + fr.h - bl, fr.x, fr.y + fr.h, fr.x + bl, fr.y + fr.h],
+      [fr.x + fr.w - bl, fr.y + fr.h, fr.x + fr.w, fr.y + fr.h, fr.x + fr.w, fr.y + fr.h - bl]
+    ];
+    for (const cn of corners) {
+      c.beginPath();
+      c.moveTo(cn[0], cn[1]); c.lineTo(cn[2], cn[3]); c.lineTo(cn[4], cn[5]);
+      c.stroke();
+    }
+
+    // 3 Glowing Countdown Circles
+    const barCX = fr.x + fr.w * 0.5;
+    const barCY = Math.max(28, fr.y - 24);
+    c.fillStyle = 'rgba(20, 25, 40, 0.54)';
+    roundRectPath(c, barCX - 64, barCY - 17, 128, 34, 17);
+    c.fill();
+
+    for (let i = 0; i < 3; i++) {
+      const cx = barCX - 36 + i * 36;
+      const lit = (3 - i) <= fr.dotsRemaining;
+      if (lit) {
+        const isCurrent = (3 - i) === fr.dotsRemaining && fr.windup <= 0;
+        const r = isCurrent ? (10.5 + Math.sin(worldTime * 12) * 1.8) : 9.5;
+        const g = c.createRadialGradient(cx, barCY, 2, cx, barCY, r * 1.8);
+        g.addColorStop(0, '#fff9c4');
+        g.addColorStop(0.55, '#ffd32a');
+        g.addColorStop(1, 'rgba(255, 211, 42, 0)');
+        c.fillStyle = g;
+        c.beginPath();
+        c.arc(cx, barCY, r * 1.8, 0, Math.PI * 2);
+        c.fill();
+
+        c.fillStyle = '#fffde7';
+        c.beginPath();
+        c.arc(cx, barCY, r * 0.85, 0, Math.PI * 2);
+        c.fill();
+      } else {
+        c.strokeStyle = 'rgba(255, 255, 255, 0.35)';
+        c.lineWidth = 2;
+        c.beginPath();
+        c.arc(cx, barCY, 7.5, 0, Math.PI * 2);
+        c.stroke();
+      }
+    }
+
+    if (fr.flashAlpha > 0) {
+      c.fillStyle = `rgba(255, 255, 255, ${fr.flashAlpha})`;
+      roundRectPath(c, fr.x, fr.y, fr.w, fr.h, 10);
+      c.fill();
+    }
+
+    c.restore();
+  }
+
+  function drawSlimBottomGallery(c) {
+    // Cheerful, light warm-wood shelf (slim 108px strip instead of heavy dark 1/4 bar!)
+    const bg = c.createLinearGradient(0, BAR_Y, 0, VH);
+    bg.addColorStop(0, 'rgba(244, 226, 198, 0.95)');
+    bg.addColorStop(1, 'rgba(222, 196, 160, 0.97)');
+    c.fillStyle = bg;
+    c.fillRect(0, BAR_Y, VW, BAR_H);
+
+    c.fillStyle = '#b58b61';
+    c.fillRect(0, BAR_Y, VW, 3);
+
+    // 1. 8 Large Main Photo Thumbnails (90 x 84 each!)
+    for (let i = 0; i < MAIN_SLOTS; i++) {
+      const r = getMainSlotRect(i);
+      const photo = mainPhotos[i];
+      if (!photo) {
+        drawEmptyPhotoSlot(c, r.x, r.y, r.w, r.h, false);
+      } else {
+        const sc = photo.popScale || 1;
+        c.save();
+        c.translate(r.x + r.w * 0.5, r.y + r.h * 0.5);
+        c.scale(sc, sc);
+        drawFramedPhotoCard(c, -r.w * 0.5, -r.h * 0.5, r.w, r.h, photo);
+        c.restore();
+      }
+    }
+
+    // Subtle divider between standard snaps & Walking-Fuji snaps (NO mini-Fuji icon here so nothing confuses the main character!)
+    c.strokeStyle = 'rgba(130, 95, 60, 0.32)';
+    c.lineWidth = 2;
+    c.beginPath();
+    c.moveTo(786, BAR_Y + 14);
+    c.lineTo(786, VH - 14);
+    c.stroke();
+
+    // 2. 4 Large Walking-Fuji Thumbnails (72 x 84 each!) + 5-dot progress pips
+    for (let i = 0; i < VISIBLE_WALK_SLOTS; i++) {
+      const r = getWalkSlotRect(i);
+      const photo = walkPhotos[i];
+      if (!photo) {
+        drawEmptyPhotoSlot(c, r.x, r.y, r.w, r.h, true);
+      } else {
+        const sc = photo.popScale || 1;
+        c.save();
+        c.translate(r.x + r.w * 0.5, r.y + r.h * 0.5);
+        c.scale(sc, sc);
+        drawFramedPhotoCard(c, -r.w * 0.5, -r.h * 0.5, r.w, r.h, photo);
+        c.restore();
+      }
+    }
+
+    // 5 tiny vertical progress dots at x=1103 showing 5 walking photos -> Master Photo!
+    const cycleFill = (walkCount > 0 && walkCount % WALK_SLOTS === 0) ? 5 : (walkCount % WALK_SLOTS);
+    for (let d = 0; d < 5; d++) {
+      const lit = d < cycleFill;
+      c.fillStyle = lit ? '#00b894' : 'rgba(120, 90, 60, 0.25)';
+      c.beginPath();
+      c.arc(1103, BAR_Y + 26 + d * 14, 3.2, 0, Math.PI * 2);
+      c.fill();
+    }
+
+    // 3. Crowned Special Walking-Fuji Master Slot (80 x 88)
+    const mr = getMasterWalkSlotRect();
+    if (!specialWalkMaster) {
+      c.save();
+      c.fillStyle = 'rgba(255, 255, 255, 0.45)';
+      roundRectPath(c, mr.x, mr.y, mr.w, mr.h, 8);
+      c.fill();
+      c.strokeStyle = 'rgba(214, 158, 46, 0.55)';
+      c.lineWidth = 2.2;
+      c.setLineDash([5, 5]);
+      roundRectPath(c, mr.x, mr.y, mr.w, mr.h, 8);
+      c.stroke();
+      c.setLineDash([]);
+      drawCrownIcon(c, mr.x + mr.w * 0.5, mr.y + mr.h * 0.5, 0.55);
+      c.restore();
+    } else {
+      const sc = specialWalkMaster.popScale || 1;
+      c.save();
+      c.translate(mr.x + mr.w * 0.5, mr.y + mr.h * 0.5);
+      c.scale(sc, sc);
+      drawFramedPhotoCard(c, -mr.w * 0.5, -mr.h * 0.5, mr.w, mr.h, specialWalkMaster);
+      drawCrownIcon(c, 0, -mr.h * 0.5 - 2, 1);
+      c.restore();
+    }
+  }
+
+  function drawEmptyPhotoSlot(c, x, y, w, h, isFootprint) {
+    c.save();
+    c.fillStyle = 'rgba(255, 255, 255, 0.42)';
+    roundRectPath(c, x, y, w, h, 7);
+    c.fill();
+    c.strokeStyle = 'rgba(140, 105, 70, 0.28)';
+    c.lineWidth = 1.8;
+    c.setLineDash([5, 4]);
+    roundRectPath(c, x, y, w, h, 7);
+    c.stroke();
+    c.setLineDash([]);
+
+    const cx = x + w * 0.5;
+    const cy = y + h * 0.5;
+    c.fillStyle = 'rgba(140, 105, 70, 0.24)';
+    if (isFootprint) {
+      // Footprint icon (no tiny Fuji silhouette!)
+      c.beginPath();
+      c.ellipse(cx - 6, cy + 4, 4.5, 7.5, -0.15, 0, Math.PI * 2);
+      c.ellipse(cx + 6, cy - 4, 4.5, 7.5, 0.15, 0, Math.PI * 2);
+      c.fill();
+    } else {
+      // Simple camera frame corners icon
+      c.strokeStyle = 'rgba(140, 105, 70, 0.28)';
+      c.lineWidth = 2;
+      roundRectPath(c, cx - 14, cy - 10, 28, 20, 4);
+      c.stroke();
+      c.beginPath();
+      c.arc(cx, cy, 5, 0, Math.PI * 2);
+      c.stroke();
+    }
+    c.restore();
+  }
+
+  function drawFramedPhotoCard(c, x, y, w, h, photo) {
+    c.save();
+    const pad = Math.max(4, Math.min(7, w * 0.055));
+
+    c.shadowColor = 'rgba(60, 35, 15, 0.22)';
+    c.shadowBlur = 6;
+    c.shadowOffsetY = 2;
+
+    if (photo.isSpecialMaster) {
+      const rg = c.createLinearGradient(x, y, x + w, y + h);
+      rg.addColorStop(0, '#ffeaa7');
+      rg.addColorStop(0.35, '#fd79a8');
+      rg.addColorStop(0.7, '#74b9ff');
+      rg.addColorStop(1, '#ffd32a');
+      c.fillStyle = rg;
+    } else if (photo.tier === 'gold3' || photo.tier === 'gold2' || photo.tier === 'gold1') {
+      const gg = c.createLinearGradient(x, y, x + w, y + h);
+      gg.addColorStop(0, '#fff3a8');
+      gg.addColorStop(0.45, '#f6b93b');
+      gg.addColorStop(0.75, '#fff6c4');
+      gg.addColorStop(1, '#d68910');
+      c.fillStyle = gg;
+    } else if (photo.tier === 'walking') {
+      c.fillStyle = '#7bed9f';
+    } else {
+      c.fillStyle = '#ffffff';
+    }
+
+    roundRectPath(c, x, y, w, h, 7);
+    c.fill();
+
+    c.shadowBlur = 0;
+    c.shadowOffsetY = 0;
+
+    if (photo.tier === 'gold2' || photo.tier === 'gold3' || photo.isSpecialMaster) {
+      c.strokeStyle = '#fff9d6';
+      c.lineWidth = 2;
+      roundRectPath(c, x + 1.5, y + 1.5, w - 3, h - 3, 6);
+      c.stroke();
+    } else if (photo.tier === 'walking') {
+      c.strokeStyle = '#2ed573';
+      c.lineWidth = 2;
+      roundRectPath(c, x + 1, y + 1, w - 2, h - 2, 6);
+      c.stroke();
+    }
+
+    c.drawImage(photo.canvas, x + pad, y + pad, w - pad * 2, h - pad * 2);
+
+    if (photo.tier === 'gold1' || photo.tier === 'gold2' || photo.tier === 'gold3' || photo.isSpecialMaster) {
+      const starCount = photo.isSpecialMaster ? 4 : Math.min(4, Math.max(1, photo.specialCount));
+      const positions = [
+        [x + w - 7, y + 7],
+        [x + 7, y + 7],
+        [x + w - 7, y + h - 7],
+        [x + 7, y + h - 7]
+      ];
+      for (let s = 0; s < starCount; s++) {
+        drawStarShape(c, positions[s][0], positions[s][1], 5.2, '#fff9c4');
+      }
+    }
+
+    c.restore();
+  }
+
+  function drawCrownIcon(c, x, y, alpha = 1) {
+    c.save();
+    c.globalAlpha = alpha;
+    c.translate(x, y);
+    c.fillStyle = '#ffd32a';
+    c.strokeStyle = '#b7791f';
+    c.lineWidth = 1.6;
+    c.beginPath();
+    c.moveTo(-14, 7);
+    c.lineTo(-16, -6);
+    c.lineTo(-7, 0);
+    c.lineTo(0, -10);
+    c.lineTo(7, 0);
+    c.lineTo(16, -6);
+    c.lineTo(14, 7);
+    c.closePath();
+    c.fill();
+    c.stroke();
+    c.restore();
+  }
+
+  function drawCleanTopControls(c) {
+    // 1. Top-Left Time-of-Day Visual Dial (Morning -> Noon -> Evening -> Night)
+    c.save();
+    c.translate(44, 40);
+    c.fillStyle = 'rgba(20, 28, 48, 0.42)';
+    c.beginPath();
+    c.arc(0, 0, 26, 0, Math.PI * 2);
+    c.fill();
+
+    const segCols = ['#ffb7c5', '#54a0ff', '#ff9f43', '#341f97'];
+    for (let s = 0; s < 4; s++) {
+      const a0 = -Math.PI * 0.5 + s * (Math.PI * 0.5);
+      c.fillStyle = segCols[s];
+      c.beginPath();
+      c.moveTo(0, 0);
+      c.arc(0, 0, 21, a0, a0 + Math.PI * 0.5);
+      c.closePath();
+      c.fill();
+    }
+
+    const cycleAngle = -Math.PI * 0.5 + ((worldTime % TOTAL_CYCLE) / TOTAL_CYCLE) * Math.PI * 2;
+    c.strokeStyle = '#ffffff';
+    c.lineWidth = 3;
+    c.lineCap = 'round';
+    c.beginPath();
+    c.moveTo(0, 0);
+    c.lineTo(Math.cos(cycleAngle) * 17, Math.sin(cycleAngle) * 17);
+    c.stroke();
+    c.fillStyle = '#fff9c4';
+    c.beginPath();
+    c.arc(0, 0, 4.2, 0, Math.PI * 2);
+    c.fill();
+    c.restore();
+
+    // 2. Top-Right Sound Toggle Button
+    c.save();
+    c.translate(1160, 40);
+    c.fillStyle = 'rgba(20, 28, 48, 0.42)';
+    c.beginPath();
+    c.arc(0, 0, 24, 0, Math.PI * 2);
+    c.fill();
+
+    c.fillStyle = '#ffffff';
+    c.beginPath();
+    c.moveTo(-10, -5); c.lineTo(-4, -5); c.lineTo(3, -11);
+    c.lineTo(3, 11);   c.lineTo(-4, 5);  c.lineTo(-10, 5);
+    c.closePath();
+    c.fill();
+
+    c.strokeStyle = '#ffffff';
+    c.lineWidth = 2.4;
+    c.lineCap = 'round';
+    if (!sound.muted) {
+      c.beginPath();
+      c.arc(4, 0, 6, -0.7, 0.7);
+      c.stroke();
+      c.beginPath();
+      c.arc(4, 0, 11, -0.7, 0.7);
+      c.stroke();
+    } else {
+      c.strokeStyle = '#ff7675';
+      c.beginPath();
+      c.moveTo(6, -6); c.lineTo(14, 6);
+      c.moveTo(14, -6); c.lineTo(6, 6);
+      c.stroke();
+    }
+    c.restore();
+  }
+
+  function drawFlyingEffects(c) {
+    for (const fp of flyingPhotos) {
+      const ease = smoothstep(Math.min(1, fp.t));
+      const x = lerp(fp.sx, fp.tx, ease);
+      const y = lerp(fp.sy, fp.ty, ease);
+      const w = lerp(250, 92, ease);
+      const h = lerp(218, 84, ease);
+      c.save();
+      c.translate(x, y);
+      c.rotate(Math.sin(ease * Math.PI) * -0.08);
+      c.shadowColor = 'rgba(0,0,0,0.38)';
+      c.shadowBlur = 16;
+      drawFramedPhotoCard(c, -w * 0.5, -h * 0.5, w, h, fp.photo);
+      c.restore();
+    }
+
+    // Flying Star Pips land directly onto Hero Fuji's overhead growth stars in the scene!
+    const fScale = getFujiRenderScale(fuji.y);
+    const haloTopY = fuji.y - (136 * fScale) - 18;
+    for (const pip of flyingPips) {
+      const ease = smoothstep(Math.min(1, pip.t));
+      const tx = fuji.x + (pip.pipIdx - 1) * 24;
+      const ty = haloTopY;
+      const x = lerp(pip.sx, tx, ease);
+      const y = lerp(pip.sy, ty, ease) - Math.sin(ease * Math.PI) * 55;
+      drawStarShape(c, x, y, 12, '#ffd32a');
+      drawStarShape(c, x, y, 6.5, '#ffffff');
+    }
+
+    for (const sp of sparkles) {
+      c.save();
+      c.globalAlpha = Math.max(0, sp.life / sp.maxLife);
+      drawStarShape(c, sp.x, sp.y, sp.r, sp.color);
+      c.restore();
+    }
+  }
+
+  function drawLightboxZoom(c, photo) {
+    c.save();
+    c.fillStyle = 'rgba(15, 18, 30, 0.62)';
+    c.fillRect(0, 0, VW, VH);
+
+    const w = 560;
+    const h = 488;
+    const x = (VW - w) * 0.5;
+    const y = (VH - h) * 0.5 - 16;
+
+    c.shadowColor = 'rgba(0, 0, 0, 0.5)';
+    c.shadowBlur = 28;
+    drawFramedPhotoCard(c, x, y, w, h, photo);
+    if (photo.isSpecialMaster) {
+      drawCrownIcon(c, VW * 0.5, y - 8, 1);
+    }
+    c.restore();
+  }
+
+  function roundRectPath(c, x, y, w, h, r) {
+    const rr = Math.min(r, w * 0.5, h * 0.5);
+    c.beginPath();
+    c.moveTo(x + rr, y);
+    c.arcTo(x + w, y, x + w, y + h, rr);
+    c.arcTo(x + w, y + h, x, y + h, rr);
+    c.arcTo(x, y + h, x, y, rr);
+    c.arcTo(x, y, x + w, y, rr);
+    c.closePath();
+  }
+
+  function drawStarShape(c, x, y, r, color) {
+    c.save();
+    c.translate(x, y);
+    c.fillStyle = color;
+    c.beginPath();
+    for (let i = 0; i < 10; i++) {
+      const rad = i % 2 === 0 ? r : r * 0.44;
+      const a = -Math.PI * 0.5 + (i * Math.PI) / 5;
+      if (i === 0) c.moveTo(Math.cos(a) * rad, Math.sin(a) * rad);
+      else c.lineTo(Math.cos(a) * rad, Math.sin(a) * rad);
+    }
+    c.closePath();
+    c.fill();
+    c.restore();
+  }
+
+  function loop(ts) {
+    const dt = Math.min(0.05, Math.max(0.001, (ts - lastTS) / 1000));
+    lastTS = ts;
+    update(dt);
+    renderScene();
+    requestAnimationFrame(loop);
+  }
+
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
